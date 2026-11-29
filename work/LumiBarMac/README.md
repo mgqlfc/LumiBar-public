@@ -2,7 +2,7 @@
 
 LumiBar 的 macOS 27 客户端。音乐和天气在系统菜单栏用一组相邻的紧凑圆角胶囊。音乐显示小封面，右侧在播放时显示频谱，暂停时显示播放键。悬停时，胶囊下方的小卡显示曲目信息。天气显示彩色天气图标和温度。天气详情沿用原版彩色天气图标、局部柔光、逐时温度曲线和逐日温差条。天气与歌词浮窗采用 SwiftUI 的 Liquid Glass。原版图集和 Geist 从仓库内复用，中文默认跟随 macOS 系统字体。天气保留三列速览和完整预报，歌词页保留上下渐隐、封面柔光、底部频谱和播放进度。
 
-[查看 macOS 更新记录](CHANGELOG.md)
+[查看 macOS 更新记录](CHANGELOG.md) · [Mac ↔ Windows / Antigravity 对接表](../../CROSS_PLATFORM_HANDOFF.md)
 
 ## 构建
 

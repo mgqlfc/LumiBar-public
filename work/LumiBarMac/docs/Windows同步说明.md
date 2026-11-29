@@ -2,6 +2,8 @@
 
 2026-11-29 · 给 Windows 版和 Antigravity
 
+后续更新与双方回填集中在 [GitHub 跨平台对接表](../../../CROSS_PLATFORM_HANDOFF.md)。
+
 这份表从 GitHub 上的 Mac 源码开始，一直对到本机正式版。Windows 可以按自己的节奏挑选。已经有同等行为的项目只补回归验证，有部分实现的沿原代码补齐，系统相关的实现按 Windows 的窗口和播放机制处理。
 
 | 核对对象 | 基线 |
