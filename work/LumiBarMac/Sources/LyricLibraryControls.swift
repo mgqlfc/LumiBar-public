@@ -1,6 +1,41 @@
 import AppKit
 import SwiftUI
 
+@MainActor
+func copyLibraryText(_ text: String) {
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    pasteboard.setString(text, forType: .string)
+}
+
+struct LibraryHoverStyle: ButtonStyle {
+    let radius: CGFloat
+    var enabled = true
+    @ViewState private var hovered = false
+    @Environment(\.isEnabled) private var canInteract
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(.primary.opacity(canInteract && enabled ? (configuration.isPressed ? 0.09 : hovered ? 0.045 : 0) : 0),
+                        in: .rect(cornerRadius: radius))
+            .opacity(canInteract ? 1 : 0.48)
+            .onHover { hovered = $0 }
+    }
+}
+
+struct LibraryFlatIcon: View {
+    let symbol: String
+    var selected = false
+
+    var body: some View {
+        Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(selected ? Color.accentColor : .secondary)
+            .frame(width: 26, height: 26)
+            .background(Color.accentColor.opacity(selected ? 0.14 : 0), in: Capsule())
+            .contentShape(Capsule())
+    }
+}
+
 struct LibraryGlassMenuIcon: View {
     let symbol: String
     let size: CGFloat
@@ -62,14 +97,21 @@ struct LibraryMenuItem: View {
 
 struct LibraryGlassDialog<Content: View>: View {
     @Environment(\.colorScheme) private var scheme
+    var onBackdropTap: (() -> Void)? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
         ZStack {
             Color.black.opacity(scheme == .dark ? 0.16 : 0.10)
+                .contentShape(Rectangle())
+                .onTapGesture { onBackdropTap?() }
                 .accessibilityHidden(true)
             content
                 .glassEffect(.regular, in: .rect(cornerRadius: 24))
+                .background {
+                    Color.clear.contentShape(.rect(cornerRadius: 24)).onTapGesture {}
+                        .accessibilityHidden(true)
+                }
                 .accessibilityElement(children: .contain)
                 .accessibilityAddTraits(.isModal)
         }
@@ -80,6 +122,7 @@ struct LibraryGlassSegments<Choice: Hashable>: View {
     @Binding var selection: Choice
     let choices: [Choice]
     var stretches = false
+    var segmentHeight: CGFloat = 23
     let title: (Choice) -> String
     @Namespace private var motion
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -92,7 +135,7 @@ struct LibraryGlassSegments<Choice: Hashable>: View {
                     Text(title(value)).font(.caption.weight(selected ? .semibold : .medium))
                         .lineLimit(1).minimumScaleFactor(stretches ? 0.72 : 1).padding(.horizontal, stretches ? 3 : 9)
                         .frame(maxWidth: stretches ? .infinity : nil)
-                        .frame(height: 23)
+                        .frame(height: segmentHeight)
                         .background {
                             if selected {
                                 Capsule().fill(.clear)
@@ -113,7 +156,7 @@ struct LibraryGlassSegments<Choice: Hashable>: View {
 }
 
 private struct LibrarySegmentStyle: ButtonStyle {
-    @State private var hovered = false
+    @ViewState private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.background(.primary.opacity(configuration.isPressed ? 0.12 : hovered ? 0.045 : 0), in: Capsule())
@@ -130,7 +173,10 @@ struct LibraryArtwork: View {
             if let image {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: .fill)
             } else {
-                RoundedRectangle(cornerRadius: size * 0.19).fill(.primary.opacity(0.08))
+                let shape = RoundedRectangle(cornerRadius: size * 0.19)
+                shape.fill(LinearGradient(colors: [.primary.opacity(0.055), .primary.opacity(0.105)],
+                                          startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .overlay { shape.strokeBorder(.primary.opacity(0.095), lineWidth: 0.5) }
                 Image(systemName: "music.note").font(.system(size: size * 0.33)).foregroundStyle(.secondary)
             }
         }.frame(width: size, height: size).clipShape(.rect(cornerRadius: size * 0.19)).accessibilityHidden(true)
@@ -141,7 +187,7 @@ struct LibraryAlbumLight: View {
     let artwork: NSImage?
     let archived: Data?
     let sidebarWidth: CGFloat
-    @State private var palette: [Color] = []
+    @ViewState private var palette: [Color] = []
     @Environment(\.colorScheme) private var scheme
 
     private struct ImageKey: Hashable {
@@ -193,6 +239,7 @@ struct LibraryBadge: View {
         case translation(MusicModel.LyricSource?)
         case locked
         case edited
+        case instrumental
         case unassigned(hasLyrics: Bool)
 
         var title: String {
@@ -202,6 +249,7 @@ struct LibraryBadge: View {
             case .translation(let source): source.map { "译文 · \($0.title)" } ?? "译文"
             case .locked: "已锁定"
             case .edited: "手动编辑"
+            case .instrumental: "纯音乐"
             case .unassigned(let hasLyrics): hasLyrics ? "本地时间轴" : "暂无歌词"
             }
         }
@@ -212,6 +260,7 @@ struct LibraryBadge: View {
             case .translation: ("translate", 0x126653, 0x82DEC8)
             case .locked: ("lock", 0x6A4A18, 0xEDC48A)
             case .edited: ("pencil", 0x6A4A18, 0xEDC48A)
+            case .instrumental: ("music.note", 0x654887, 0xC9B4EB)
             case .unassigned: ("text.alignleft", 0x575960, 0xC6C9D4)
             case .source(let source):
                 switch source {
@@ -236,11 +285,15 @@ struct LibraryBadge: View {
     let kind: Kind
     var compact = false
     var iconOnly = false
+    var quiet = false
+    var selected = false
+    var width: CGFloat?
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let style = kind.appearance
-        let ink = Color.rgb(scheme == .dark ? style.night : style.day)
+        let ink = quiet ? Color.secondary : Color.rgb(scheme == .dark ? style.night : style.day)
+        let highlighted = selected && scheme == .dark
         HStack(spacing: 3) {
             Image(systemName: style.symbol).accessibilityHidden(true)
             if !iconOnly { Text(kind.title).lineLimit(1) }
@@ -248,9 +301,9 @@ struct LibraryBadge: View {
         .font(.system(size: compact ? 10 : 11, weight: .medium))
         .foregroundStyle(ink)
         .padding(.horizontal, compact ? 4 : 6)
-        .frame(height: compact ? 15 : 20)
-        .background(ink.opacity(0.045), in: Capsule())
-        .overlay(Capsule().strokeBorder(ink.opacity(0.36), lineWidth: 0.6))
+        .frame(width: width, height: compact ? 15 : 20)
+        .background(ink.opacity(highlighted ? 0.11 : 0.045), in: Capsule())
+        .overlay(Capsule().strokeBorder(ink.opacity(highlighted ? 0.55 : quiet ? 0.21 : 0.36), lineWidth: 0.6))
         .help(kind.title)
         .accessibilityLabel(kind.title)
     }
@@ -263,7 +316,7 @@ struct LibraryKaraokeLine: View {
     let showTranslation: Bool
     let width: CGFloat
     let scale: CGFloat
-    @State private var drawing: AttachedLyricDrawing?
+    @ViewState private var drawing: AttachedLyricDrawing?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 

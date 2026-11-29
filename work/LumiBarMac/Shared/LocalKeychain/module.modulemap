@@ -1,0 +1,5 @@
+module LocalKeychain {
+    header "LocalKeychain.h"
+    link framework "Security"
+    export *
+}

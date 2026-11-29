@@ -11,9 +11,9 @@ struct LyricExportDialog: View {
     let adjusted: [LyricLibraryEntry]
     let cancel: () -> Void
     let proceed: ([LyricLibraryEntry], LocalLyricFile) -> Void
-    @State private var scope: Scope = .current
-    @State private var checked: Set<String> = []
-    @State private var formatPreference: LocalLyricFile?
+    @ViewState private var scope: Scope = .current
+    @ViewState private var checked: Set<String> = []
+    @ViewState private var formatPreference: LocalLyricFile?
 
     private var selected: [LyricLibraryEntry] {
         switch scope {
@@ -111,7 +111,7 @@ enum LyricExportPanel {
 
     @MainActor
     static func begin(songs: [Song], format: LocalLyricFile, attachedTo window: NSWindow?,
-                      completion: @escaping (String?) -> Void) {
+                      completion: @escaping (LyricOperationFeedback?) -> Void) {
         guard let first = songs.first else { completion(nil); return }
         let panel: NSSavePanel
         if songs.count > 1 {
@@ -137,10 +137,10 @@ enum LyricExportPanel {
             MainActor.assumeIsolated {
                 guard response == .OK, let url = panel.url else { completion(nil); return }
                 Task { @MainActor in
-                    let message = await Task.detached(priority: .userInitiated) {
+                    let result = await Task.detached(priority: .userInitiated) {
                         write(songs: songs, format: format, to: url)
                     }.value
-                    completion(message)
+                    completion(result)
                 }
             }
         }
@@ -148,21 +148,21 @@ enum LyricExportPanel {
         else { panel.begin(completionHandler: finish) }
     }
 
-    static func write(songs: [Song], format: LocalLyricFile, to url: URL) -> String {
+    static func write(songs: [Song], format: LocalLyricFile, to url: URL) -> LyricOperationFeedback {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         if songs.count == 1, let song = songs.first {
             guard url.pathExtension.lowercased() == format.rawValue else {
-                return "请使用 .\(format.rawValue) 文件后缀。"
+                return .warning("请使用 .\(format.rawValue) 文件后缀。")
             }
             guard let data = format.encode(lines: song.lines, track: song.track, offset: song.offset) else {
-                return "无法导出歌词，文件过大或时间轴无效。"
+                return .error("无法导出歌词，文件过大或时间轴无效。")
             }
             do {
                 try data.write(to: url, options: .atomic)
-                return "已导出歌词。"
+                return .success("已导出歌词。")
             } catch {
-                return "无法保存歌词文件，请检查所选位置的写入权限。"
+                return .error("无法保存歌词文件，请检查所选位置的写入权限。")
             }
         }
 
@@ -188,9 +188,9 @@ enum LyricExportPanel {
                 if folder == nil { break }
             }
         }
-        guard let folder, exported > 0 else { return "无法导出歌词，请检查时间轴和保存位置。" }
-        if exported == songs.count { return "已将 \(exported) 首歌词导出到「\(folder.lastPathComponent)」。" }
-        return "已导出 \(exported)/\(songs.count) 首歌词到「\(folder.lastPathComponent)」。"
+        guard let folder, exported > 0 else { return .error("无法导出歌词，请检查时间轴和保存位置。") }
+        if exported == songs.count { return .success("已将 \(exported) 首歌词导出到「\(folder.lastPathComponent)」。") }
+        return .warning("已导出 \(exported)/\(songs.count) 首歌词到「\(folder.lastPathComponent)」。")
     }
 
     private static func makeExportFolder(in parent: URL) throws -> URL {

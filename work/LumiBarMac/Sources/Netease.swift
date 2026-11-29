@@ -518,9 +518,45 @@ actor NeteaseBridge {
         return result
     }
 
+    func artworkURL(for track: Track) -> URL? {
+        guard track.player == .netease else { return nil }
+        return Self.artworkURL(for: track, in: readHistory().map(\.track) + queueTracks())
+    }
+
+    static func artworkURL(for track: Track, in catalog: [CatalogTrack]) -> URL? {
+        let title = normalizedText(track.title)
+        let album = normalizedText(track.album)
+        let artists = artworkArtists([track.artist])
+        guard !title.isEmpty, !album.isEmpty, !artists.isEmpty, track.duration > 0 else { return nil }
+        let matches = catalog.filter { song in
+            if let catalogID = track.catalogID, song.id != catalogID { return false }
+            return normalizedText(song.name) == title &&
+                normalizedText(song.album?.name ?? "") == album &&
+                artworkArtists(song.artists.map(\.name)) == artists &&
+                abs(Double(song.duration) / 1000 - track.duration) < 1
+        }
+        var coverByTrackID: [String: Set<URL>] = [:]
+        for song in matches {
+            guard let id = song.id, !id.isEmpty else { return nil }
+            coverByTrackID[id, default: []].formUnion(song.album?.picUrl.flatMap(artworkURL).map { [$0] } ?? [])
+        }
+        guard coverByTrackID.values.allSatisfy({ $0.count == 1 }) else { return nil }
+        let covers = Set(coverByTrackID.values.flatMap { $0 })
+        return covers.count == 1 ? covers.first : nil
+    }
+
+    private static func artworkArtists(_ names: [String]) -> Set<String> {
+        Set(names.flatMap { $0.split(separator: "/").map { normalizedText(String($0)) } }.filter { !$0.isEmpty })
+    }
+
+    static func isArtworkHost(_ hostname: String?) -> Bool {
+        guard let host = hostname?.lowercased() else { return false }
+        return host == "music.126.net" || host.hasSuffix(".music.126.net")
+    }
+
     private static func artworkURL(_ text: String) -> URL? {
         guard var parts = URLComponents(string: text),
-              let host = parts.host?.lowercased(), host == "music.126.net" || host.hasSuffix(".music.126.net"),
+              isArtworkHost(parts.host),
               parts.user == nil, parts.password == nil else { return nil }
         parts.scheme = "https"
         return parts.url

@@ -14,9 +14,20 @@ struct AttachedLyricsBackdrop: View {
 @MainActor @Observable
 final class AttachedLyricsHeader {
     enum Item: Hashable {
-        case trigger, options, volumeDown, volumeUp, player, source
+        case trigger, options, offsetDown, offsetUp, player, source
 
-        var adjustsVolume: Bool { self == .volumeDown || self == .volumeUp }
+        var offsetDelta: Double? {
+            switch self {
+            case .offsetDown: -0.2
+            case .offsetUp: 0.2
+            default: nil
+            }
+        }
+
+        func offsetHint(at offset: Double) -> String? {
+            guard let delta = offsetDelta else { return nil }
+            return "时移\(delta < 0 ? "减" : "加") 0.2 秒（目前 \(AttachedLyricsHeader.offsetLabel(offset))）"
+        }
     }
 
     private static let restingOpacity = 0.62
@@ -27,6 +38,10 @@ final class AttachedLyricsHeader {
     var hovered: Item?
     var pressed: Item?
     @ObservationIgnored var sourceBounds: [Item: CGRect] = [:]
+
+    nonisolated static func offsetLabel(_ offset: Double) -> String {
+        offset.formatted(.number.precision(.fractionLength(0...1)).sign(strategy: .always(includingZero: false))) + " 秒"
+    }
 
     static func coverColor(music: MusicModel, appearance: AppearanceModel) -> NSColor? {
         guard appearance.coverTint, music.notchLyrics.useCoverColors, music.artwork != nil,
@@ -235,14 +250,16 @@ struct AttachedLyricRow: View {
     let style: AttachedLyricsStyle
     let active: Bool
     let frozen: Bool
+    @ViewState private var originalLayout = AttachedLyricLayoutCache()
+    @ViewState private var translationLayout = AttachedLyricLayoutCache()
 
     var body: some View {
-        let original = AttachedLyricDrawing(text: line.text, words: line.words, font: style.font, width: width,
-                                            balances: style.options.splitLongLines, chineseFont: style.chineseFont)
+        let original = originalLayout.drawing(text: line.text, words: line.words, font: style.font, width: width,
+                                              balances: style.options.splitLongLines, chineseFont: style.chineseFont)
         let translated = (style.options.showTranslation ? line.translation : nil).flatMap { text in
-            text.isEmpty ? nil : AttachedLyricDrawing(text: text, words: [], font: style.translationFont,
-                                                       width: width, balances: style.options.splitLongLines,
-                                                       chineseFont: style.translationChineseFont)
+            text.isEmpty ? nil : translationLayout.drawing(text: text, words: [], font: style.translationFont,
+                                                            width: width, balances: style.options.splitLongLines,
+                                                            chineseFont: style.translationChineseFont)
         }
         let tracksWords = active && style.options.karaoke && original.hasWordTiming
 
@@ -258,7 +275,7 @@ struct AttachedLyricRow: View {
                     }
                 }
             } else {
-                row(original, color: style.original)
+                row(original, color: style.original, fullLineHighlight: active)
                 if let translated { row(translated, color: style.translationInk(sungFraction: active ? 1 : 0)) }
             }
         }
@@ -268,7 +285,7 @@ struct AttachedLyricRow: View {
     }
 
     private func row(_ drawing: AttachedLyricDrawing, color: NSColor, unsung: NSColor? = nil,
-                     focus: Double? = nil) -> some View {
+                     focus: Double? = nil, fullLineHighlight: Bool = false) -> some View {
         Canvas { context, size in
             context.withCGContext { cg in
                 drawing.draw(in: cg, height: size.height, color: color, unsung: unsung, position: focus,
@@ -277,14 +294,40 @@ struct AttachedLyricRow: View {
         }
         .frame(height: drawing.height)
         .overlay {
-            if style.hdr, let focus, drawing.sungFraction(at: focus) > 0 {
+            if style.hdr, fullLineHighlight || focus.map({ drawing.sungFraction(at: $0) > 0 }) == true {
                 ExpandedHDRLyricInk(drawing: drawing, size: CGSize(width: width, height: drawing.height),
-                                    color: color, position: focus)
+                                    color: style.sung, position: focus)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
         }
         .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+private final class AttachedLyricLayoutCache {
+    private struct Shaping: Equatable {
+        let text: String
+        let words: [Lyric.Word]
+        let font: NSFont
+        let width: CGFloat
+        let balances: Bool
+        let chineseFont: NSFont?
+    }
+
+    // Only the latest layout for this row is retained. Changing the playhead or ink does not reshape the text.
+    private var latest: (shaping: Shaping, drawing: AttachedLyricDrawing)?
+
+    func drawing(text: String, words: [Lyric.Word], font: NSFont, width: CGFloat,
+                 balances: Bool, chineseFont: NSFont?) -> AttachedLyricDrawing {
+        let shaping = Shaping(text: text, words: words, font: font, width: width,
+                              balances: balances, chineseFont: chineseFont)
+        if let latest, latest.shaping == shaping { return latest.drawing }
+        let drawing = AttachedLyricDrawing(text: text, words: words, font: font, width: width,
+                                           balances: balances, chineseFont: chineseFont)
+        latest = (shaping, drawing)
+        return drawing
     }
 }
 
@@ -416,13 +459,19 @@ struct AttachedLyricDrawing {
         context.restoreGState()
     }
 
-    func drawSung(in context: CGContext, ink: CGColor, at position: Double) {
+    func drawSung(in context: CGContext, ink: CGColor, at position: Double?) {
         context.textMatrix = .identity
         var y = height
         for fragment in fragments {
             let origin = CGPoint(x: 0, y: y - fragment.ascent)
             y -= fragment.height
-            paintSung(fragment, baseline: origin, bottom: y, in: context, ink: ink, at: position)
+            if let position {
+                paintSung(fragment, baseline: origin, bottom: y, in: context, ink: ink, at: position)
+            } else {
+                context.setFillColor(ink)
+                context.textPosition = origin
+                CTLineDraw(fragment.line, context)
+            }
         }
     }
 
@@ -439,11 +488,54 @@ struct AttachedLyricDrawing {
     }
 }
 
+struct ExpandedCountdownDots: View {
+    let countdown: LyricCountdown
+    let style: AttachedLyricsStyle?
+    let scale: CGFloat
+
+    private var size: CGSize {
+        CGSize(width: LyricCountdownDots.size.width * scale, height: LyricCountdownDots.size.height * scale)
+    }
+
+    var body: some View {
+        let color = style?.sung ?? .labelColor
+        Canvas { context, _ in
+            context.withCGContext {
+                LyricCountdownDots.draw(in: $0, scale: scale, progress: countdown.progress, ink: color.cgColor)
+            }
+        }
+        .overlay {
+            if style?.hdr == true, countdown.progress > 0 {
+                HDRCountdownInk(progress: countdown.progress, color: color, size: size, scale: scale)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(countdown.caption)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct HDRCountdownInk: NSViewRepresentable {
+    let progress: Double
+    let color: NSColor
+    let size: CGSize
+    let scale: CGFloat
+
+    func makeNSView(context: Context) -> HDRLyricView { HDRLyricView(frame: .zero) }
+
+    func updateNSView(_ view: HDRLyricView, context: Context) {
+        view.render(size: size, color: color) { context, ink in
+            LyricCountdownDots.draw(in: context, scale: scale, progress: progress, ink: ink, highlightOnly: true)
+        }
+    }
+}
+
 private struct ExpandedHDRLyricInk: NSViewRepresentable {
     let drawing: AttachedLyricDrawing
     let size: CGSize
     let color: NSColor
-    let position: Double
+    let position: Double?
 
     func makeNSView(context: Context) -> HDRLyricView { HDRLyricView(frame: .zero) }
 

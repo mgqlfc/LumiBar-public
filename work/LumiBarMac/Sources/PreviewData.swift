@@ -13,7 +13,8 @@ struct ReferenceRequest {
         var size: CGSize {
             switch self {
             case .weather, .alerts: .init(width: 512, height: 742)
-            case .hover: WeatherView.hoverSize
+            case .hover: .init(width: WeatherView.hoverSize.width,
+                               height: WeatherView.hoverSize.height + FlyoutChrome.inset)
             case .capsule: .init(width: 124, height: 54)
             case .lite: .init(width: 85, height: 54)
             case .wide: .init(width: 146, height: 54)
@@ -26,8 +27,11 @@ struct ReferenceRequest {
     let scene: Scene
     let dark: Bool
 
+    static let isSettingsPreview = Bundle.main.bundleIdentifier == "com.lumibar.macos.settings-preview"
+
     static var current: Self? {
         let arguments = ProcessInfo.processInfo.arguments
+        if isSettingsPreview { return Self(scene: .settings, dark: arguments.contains("--dark")) }
         guard let index = arguments.firstIndex(of: "--reference-case"), arguments.indices.contains(index + 1),
               let scene = Scene(rawValue: arguments[index + 1]) else { return nil }
         return Self(scene: scene, dark: arguments.contains("--dark"))
@@ -53,6 +57,7 @@ enum PreviewData {
                 struct Word: Decodable { let seconds, duration: Double; let text: String }
                 let seconds: Double
                 let text: String
+                let translation: String?
                 let words: [Word]?
             }
             let title: String; let artist: String; let album: String; let playing: Bool
@@ -65,7 +70,8 @@ enum PreviewData {
     }
 
     @MainActor
-    static func install(weather: WeatherModel, music: MusicModel, appearance: AppearanceModel, scene: ReferenceRequest.Scene) throws -> Date {
+    static func install(weather: WeatherModel, music: MusicModel, appearance: AppearanceModel, scene: ReferenceRequest.Scene,
+                        expandedLibrary: Bool = false) throws -> Date {
         guard let url = Bundle.main.url(forResource: "fixtures", withExtension: "json", subdirectory: "Reference") else {
             throw CocoaError(.fileNoSuchFile)
         }
@@ -77,7 +83,8 @@ enum PreviewData {
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = TimeZone(identifier: "Asia/Shanghai")
         format.dateFormat = "yyyy-MM-dd'T'HH:mm"
-        let city = City(name: fixture.city.name, latitude: 39.36, longitude: 117.07, region: fixture.city.region)
+        let city = City(name: fixture.city.name, latitude: 39.36, longitude: 117.07, region: fixture.city.region,
+                        timezone: format.timeZone.identifier)
         weather.isPreview = true
         weather.city = city
         weather.locatedCity = fixture.city.located ? city : nil
@@ -124,19 +131,19 @@ enum PreviewData {
         music.colors = [m.accent, m.secondaryAccent].map { Color.rgb(UInt32($0.dropFirst(), radix: 16) ?? 0x71B6D7) }
         music.previewSpectrum = m.spectrum
         music.lyrics = m.lyrics.map { line in
-            Lyric(time: line.seconds, text: line.text, words: (line.words ?? []).map {
+            Lyric(time: line.seconds, text: line.text, translation: line.translation, words: (line.words ?? []).map {
                 Lyric.Word(time: $0.seconds, duration: $0.duration, text: $0.text)
             })
         }
         music.lyricsProvider = "同步"
         if let current = music.track {
-            music.lyricLibrary.populatePreview(libraryPreview(current: current, lines: music.lyrics))
+            music.lyricLibrary.populatePreview(libraryPreview(current: current, lines: music.lyrics, expanded: expandedLibrary))
         }
         music.onTrackChange?()
         return clock
     }
 
-    private static func libraryPreview(current: Track, lines: [Lyric]) -> [LyricLibraryEntry] {
+    private static func libraryPreview(current: Track, lines: [Lyric], expanded: Bool) -> [LyricLibraryEntry] {
         var active = LyricLibraryEntry(track: current)
         active.source = .local
         active.lines = lines
@@ -171,10 +178,40 @@ enum PreviewData {
         let timedCandidate = LyricCandidate(source: .qqMusic, recording: timedRecording, lines: timed.lines)
         timed.selectionID = timedCandidate.id
         timed.decisions = [LyricLibraryEntry.Decision(RankedLyric(candidate: timedCandidate, score: timedCandidate.score(for: another)))]
+        if expanded {
+            let alternate = LyricRecording(id: "preview-amll", title: another.title, artist: another.artist,
+                                           album: another.album, duration: another.duration + 0.4)
+            let amll = LyricCandidate(source: .amll, recording: alternate, lines: timed.lines)
+            timed.decisions.append(LyricLibraryEntry.Decision(RankedLyric(candidate: amll, score:
+                LyricMatchScore(points: 132, reasons: ["歌名、歌手一致", "专辑一致", "曲长相差 0.4 秒", "真实逐字时间轴 2/2 行"]))))
+            let incompatible = LyricRecording(id: "preview-net-ease", title: another.title, artist: another.artist,
+                                              album: another.album, duration: another.duration + 21)
+            let netease = LyricCandidate(source: .netease, recording: incompatible, lines: timed.lines)
+            timed.decisions.append(LyricLibraryEntry.Decision(RankedLyric(candidate: netease, score: nil)))
+        }
         let missingTrack = Track(player: .music, title: "Quiet Horizon", artist: "LumiBar 预览", album: "Night Notes",
                                  duration: 199, position: 0, playing: false, artworkURL: nil, pid: 0, observedAt: .now)
         var missing = LyricLibraryEntry(track: missingTrack)
         missing.updated = .now.addingTimeInterval(-7200)
-        return [active, timed, missing]
+        let primary = [active, timed, missing]
+        guard expanded else { return primary }
+        let titles = ["Light on the Water", "Streetlights in the Rain", "Before the First Snow", "Cloudline",
+                      "Four in the Morning", "Wide Blue", "Ferry at First Light", "Tape Echo", "Parallel Tracks",
+                      "Slow Motion", "Field Notes", "Nocturne", "Bright Harbour", "The Paper Moon"]
+        let providers: [MusicModel.LyricSource] = [.appleMusic, .amll, .netease, .lrclib, .kugou, .qqMusic]
+        let extras = titles.enumerated().map { index, title in
+            let track = Track(player: .music, title: title, artist: "LumiBar Ensemble", album: "Night Notes",
+                              duration: 180 + Double(index), position: 0, playing: false, artworkURL: nil, pid: 0, observedAt: .now)
+            var entry = LyricLibraryEntry(track: track)
+            entry.updated = .now.addingTimeInterval(Double(3 + index) * -3600)
+            if index % 5 != 0 {
+                entry.source = providers[index % providers.count]
+                entry.lines = index % 2 == 0 ? timed.lines : Array(lines.prefix(5))
+                entry.locked = index % 3 == 0
+                entry.edited = index % 4 == 0 ? true : nil
+            }
+            return entry
+        }
+        return primary + extras
     }
 }

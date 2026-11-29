@@ -1,42 +1,107 @@
+import AppKit
 import ApplicationServices
 import Foundation
+import OSLog
 
 enum AppleMusicWebPlayback {
     static let firefoxID = "org.mozilla.firefox"
+    static let safariID = "com.apple.Safari"
+    static let safariPlaybackID = "com.apple.WebKit.GPU"
+    private static let checksWebPlayback = ProcessInfo.processInfo.arguments.contains("--check-web-playback")
+    private static let logger = Logger(subsystem: "com.lumibar.macos", category: "web-playback")
 
-    static func reads(_ track: Track) -> Bool { track.systemSession && track.player.rawValue == firefoxID && track.pid > 0 }
+    static func report(_ message: @autoclosure () -> String) {
+        guard checksWebPlayback else { return }
+        let entry = message()
+        logger.notice("\(entry, privacy: .public)")
+    }
+
+    static var canReadWebControls: Bool { AXIsProcessTrusted() }
+
+    static func requestWebControlAccess() -> Bool {
+        AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+    }
+
+    struct Sample: Sendable {
+        let duration: Double
+        let position: Double
+        let observedAt: Date
+    }
+
+    static func supportsBrowser(_ identifier: String?) -> Bool {
+        identifier == firefoxID || identifier == safariID
+    }
+
+    static func reads(_ track: Track) -> Bool {
+        track.systemSession && track.pid > 0
+            && (supportsBrowser(track.player.rawValue) || track.player.rawValue == safariPlaybackID)
+    }
 
     static func sameTrack(_ a: Track, _ b: Track) -> Bool {
         a.player == b.player && a.pid == b.pid && a.title == b.title && a.artist == b.artist && a.album == b.album
     }
 
-    static func duration(for track: Track) -> Double? {
-        guard reads(track), AXIsProcessTrusted() else { return nil }
-        let app = AXUIElementCreateApplication(track.pid)
+    static func sample(for track: Track) -> Sample? {
+        guard reads(track) else { return nil }
+        guard canReadWebControls else {
+            report("Accessibility unavailable")
+            return nil
+        }
+        let browserPID: pid_t
+        if track.player.rawValue == safariPlaybackID {
+            let safari = NSRunningApplication.runningApplications(withBundleIdentifier: safariID)
+            guard safari.count == 1, let pid = safari.first?.processIdentifier else { return nil }
+            browserPID = pid
+        } else {
+            browserPID = track.pid
+        }
+        let app = AXUIElementCreateApplication(browserPID)
         AXUIElementSetMessagingTimeout(app, 0.20)
-        guard let window = element(app, kAXFocusedWindowAttribute) ?? element(app, kAXMainWindowAttribute),
-              let bounds = frame(window) else { return nil }
+        if track.player.rawValue == firefoxID {
+            // Firefox starts exposing its web accessibility tree after the application role is queried.
+            _ = attribute(app, kAXRoleAttribute)
+        }
+        let preferred = [element(app, kAXFocusedWindowAttribute), element(app, kAXMainWindowAttribute)].compactMap { $0 }
+        let windows = preferred + (attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? [])
         let deadline = ContinuousClock.now + .milliseconds(850)
-        let pages = walk(window, limit: 450, before: deadline, stopsAtDocument: true).filter { node in
-            guard isDocument(node) else { return false }
-            return [kAXURLAttribute, kAXDocumentAttribute].contains { name in
-                guard let url = URL(string: string(node, name)) else { return false }
-                return url.scheme == "https" && url.host?.lowercased() == "music.apple.com" &&
-                    url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
+        var visited = Set<AXUIElement>()
+        var match: Sample?
+        for window in windows where visited.insert(window).inserted {
+            guard ContinuousClock.now < deadline else { return nil }
+            guard (attribute(window, kAXMinimizedAttribute) as? Bool) != true, let bounds = frame(window) else { continue }
+            let pages = walk(window, limit: 450, before: deadline, stopsAtDocument: true).filter(isAppleMusicPage)
+            for page in pages {
+                guard let sample = sample(in: page, bounds: bounds, for: track, before: deadline) else { continue }
+                guard match == nil else { return nil }
+                match = sample
             }
         }
-        guard pages.count == 1, let page = pages.first else { return nil }
+        return ContinuousClock.now < deadline ? match : nil
+    }
+
+    private static func isAppleMusicPage(_ node: AXUIElement) -> Bool {
+        guard isDocument(node) else { return false }
+        return [kAXURLAttribute, kAXDocumentAttribute].contains { name in
+            guard let url = URL(string: string(node, name)) else { return false }
+            return url.scheme == "https" && url.host?.lowercased() == "music.apple.com" &&
+                url.user == nil && url.password == nil && (url.port == nil || url.port == 443)
+        }
+    }
+
+    private static func sample(in page: AXUIElement, bounds: CGRect, for track: Track,
+                               before deadline: ContinuousClock.Instant) -> Sample? {
         let content = walk(page, limit: 1_200, before: deadline)
         let progressLabels: Set<String> = ["播放进度", "播放進度", "播放進展", "playback position", "playback progress"]
         let sliders = content.filter { node in
-            role(node) == kAXSliderRole && labels(node).contains { progressLabels.contains($0.lowercased()) }
+            guard role(node) == kAXSliderRole, let box = frame(node), box.width > 4,
+                  bounds.contains(CGPoint(x: box.midX, y: box.midY)), box.maxY >= bounds.maxY - 145 else { return false }
+            return labels(node).contains { progressLabels.contains($0.lowercased()) }
         }
         guard sliders.count == 1, let slider = sliders.first, let sliderFrame = frame(slider),
-              sliderFrame.maxY >= bounds.maxY - 145, bounds.intersects(sliderFrame),
               let maximum = (attribute(slider, kAXMaxValueAttribute) as? NSNumber)?.doubleValue,
               let progress = (attribute(slider, kAXValueAttribute) as? NSNumber)?.doubleValue,
-              (6...86_400).contains(maximum), (0...maximum).contains(progress),
-              abs(progress - track.position(at: .now)) <= 2.5 else { return nil }
+              (6...86_400).contains(maximum), (0...maximum).contains(progress) else { return nil }
+        let observedAt = Date.now
 
         let title = LyricRecording.identity(track.title)
         let artist = LyricRecording.identity(track.artist)
@@ -44,14 +109,19 @@ enum AppleMusicWebPlayback {
         let footer = CGRect(x: bounds.minX, y: sliderFrame.minY - 76, width: bounds.width,
                             height: sliderFrame.height + 96).intersection(bounds)
         let metadataRoles: Set<String> = [kAXStaticTextRole, "AXLink", kAXGroupRole, kAXButtonRole, kAXImageRole]
+        let expectedToggle: Set<String> = track.playing ? ["pause", "暂停", "暫停"] : ["play", "播放"]
         var titles: [CGRect] = []
         var artists: [CGRect] = []
+        var playbackStateAgrees = false
         for node in content {
             guard ContinuousClock.now < deadline else { return nil }
             let type = role(node)
             guard metadataRoles.contains(type), let box = frame(node), box.width > 0, box.height > 0,
                   footer.contains(CGPoint(x: box.midX, y: box.midY)) else { continue }
             let values = labels(node) + (type == kAXStaticTextRole ? [string(node, kAXValueAttribute)] : [])
+            if type == kAXButtonRole, values.contains(where: { expectedToggle.contains($0.lowercased()) }) {
+                playbackStateAgrees = true
+            }
             for value in values {
                 if LyricRecording.identity(value) == title { titles.append(box) }
                 let pieces = value.split(separator: "·", maxSplits: 1)
@@ -61,7 +131,11 @@ enum AppleMusicWebPlayback {
         let metadataAgrees = titles.contains { title in
             artists.contains { artist in abs(title.minX - artist.minX) <= 24 && (0...37).contains(artist.minY - title.minY) }
         }
-        return metadataAgrees ? maximum : nil
+        guard metadataAgrees, playbackStateAgrees else {
+            report("Apple Music footer matches metadata: \(metadataAgrees), playback: \(playbackStateAgrees)")
+            return nil
+        }
+        return Sample(duration: maximum, position: progress, observedAt: observedAt)
     }
 
     private static func walk(_ root: AXUIElement, limit: Int, before deadline: ContinuousClock.Instant,

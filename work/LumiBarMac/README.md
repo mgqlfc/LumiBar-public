@@ -14,7 +14,9 @@ open work/LumiBarMac/build/LumiBar.app
 bash work/LumiBarMac/package.sh
 ```
 
-构建脚本按当前 Mac 架构生成应用，并沿用仓库中的应用图标和天气图集。也可以给构建、打包脚本传入输出目录，以便保留正在使用的版本。默认使用临时签名，适合本机开发。可通过 `LUMIBAR_SIGN_IDENTITY` 指定签名身份。DMG 保存于 `work/LumiBarMac/build`，公开分发前需要 Developer ID 签名及 Apple 公证。
+构建脚本按当前 Mac 架构生成应用，并沿用仓库中的应用图标和天气图集。也可以给构建、打包脚本传入输出目录，以便保留正在使用的版本。有本机签名配置时，构建复用登录钥匙串中的 LumiBar 专用证书。证书指纹保存在 `~/Library/Application Support/LumiBar/Signing/identity`，私钥由本机钥匙串管理。没有配置时，默认使用临时签名。可通过 `LUMIBAR_SIGN_IDENTITY` 明确指定签名身份。DMG 保存于 `work/LumiBarMac/build`，公开分发前需要 Developer ID 签名及 Apple 公证。
+
+本机部署请保留 `com.lumibar.macos` 和同一个签名证书。已有证书签名的安装版升级前，用 `codesign -d -r- <应用路径>` 对比候选包与安装版的指定要求。首次从临时签名迁移后，macOS 可能要求确认一次定位或钥匙串访问。隔离预览可用 `LUMIBAR_SIGN_IDENTITY=-` 构建，再为预览副本设置单独的应用标识。
 
 系统播控使用 BSD-3-Clause 的 [media-control](https://github.com/ungive/media-control)。构建会把可用的媒体桥接一同打包。可以从 Homebrew 安装 `media-control`，或用 `LUMIBAR_MEDIA_CONTROL_ROOT` 指向含有 `bin`、`lib` 和 `Frameworks` 的安装目录。
 

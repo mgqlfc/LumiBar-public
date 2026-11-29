@@ -110,6 +110,9 @@ struct LyricRecording: Sendable {
 }
 
 struct LyricMatchScore: Sendable {
+    // Name and artist (72), album (8), duration (16), provider ID (8), word timing (48), translation (4).
+    private static let maximumRawPoints = 156
+
     private(set) var points: Int
     private(set) var reasons: [String]
     var hasWordTiming = false
@@ -118,6 +121,12 @@ struct LyricMatchScore: Sendable {
     mutating func add(_ points: Int, _ reason: String) {
         self.points += points
         reasons.append(reason)
+    }
+
+    static func displayPoints(_ rawPoints: Int) -> String {
+        let bounded = min(max(rawPoints, 0), maximumRawPoints)
+        let normalized = Double(bounded) * 100 / Double(maximumRawPoints)
+        return normalized.formatted(.number.precision(.fractionLength(0)))
     }
 }
 
@@ -130,14 +139,7 @@ struct LyricCandidate: Sendable, Identifiable {
 
     func score(for track: Track) -> LyricMatchScore? {
         guard var result = recording.match(to: track),
-              let first = Lyric.firstVocal(in: lines, for: track) else { return nil }
-        let vocalLines = lines[first.index...].filter { $0.time.isFinite && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard !vocalLines.isEmpty else { return nil }
-        if track.duration.isFinite, track.duration > 0 {
-            guard first.time < track.duration else { return nil }
-            let outside = vocalLines.filter { $0.time > track.duration + 2 }.count
-            guard outside == 0 else { return nil }
-        }
+              let vocalLines = timedLines(for: track) else { return nil }
 
         let measured = vocalLines.filter { line in
             let timed = line.words.filter { word in
@@ -158,6 +160,17 @@ struct LyricCandidate: Sendable, Identifiable {
         if translated > 0 { result.add(max(1, translated * 4 / vocalLines.count), "有译文") }
         return result
     }
+
+    fileprivate func timedLines(for track: Track) -> [Lyric]? {
+        guard let first = Lyric.firstVocal(in: lines, for: track) else { return nil }
+        let vocalLines = lines[first.index...].filter {
+            $0.time.isFinite && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if track.duration.isFinite, track.duration > 0 {
+            guard first.time < track.duration, vocalLines.allSatisfy({ $0.time <= track.duration + 2 }) else { return nil }
+        }
+        return vocalLines.isEmpty ? nil : vocalLines
+    }
 }
 
 struct RankedLyric: Sendable, Identifiable {
@@ -165,7 +178,24 @@ struct RankedLyric: Sendable, Identifiable {
     let score: LyricMatchScore?
     var translationSource: MusicModel.LyricSource? = nil
     var rejected = false
+    fileprivate(set) var manualSearchTrackKey: String? = nil
     var id: String { candidate.id }
+
+    init(candidate: LyricCandidate, score: LyricMatchScore?, translationSource: MusicModel.LyricSource? = nil,
+         rejected: Bool = false) {
+        self.candidate = candidate
+        self.score = score
+        self.translationSource = translationSource
+        self.rejected = rejected
+    }
+
+    func canLock(for track: Track) -> Bool {
+        guard !rejected, score != nil else { return false }
+        if let manualSearchTrackKey {
+            return manualSearchTrackKey == track.key && candidate.timedLines(for: track) != nil
+        }
+        return candidate.score(for: track) != nil
+    }
 
     static func rank(_ candidates: [LyricCandidate], for track: Track,
                      sourceOrder: [MusicModel.LyricSource], rejecting rejectedIDs: Set<String> = []) -> [Self] {
@@ -320,7 +350,8 @@ enum LyricLookup {
     }
 
     @concurrent
-    static func ranked(for track: Track, sources: [Source], sourceOrder: [Source], rejecting rejectedIDs: Set<String> = [],
+    static func ranked(for track: Track, manualSelectionFor originalTrack: Track? = nil, sources: [Source],
+                       sourceOrder: [Source], rejecting rejectedIDs: Set<String> = [],
                        firstMatch: @escaping @MainActor @Sendable (RankedLyric) -> Void = { _ in }) async -> [RankedLyric] {
         let sources = sources.filter { $0 != .automatic && $0 != .local }
         let catalog = sources.contains(.netease)
@@ -345,7 +376,13 @@ enum LyricLookup {
             catalog?.cancel()
         }
         guard !Task.isCancelled else { return [] }
-        return await RankedLyric.rank(results.received, for: track, sourceOrder: sourceOrder, rejecting: rejectedIDs)
+        let ranked = await RankedLyric.rank(results.received, for: track, sourceOrder: sourceOrder, rejecting: rejectedIDs)
+        guard let originalTrack else { return ranked }
+        return ranked.map { result in
+            var result = result
+            result.manualSearchTrackKey = originalTrack.key
+            return result
+        }
     }
 
     private static func fetch(_ source: Source, for track: Track,

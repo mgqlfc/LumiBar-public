@@ -4,35 +4,52 @@ import WebKit
 
 struct AppleMusicSourceSettings: View {
     let music: MusicModel
-    @State private var login: AppleMusicLoginWindow?
-    @State private var message: String?
-    @State private var disconnecting = false
+    @ViewState private var login: AppleMusicLoginWindow?
+    @ViewState private var message: String?
+    @ViewState private var disconnecting = false
+    @ViewState private var authorizingKeychain = false
 
     private var connectionLabel: String {
         switch music.appleMusicLyricConnection {
         case .disconnected: "官方同步歌词，需要订阅"
         case let .connected(storefront): "已连接 · \(storefront.uppercased())"
         case .reconnect: "请重新连接 Apple Music"
+        case .keychainAccessRequired: "需要授权读取已保存的 Apple Music 连接"
         }
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                LyricSourceLabel(source: .appleMusic)
-                Text(message ?? connectionLabel).font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    LyricSourceLabel(source: .appleMusic)
+                    if message == nil {
+                        Text(connectionLabel).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if music.appleMusicLyricConnection == .keychainAccessRequired {
+                    Button("授权读取钥匙串…") {
+                        authorizingKeychain = true
+                        Task {
+                            defer { authorizingKeychain = false }
+                            await music.refreshAppleMusicLyricConnection(reload: true, allowKeychainPrompt: true)
+                        }
+                    }
+                } else if !music.appleMusicLyricConnection.canSearch {
+                    Button(music.appleMusicLyricConnection == .reconnect ? "重新连接…" : "连接…", action: connect)
+                        .accessibilityLabel("连接 Apple Music 歌词")
+                }
+                if music.appleMusicLyricConnection != .disconnected {
+                    Button("断开", action: disconnect).accessibilityLabel("断开 Apple Music 歌词")
+                }
             }
-            Spacer(minLength: 0)
-            if !music.appleMusicLyricConnection.canSearch {
-                Button(music.appleMusicLyricConnection == .reconnect ? "重新连接…" : "连接…", action: connect)
-                    .accessibilityLabel("连接 Apple Music 歌词")
-            }
-            if music.appleMusicLyricConnection != .disconnected {
-                Button("断开", action: disconnect).accessibilityLabel("断开 Apple Music 歌词")
+            if let message {
+                InlineNoticeBanner(kind: .error, message: message)
             }
         }
         .buttonStyle(.glass).controlSize(.small)
-        .disabled(music.previewSpectrum != nil || disconnecting)
+        .disabled(music.previewSpectrum != nil || disconnecting || authorizingKeychain)
         .task { await music.refreshAppleMusicLyricConnection() }
     }
 

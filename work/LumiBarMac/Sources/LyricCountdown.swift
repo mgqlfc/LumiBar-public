@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 struct LyricCountdown: Equatable {
     let nextIndex: Int
@@ -7,15 +8,15 @@ struct LyricCountdown: Equatable {
 
     var caption: String { isIntro ? "开场倒计时" : "间奏倒计时" }
 
-    static func opacity(of dot: Int, progress: Double) -> Double {
-        0.22 + 0.78 * min(1, max(0, progress * 3 - Double(dot)))
+    static func current(in lyrics: [Lyric], track: Track, position: Double, offset: Double,
+                        acceptsManualText: Bool) -> Self? {
+        guard let first = Lyric.firstVocal(in: lyrics, for: track, acceptsManualText: acceptsManualText) else { return nil }
+        return current(in: lyrics, track: track, position: position, offset: offset, firstVocal: first)
     }
 
     static func current(in lyrics: [Lyric], track: Track, position: Double, offset: Double,
-                        acceptsManualText: Bool) -> Self? {
-        guard position.isFinite, offset.isFinite,
-              let first = Lyric.firstVocal(in: lyrics, for: track, acceptsManualText: acceptsManualText) else { return nil }
-
+                        firstVocal first: (index: Int, time: Double)) -> Self? {
+        guard position.isFinite, offset.isFinite else { return nil }
         let isIntro = position < first.time
         let nextIndex: Int
         let start: Double
@@ -53,4 +54,27 @@ struct LyricCountdown: Equatable {
         return Self(nextIndex: nextIndex, progress: (position - start) / length, isIntro: isIntro)
     }
 
+}
+
+enum LyricCountdownDots {
+    static let size = CGSize(width: 20, height: 4)
+
+    static func draw(in context: CGContext, origin: CGPoint = .zero, scale: CGFloat = 1,
+                     progress: Double, ink: CGColor, highlightOnly: Bool = false) {
+        for index in 0..<3 {
+            let rect = CGRect(x: origin.x + CGFloat(index) * 8 * scale, y: origin.y,
+                              width: size.height * scale, height: size.height * scale)
+            if !highlightOnly {
+                context.setFillColor(ink.copy(alpha: ink.alpha * 0.22) ?? ink)
+                context.fillEllipse(in: rect)
+            }
+            let fill = min(1, max(0, progress * 3 - Double(index)))
+            guard fill > 0 else { continue }
+            context.saveGState()
+            context.clip(to: CGRect(x: rect.minX, y: rect.minY, width: rect.width * fill, height: rect.height))
+            context.setFillColor(ink)
+            context.fillEllipse(in: rect)
+            context.restoreGState()
+        }
+    }
 }

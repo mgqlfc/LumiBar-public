@@ -9,6 +9,16 @@ sdk="$(xcrun --sdk macosx --show-sdk-path)"
 IFS=. read -r sdk_major sdk_minor _ <<< "$(xcrun --sdk macosx --show-sdk-version)"
 arch="$(uname -m)"
 identity="${LUMIBAR_SIGN_IDENTITY:--}"
+local_identity="$HOME/Library/Application Support/LumiBar/Signing/identity"
+signing_options=()
+if [[ -z "${LUMIBAR_SIGN_IDENTITY+x}" && -f "$local_identity" ]]; then
+  identity="$(<"$local_identity")"
+  if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+    printf 'Invalid LumiBar local signing certificate fingerprint: %s\n' "$local_identity" >&2
+    exit 1
+  fi
+  signing_options=(--keychain "$HOME/Library/Keychains/login.keychain-db" --timestamp=none)
+fi
 compiler=(xcrun --sdk macosx swiftc -O -swift-version 6 -parse-as-library
   -sdk "$sdk" -module-cache-path "$output/ModuleCache")
 swift_options=()
@@ -22,7 +32,8 @@ qq_des="Vendor/QQMusicDES"
 xcrun --sdk macosx clang -arch "$arch" -mmacosx-version-min=27.0 -O2 -fvisibility=hidden -c "$qq_des/des.c" -o "$output/qq-des.o"
 xcrun --sdk macosx clang -arch "$arch" -mmacosx-version-min=27.0 -O2 -fvisibility=hidden -c "$qq_des/QQMusicDES.c" -o "$output/qq-qrc.o"
 "${compiler[@]}" -target "$arch-apple-macosx27.0" -module-name LumiBar -whole-module-optimization \
-  ${swift_options[@]+"${swift_options[@]}"} -I "$qq_des" Sources/*.swift "$output/qq-des.o" "$output/qq-qrc.o" \
+  ${swift_options[@]+"${swift_options[@]}"} -I "$qq_des" -I Shared/LocalKeychain \
+  Sources/*.swift "$output/qq-des.o" "$output/qq-qrc.o" \
   -o "$app/Contents/MacOS/LumiBar"
 cp "$qq_des/LICENSE.txt" "$app/Contents/Resources/QQMusicDES-LICENSE.txt"
 assets="../LumiBar/Assets"
@@ -52,5 +63,5 @@ for media_root in "${LUMIBAR_MEDIA_CONTROL_ROOT:-}" /opt/homebrew/opt/media-cont
   cp Resources/media-control-LICENSE.txt "$media_target/LICENSE"
   break
 done
-codesign --force --sign "$identity" "$app"
+codesign --force --sign "$identity" ${signing_options[@]+"${signing_options[@]}"} "$app"
 printf '%s\n' "$app"

@@ -1,6 +1,7 @@
 import Accelerate
 import CoreAudio
 import Foundation
+import Observation
 import Synchronization
 
 enum AudioPlayback {
@@ -23,14 +24,16 @@ enum AudioPlayback {
         guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &propertySize) == noErr,
               propertySize > 0 else { return main.map { [$0] } ?? [] }
         let count = Int(propertySize) / MemoryLayout<AudioObjectID>.stride
+        guard count > 0 else { return main.map { [$0] } ?? [] }
         var processes = [AudioObjectID](repeating: 0, count: count)
         let status = processes.withUnsafeMutableBytes {
             AudioObjectGetPropertyData(system, &address, 0, nil, &propertySize, $0.baseAddress!)
         }
         guard status == noErr else { return main.map { [$0] } ?? [] }
-        let matching = processes.filter { process in
+        let returnedCount = Int(propertySize) / MemoryLayout<AudioObjectID>.stride
+        let matching = processes.prefix(returnedCount).filter { process in
             if let main, process == main { return true }
-            guard let id = identifier(process) else { return false }
+            guard process != kAudioObjectUnknown, let id = identifier(process) else { return false }
             return id == bundleID || id.hasPrefix(bundleID + ".")
         }
         return matching.isEmpty ? main.map { [$0] } ?? [] : matching
@@ -58,15 +61,20 @@ enum AudioPlayback {
     }
 }
 
-@MainActor
+@MainActor @Observable
 final class Spectrum {
-    private var tap = AudioObjectID(kAudioObjectUnknown)
-    private var device = AudioObjectID(kAudioObjectUnknown)
-    private var callback: AudioDeviceIOProcID?
-    private var running = false
-    private var analyzer: Analyzer?
+    @ObservationIgnored private var tap = AudioObjectID(kAudioObjectUnknown)
+    @ObservationIgnored private var device = AudioObjectID(kAudioObjectUnknown)
+    @ObservationIgnored private var callback: AudioDeviceIOProcID?
+    @ObservationIgnored private var running = false
+    private(set) var hasActiveInput = false
+    @ObservationIgnored private var analyzer: Analyzer?
 
     var levels: [Double] { analyzer?.levels ?? Array(repeating: 0, count: 8) }
+
+    func refreshInputAvailability() {
+        if !hasActiveInput, analyzer?.hasProducedFrame == true { hasActiveInput = true }
+    }
 
     func start(pid: pid_t, bundleID: String) -> Bool {
         stop()
@@ -129,6 +137,7 @@ final class Spectrum {
         if device != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(device) }
         if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
         running = false
+        hasActiveInput = false
         callback = nil
         device = kAudioObjectUnknown
         tap = kAudioObjectUnknown
@@ -143,9 +152,11 @@ private final class Analyzer: @unchecked Sendable {
     private let window: [Float]
     private let bands: [Range<Int>]
     private let packed = Atomic<UInt64>(0)
+    private let producedFrame = Atomic<Bool>(false)
     private var real = [Float](repeating: 0, count: count)
     private var imaginary = [Float](repeating: 0, count: count)
     private var cursor = 0
+    private var publishedFirstFrame = false
 
     init?(sampleRate: Double) {
         guard sampleRate > 0, let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2)) else { return nil }
@@ -161,6 +172,8 @@ private final class Analyzer: @unchecked Sendable {
     }
 
     deinit { vDSP_destroy_fftsetup(setup) }
+
+    var hasProducedFrame: Bool { producedFrame.load(ordering: .acquiring) }
 
     var levels: [Double] {
         let snapshot = packed.load(ordering: .relaxed)
@@ -195,5 +208,9 @@ private final class Analyzer: @unchecked Sendable {
             frame |= UInt64(level * 255) << (index * 8)
         }
         packed.store(frame, ordering: .relaxed)
+        if !publishedFirstFrame {
+            producedFrame.store(true, ordering: .releasing)
+            publishedFirstFrame = true
+        }
     }
 }

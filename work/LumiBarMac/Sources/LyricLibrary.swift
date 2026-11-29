@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import ImageIO
 import Observation
+import Synchronization
 import UniformTypeIdentifiers
 
 enum LyricLibraryRematchGroup: String, CaseIterable {
@@ -18,6 +20,9 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
         let artist: String
         let points: Int?
         let reasons: [String]
+        let duration: Double?
+        let hasWordTiming: Bool?
+        let hasTranslation: Bool?
 
         init(_ match: RankedLyric) {
             id = match.id
@@ -26,6 +31,10 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
             artist = match.candidate.recording.artist
             points = match.score?.points
             reasons = match.rejected ? ["已标记为匹配错误"] : (match.score?.reasons ?? ["录音或时间轴不匹配"])
+            let candidate = match.candidate
+            duration = candidate.recording.duration.isFinite && candidate.recording.duration > 0 ? candidate.recording.duration : nil
+            hasWordTiming = candidate.lines.contains { !$0.words.isEmpty }
+            hasTranslation = candidate.lines.contains { $0.translation?.isEmpty == false }
         }
     }
 
@@ -46,6 +55,7 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     var locked = false
     var manuallySelectedSource: Bool?
     var edited: Bool?
+    var instrumental: Bool?
     var lines: [Lyric] = []
     var decisions: [Decision] = []
     var cover: Data?
@@ -74,10 +84,12 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
         }
     }
     var hasTranslation: Bool { lines.contains { $0.translation?.isEmpty == false } }
+    var isInstrumental: Bool { instrumental == true }
 
     func retainingTimeline(from saved: Self) -> Self {
         var merged = lines.isEmpty && !saved.lines.isEmpty ? saved : self
         if !decisions.isEmpty { merged.decisions = decisions }
+        merged.instrumental = instrumental ?? saved.instrumental
         merged.cover = cover ?? saved.cover
         merged.written = written ?? saved.written
         return merged
@@ -145,6 +157,7 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
         visible.locked = preferred.locked
         visible.manuallySelectedSource = preferred.manuallySelectedSource
         visible.edited = preferred.edited
+        visible.instrumental = records.contains(where: \.isInstrumental)
         visible.updated = preferred.updated
         visible.cover = preferred.cover ?? records.compactMap(\.cover).first
         var seen = Set<String>()
@@ -163,9 +176,13 @@ final class LyricLibrary {
     private var records: [String: LyricLibraryEntry] = [:]
     private var memberKeys: [String: [String]] = [:]
     private var groupIDs: [String: String] = [:]
-    @ObservationIgnored private var deletingKeys = Set<String>()
+    @ObservationIgnored private var deletingKeys: [String: Int] = [:]
     @ObservationIgnored private let disk: LyricLibraryDisk
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var erasedDuringLoad: Set<String> = []
+    @ObservationIgnored private var pendingWrite: Task<Result<Void, any Error>, Never>?
+    @ObservationIgnored private let diskWrites = DispatchGroup()
+    @ObservationIgnored private var pendingErases: [PendingLyricErase] = []
 
     init(directory: URL? = nil) {
         disk = LyricLibraryDisk(folder: directory ?? URL.applicationSupportDirectory.appending(path: "LumiBar/LyricLibrary"))
@@ -181,7 +198,7 @@ final class LyricLibrary {
         let previousKeys = Set(records.keys)
         let load = Task {
             let saved = await disk.readAll()
-            for entry in saved where !deletingKeys.contains(entry.id) {
+            for entry in saved where deletingKeys[entry.id] == nil && !erasedDuringLoad.contains(entry.id) {
                 if let current = records[entry.id] {
                     records[entry.id] = (current.written ?? current.updated) >= (entry.written ?? entry.updated)
                         ? current.retainingTimeline(from: entry) : entry.retainingTimeline(from: current)
@@ -192,6 +209,7 @@ final class LyricLibrary {
             refreshGroups()
             loaded = true
             loading = false
+            erasedDuringLoad.removeAll()
             loadTask = nil
         }
         loadTask = load
@@ -218,6 +236,7 @@ final class LyricLibrary {
         entry.locked = locked
         entry.manuallySelectedSource = manuallySelectedSource ? true : nil
         entry.edited = edited ? true : nil
+        entry.instrumental = old?.instrumental ?? entries[id(for: track)]?.instrumental
         entry.lines = lines
         entry.decisions = decisions?.map(LyricLibraryEntry.Decision.init) ?? old?.decisions ?? []
         entry.cover = (pendingCover?.key == entry.id ? pendingCover?.data : nil) ?? old?.cover
@@ -234,7 +253,7 @@ final class LyricLibrary {
     }
 
     func storeCover(_ data: Data, for key: String) async {
-        guard let cover = await Self.thumbnail(data) else { return }
+        guard let cover = await Self.thumbnail(data), !Task.isCancelled, deletingKeys[key] == nil else { return }
         if var entry = records[key] {
             guard entry.cover != cover else { return }
             entry.cover = cover
@@ -257,6 +276,24 @@ final class LyricLibrary {
             entry.locked = false
             entry.manuallySelectedSource = nil
             save(entry)
+        }
+    }
+
+    func setInstrumental(_ instrumental: Bool, for songs: [LyricLibraryEntry], persist: Bool) {
+        var seen = Set<String>()
+        let updates = songs.flatMap { song in
+            keys(for: song.id).compactMap { key -> LyricLibraryEntry? in
+                guard seen.insert(key).inserted else { return nil }
+                guard var entry = records[key] ?? (key == song.id ? song : nil) else { return nil }
+                entry.instrumental = instrumental
+                return entry
+            }
+        }
+        if persist {
+            save(updates)
+        } else {
+            for entry in updates { records[entry.id] = entry }
+            refreshGroups()
         }
     }
 
@@ -283,14 +320,56 @@ final class LyricLibrary {
 
     func keys(for key: String) -> [String] { memberKeys[id(for: key)] ?? [key] }
 
-    func erase(keys: [String], localFiles: [URL]) async throws {
-        let removed = Set(keys)
-        deletingKeys.formUnion(removed)
-        defer { deletingKeys.subtract(removed) }
-        try await disk.erase(keys: keys, localFiles: localFiles, at: .now)
-        for key in removed { records.removeValue(forKey: key) }
-        if let pendingCover, removed.contains(pendingCover.key) { self.pendingCover = nil }
-        refreshGroups()
+    func erase(keys: [String], localFiles: [URL], onCommit: @escaping @MainActor () -> Void = {}) async throws {
+        let erase = PendingLyricErase(keys: Set(keys), onCommit: onCommit)
+        let date = Date.now
+        for key in erase.keys { deletingKeys[key, default: 0] += 1 }
+        pendingErases.append(erase)
+        defer { completePendingErases() }
+        let write = enqueueWrite { [disk] in
+            do {
+                try await disk.erase(keys: keys, localFiles: localFiles, at: date)
+                erase.succeeded.withLock { $0 = true }
+            } catch {
+                erase.succeeded.withLock { $0 = false }
+                throw error
+            }
+        }
+        try await write.value.get()
+    }
+
+    fileprivate func completePendingErases() {
+        // Commit each completed disk deletion once, including when the quit loop cannot resume Task continuations.
+        var completed: [(PendingLyricErase, Bool)] = []
+        pendingErases.removeAll { erase in
+            guard let succeeded = erase.succeeded.withLock({ $0 }) else { return false }
+            completed.append((erase, succeeded))
+            return true
+        }
+        for (erase, succeeded) in completed {
+            for key in erase.keys {
+                let remaining = deletingKeys[key, default: 1] - 1
+                deletingKeys[key] = remaining > 0 ? remaining : nil
+            }
+            guard succeeded else { continue }
+            if loadTask != nil { erasedDuringLoad.formUnion(erase.keys) }
+            for key in erase.keys { records.removeValue(forKey: key) }
+            if let pendingCover, erase.keys.contains(pendingCover.key) { self.pendingCover = nil }
+            refreshGroups()
+            erase.onCommit()
+        }
+    }
+
+    func flushPendingWrites() async {
+        while hasPendingDiskWrites, let pendingWrite { _ = await pendingWrite.value }
+        completePendingErases()
+    }
+
+    private var hasPendingDiskWrites: Bool { diskWrites.wait(timeout: .now()) == .timedOut }
+    var hasPendingWrites: Bool { hasPendingDiskWrites || !pendingErases.isEmpty }
+
+    func finishPendingWrites(for app: NSApplication) {
+        LyricLibraryTermination(library: self, app: app).start()
     }
 
     private func refreshGroups() {
@@ -325,7 +404,7 @@ final class LyricLibrary {
 
     private func save(_ updates: [LyricLibraryEntry]) {
         let now = Date.now
-        let snapshots = updates.filter { !deletingKeys.contains($0.id) }.map { update in
+        let snapshots = updates.filter { deletingKeys[$0.id] == nil }.map { update in
             var entry = update
             entry.written = now
             records[entry.id] = entry
@@ -334,9 +413,28 @@ final class LyricLibrary {
         }
         guard !snapshots.isEmpty else { return }
         refreshGroups()
-        Task {
+        enqueueWrite { [disk] in
             for snapshot in snapshots { await disk.save(snapshot) }
         }
+    }
+
+    @discardableResult
+    private func enqueueWrite(_ operation: @escaping @Sendable () async throws -> Void) -> Task<Result<Void, any Error>, Never> {
+        let predecessor = hasPendingDiskWrites ? pendingWrite : nil
+        diskWrites.enter()
+        // The ordered disk queue can finish while AppKit is running its modal quit loop.
+        let write = Task.detached(priority: .utility) { [diskWrites] in
+            defer { diskWrites.leave() }
+            _ = await predecessor?.value
+            do {
+                try await operation()
+                return Result<Void, any Error>.success(())
+            } catch {
+                return .failure(error)
+            }
+        }
+        pendingWrite = write
+        return write
     }
 
     @concurrent
@@ -351,6 +449,54 @@ final class LyricLibrary {
         guard let target = CGImageDestinationCreateWithData(buffer, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(target, image, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
         return CGImageDestinationFinalize(target) ? buffer as Data : nil
+    }
+}
+
+@MainActor
+private final class PendingLyricErase {
+    let keys: Set<String>
+    let onCommit: @MainActor () -> Void
+    nonisolated let succeeded = Mutex<Bool?>(nil)
+
+    init(keys: Set<String>, onCommit: @escaping @MainActor () -> Void) {
+        self.keys = keys
+        self.onCommit = onCommit
+    }
+}
+
+@MainActor
+private final class LyricLibraryTermination: NSObject {
+    private let library: LyricLibrary
+    private let app: NSApplication
+    private let deadline = ContinuousClock.now + .milliseconds(2500)
+    private var timer: Timer?
+
+    init(library: LyricLibrary, app: NSApplication) {
+        self.library = library
+        self.app = app
+    }
+
+    func start() {
+        let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(checkForCompletion),
+                          userInfo: nil, repeats: true)
+        self.timer = timer
+        // A quit requested from the main dispatch queue can suspend that queue and the
+        // main actor until AppKit receives its reply. This timer also runs in the modal mode.
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        RunLoop.main.add(timer, forMode: .common)
+        Task { @MainActor [weak self, library] in
+            await library.flushPendingWrites()
+            self?.checkForCompletion()
+        }
+    }
+
+    @objc private func checkForCompletion() {
+        guard let timer else { return }
+        library.completePendingErases()
+        guard !library.hasPendingWrites || ContinuousClock.now >= deadline else { return }
+        timer.invalidate()
+        self.timer = nil
+        app.reply(toApplicationShouldTerminate: true)
     }
 }
 

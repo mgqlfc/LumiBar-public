@@ -3,6 +3,18 @@ import Foundation
 
 enum SystemMedia {
     struct Snapshot: Decodable, Sendable {
+        private struct MetadataField: Decodable, Sendable {
+            let text: String?
+            let flag: Bool?
+
+            init(from decoder: Decoder) throws {
+                let value = try decoder.singleValueContainer()
+                text = try? value.decode(String.self)
+                flag = (try? value.decode(Bool.self))
+                    ?? (try? value.decode(Int.self)).flatMap { (0...1).contains($0) ? $0 == 1 : nil }
+            }
+        }
+
         let bundleIdentifier: String?
         let processIdentifier: Int32?
         let title: String?
@@ -14,10 +26,89 @@ enum SystemMedia {
         let playing: Bool?
         let playbackRate: Double?
         let artworkData: String?
+        private let mediaType: MetadataField?
+        private let isMusicApp: MetadataField?
+        private let isAdvertisement: MetadataField?
+        private let contentItemIdentifier: MetadataField?
+
+        private var durationSeconds: Double { min(86_400, max(0, (durationMicros ?? 0) / 1_000_000)) }
+
+        private func browserLyricOrigin(for player: Player) -> BrowserLyricOrigin? {
+            guard player.isBrowser else { return nil }
+            guard let content = contentItemIdentifier?.text else { return .unverified }
+            if content.hasPrefix("spotify:track:") { return .musicSite }
+            if content.hasPrefix("spotify:episode:") { return .videoSite }
+            guard let url = URL(string: content), url.scheme?.lowercased() == "https",
+                  url.user == nil, url.password == nil, let host = url.host?.lowercased() else { return .unverified }
+            switch host {
+            case "music.apple.com", "music.youtube.com": return .musicSite
+            case "open.spotify.com" where url.pathComponents.contains("track"): return .musicSite
+            case "open.spotify.com" where url.pathComponents.contains("episode"): return .videoSite
+            case "youtu.be", "b23.tv", "bilibili.com", "youtube.com": return .videoSite
+            default:
+                return host.hasSuffix(".bilibili.com") || host.hasSuffix(".youtube.com") ? .videoSite : .unverified
+            }
+        }
+
+        private func lyricMediaKind(for player: Player) -> LyricMediaKind {
+            if isAdvertisement?.flag == true { return .playbackOnly }
+            switch mediaType?.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "video", "movie", "podcast", "mrmediaremotemediatypevideo", "mrmediaremotemediatypepodcast",
+                 "kmrmediaremotenowplayinginfotypevideo":
+                return .playbackOnly
+            case "music", "mrmediaremotemediatypemusic", "kmrmediaremotenowplayinginfotypemusic":
+                return .music
+            default:
+                break
+            }
+            if let content = contentItemIdentifier?.text {
+                if content.hasPrefix("spotify:episode:") { return .playbackOnly }
+                if content.hasPrefix("spotify:track:") { return .music }
+                if let url = URL(string: content), url.scheme?.lowercased() == "https" {
+                    let path = url.pathComponents
+                    switch url.host?.lowercased() {
+                    case "music.apple.com" where path.contains("song") || (path.contains("album") && url.query != nil),
+                         "open.spotify.com" where path.contains("track"),
+                         "music.youtube.com" where url.path == "/watch":
+                        return .music
+                    case "open.spotify.com" where path.contains("episode"):
+                        return .playbackOnly
+                    default:
+                        break
+                    }
+                }
+            }
+            return Player.allCases.contains(player) || isMusicApp?.flag == true ? .music : .uncertain
+        }
 
         func matches(_ track: Track) -> Bool {
-            bundleIdentifier == track.player.rawValue && title == track.title
+            matchesSession(track) && title == track.title
+        }
+
+        func matchesRecording(_ track: Track) -> Bool {
+            return matches(track)
+                && (artist?.isEmpty != false || track.artist.isEmpty || artist == track.artist)
+                && (album?.isEmpty != false || track.album.isEmpty || album == track.album)
+                && (durationSeconds == 0 || track.duration <= 0 || abs(durationSeconds - track.duration) < 1
+                    || AppleMusicWebPlayback.reads(track))
+        }
+
+        private func matchesSession(_ track: Track) -> Bool {
+            bundleIdentifier == track.player.rawValue
                 && (processIdentifier == nil || processIdentifier == track.pid)
+        }
+
+        func matches(_ track: Track, allowingTrackChanges: Bool) -> Bool {
+            matches(track) || (allowingTrackChanges && track.pid > 0
+                && processIdentifier == track.pid && matchesSession(track))
+        }
+
+        func acceptsVerifiedWebCommand(for track: Track) -> Bool {
+            guard let origin = browserLyricOrigin(for: track.player) else { return true }
+            guard track.browserLyricOrigin == .musicSite, lyricMediaKind(for: track.player) != .playbackOnly else {
+                return false
+            }
+            return origin == .musicSite || (origin == .unverified && matchesRecording(track))
         }
 
         @MainActor func track(at date: Date) -> Track? {
@@ -30,13 +121,23 @@ enum SystemMedia {
             let isPlaying = playing ?? (reportedRate > 0)
             let rate = isPlaying ? (reportedRate > 0 ? reportedRate : 1) : 0
             let elapsed = (elapsedTimeMicros ?? 0) / 1_000_000
-            let duration = min(86_400, max(0, (durationMicros ?? 0) / 1_000_000))
             let reportedAt = timestampEpochMicros.map { Date(timeIntervalSince1970: $0 / 1_000_000) }
             return Track(player: player, title: title, artist: artist ?? "", album: album ?? "",
-                         duration: duration, position: max(0, elapsed), playing: isPlaying,
+                         duration: durationSeconds, position: max(0, elapsed), playing: isPlaying,
                          artworkURL: nil, pid: processIdentifier ?? app?.processIdentifier ?? 0,
                          observedAt: min(date, reportedAt ?? date), estimatedPosition: elapsedTimeMicros == nil,
-                         systemSession: true, playbackRate: rate)
+                         systemSession: true, playbackRate: rate, lyricMediaKind: lyricMediaKind(for: player),
+                         browserLyricOrigin: browserLyricOrigin(for: player))
+        }
+
+        @MainActor func calibrating(_ current: Track, at date: Date) -> Track? {
+            guard let elapsedTimeMicros, elapsedTimeMicros.isFinite, elapsedTimeMicros >= 0,
+                  matchesRecording(current), let sample = track(at: date), sample.pid == current.pid,
+                  sample.playing == current.playing, sample.playbackRate == current.playbackRate else { return nil }
+            var updated = current
+            updated.setPlaybackPosition(sample.position, at: sample.observedAt)
+            updated.estimatedPosition = false
+            return updated
         }
     }
 
@@ -78,13 +179,16 @@ enum SystemMedia {
             guard reported.key == before.key, reported.pid == before.pid, reported.systemSession,
                   !reported.estimatedPosition, reported.position.isFinite else { return false }
             let delay = reported.observedAt.timeIntervalSince(sentAt)
-            guard delay >= -0.125, reported.observedAt != before.observedAt || reported.position != before.position
+            guard delay >= (before.webDurationVerified ? 0 : -0.125),
+                  reported.observedAt != before.observedAt || reported.position != before.position
             else { return false }
 
             // The player may report the new anchor after playback has already advanced from the target.
             let advance = reported.playing ? max(0, delay) * reported.playbackRate : 0
-            let lower = target - positionTolerance
-            let upper = min(before.duration, target + advance) + positionTolerance
+            // The web player's AX slider reports whole seconds.
+            let tolerance = before.webDurationVerified ? 1.0 : positionTolerance
+            let lower = target - tolerance
+            let upper = min(before.duration, target + advance) + tolerance
             let originalPosition = before.position(at: reported.observedAt)
             let minimumJump = min(0.60, abs(target - before.position(at: sentAt)) / 2)
             return reported.position >= lower && reported.position <= upper
@@ -100,26 +204,7 @@ enum SystemMedia {
     }
 
     static func stream(using executable: URL) -> AsyncStream<Data> {
-        AsyncStream { continuation in
-            let process = Process()
-            let pipe = Pipe()
-            process.executableURL = executable
-            process.arguments = ["stream", "--no-diff", "--micros", "--no-artwork"]
-            process.standardOutput = pipe
-            process.standardError = FileHandle.nullDevice
-            let reader = pipe.fileHandleForReading
-            continuation.onTermination = { _ in
-                reader.readabilityHandler = nil
-                if process.isRunning { process.terminate() }
-            }
-            reader.readabilityHandler = { handle in
-                let bytes = handle.availableData
-                if bytes.isEmpty { continuation.finish() }
-                else { continuation.yield(bytes) }
-            }
-            do { try process.run() }
-            catch { continuation.finish() }
-        }
+        MediaSubprocess.stream(executable, arguments: ["stream", "--no-diff", "--micros", "--no-artwork"])
     }
 
     static func snapshot(using executable: URL, artwork: Bool = false, timeout: TimeInterval = 3) async -> Snapshot? {
@@ -128,7 +213,8 @@ enum SystemMedia {
         return try? JSONDecoder().decode(Snapshot.self, from: data)
     }
 
-    static func send(_ command: Command, to track: Track, using executable: URL) async -> CommandReceipt? {
+    static func send(_ command: Command, to track: Track, using executable: URL,
+                     allowingTrackChanges: Bool, onlyVerifiedWebMusic: Bool) async -> CommandReceipt? {
         guard let arguments = command.arguments else { return nil }
         var observation: Snapshot?
         if case .seek(let target) = command {
@@ -139,31 +225,25 @@ enum SystemMedia {
         }
         if case .seek = command, observation?.bundleIdentifier == nil, !Task.isCancelled {
             observation = await snapshot(using: executable, timeout: 0.65)
+        } else if allowingTrackChanges {
+            // During a skip, Now Playing may briefly clear the session between songs.
+            for _ in 0..<2 where observation?.bundleIdentifier == nil && !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return nil }
+                observation = await snapshot(using: executable, timeout: 0.65)
+            }
         }
-        guard let observation, observation.matches(track), !Task.isCancelled else { return nil }
+        guard let observation, observation.matches(track, allowingTrackChanges: allowingTrackChanges),
+              !onlyVerifiedWebMusic || observation.acceptsVerifiedWebCommand(for: track),
+              !Task.isCancelled else { return nil }
         let sentAt = Date.now
         guard await invoke(executable, arguments) != nil else { return nil }
         return CommandReceipt(before: observation, sentAt: sentAt)
     }
 
     private static func invoke(_ executable: URL, _ arguments: [String], timeout: TimeInterval = 3) async -> Data? {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                let pipe = Pipe()
-                process.executableURL = executable
-                process.arguments = arguments
-                process.standardOutput = pipe
-                process.standardError = FileHandle.nullDevice
-                do { try process.run() }
-                catch { continuation.resume(returning: nil); return }
-                let timeoutTask = DispatchWorkItem { if process.isRunning { process.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutTask)
-                let result = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                timeoutTask.cancel()
-                continuation.resume(returning: process.terminationStatus == 0 ? result : nil)
-            }
-        }
+        guard case .exited(status: 0, output: let data) = await MediaSubprocess.capture(
+            executable, arguments: arguments, timeout: timeout
+        ) else { return nil }
+        return data
     }
 }

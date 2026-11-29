@@ -1,10 +1,11 @@
 import Foundation
 import LocalAuthentication
+import LocalKeychain
 import Security
 
 actor AppleMusicLyrics {
     enum Connection: Equatable, Sendable {
-        case disconnected, connected(storefront: String), reconnect
+        case disconnected, connected(storefront: String), reconnect, keychainAccessRequired
 
         var canSearch: Bool { if case .connected = self { true } else { false } }
     }
@@ -95,12 +96,14 @@ actor AppleMusicLyrics {
     }()
     private var account: Account?
     private var loaded = false
+    private var keychainAccessRequired = false
     private var rejected = false
     private var revision = 0
     private var renewal: Task<Account, Error>?
 
-    func connection() -> Connection {
-        loadSavedAccount()
+    func connection(allowKeychainPrompt: Bool = false) -> Connection {
+        loadSavedAccount(allowKeychainPrompt: allowKeychainPrompt)
+        if keychainAccessRequired { return .keychainAccessRequired }
         guard let account else { return .disconnected }
         if rejected || account.expiry.map({ $0 <= .now }) == true { return .reconnect }
         return .connected(storefront: account.storefront)
@@ -113,9 +116,10 @@ actor AppleMusicLyrics {
         let linked = try await authorize(token: token, expiry: expires)
         try Task.checkCancellation()
         guard expected == revision else { throw CancellationError() }
-        try store(linked)
+        try store(linked, allowKeychainPrompt: true)
         account = linked
         loaded = true
+        keychainAccessRequired = false
         rejected = false
     }
 
@@ -125,6 +129,7 @@ actor AppleMusicLyrics {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw Failure.keychain }
         account = nil
         loaded = true
+        keychainAccessRequired = false
         rejected = false
     }
 
@@ -232,7 +237,8 @@ actor AppleMusicLyrics {
         do {
             let refreshed = try await task.value
             guard self.revision == revision else { throw CancellationError() }
-            try store(refreshed)
+            // Updating the cached client token can wait if the keychain would need to prompt.
+            try? store(refreshed, allowKeychainPrompt: false)
             account = refreshed
             return refreshed
         } catch Failure.account {
@@ -329,15 +335,34 @@ actor AppleMusicLyrics {
          kSecAttrAccount as String: "LumiBar Apple Music", kSecAttrSynchronizable as String: false]
     }
 
-    private func loadSavedAccount() {
-        guard !loaded else { return }
+    private static func keychainQuery(allowPrompt: Bool) -> [String: Any] {
+        guard !allowPrompt else { return keychainQuery }
         let authentication = LAContext()
         authentication.interactionNotAllowed = true
-        var query = Self.keychainQuery
-        query[kSecReturnData as String] = true
+        var query = keychainQuery
         query[kSecUseAuthenticationContext as String] = authentication
+        return query
+    }
+
+    private static func keychainOperation(allowPrompt: Bool, _ operation: () -> OSStatus) -> OSStatus {
+        guard !allowPrompt else { return operation() }
+        // This actor runs the synchronous operations serially. Restore the process policy before returning.
+        var previous = DarwinBoolean(true)
+        let status = LumiBarBeginSilentKeychainOperation(&previous)
+        guard status == errSecSuccess else { return status }
+        defer { LumiBarEndSilentKeychainOperation(previous.boolValue) }
+        return operation()
+    }
+
+    private func loadSavedAccount(allowKeychainPrompt: Bool) {
+        guard !loaded, !keychainAccessRequired || allowKeychainPrompt else { return }
+        var query = Self.keychainQuery(allowPrompt: allowKeychainPrompt)
+        query[kSecReturnData as String] = true
         var value: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &value)
+        let status = Self.keychainOperation(allowPrompt: allowKeychainPrompt) {
+            SecItemCopyMatching(query as CFDictionary, &value)
+        }
+        keychainAccessRequired = status != errSecSuccess && status != errSecItemNotFound
         if status == errSecSuccess {
             account = (value as? Data).flatMap { try? JSONDecoder().decode(Account.self, from: $0) }
             loaded = true
@@ -346,13 +371,16 @@ actor AppleMusicLyrics {
         }
     }
 
-    private func store(_ account: Account) throws {
+    private func store(_ account: Account, allowKeychainPrompt: Bool) throws {
         let data = try JSONEncoder().encode(account)
         let attributes = [kSecValueData as String: data]
-        let result = SecItemUpdate(Self.keychainQuery as CFDictionary, attributes as CFDictionary)
-        if result == errSecItemNotFound {
-            let item = Self.keychainQuery.merging(attributes) { _, new in new }
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Failure.keychain }
-        } else if result != errSecSuccess { throw Failure.keychain }
+        let query = Self.keychainQuery(allowPrompt: allowKeychainPrompt)
+        let result = Self.keychainOperation(allowPrompt: allowKeychainPrompt) {
+            let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+            guard status == errSecItemNotFound else { return status }
+            let item = query.merging(attributes) { _, new in new }
+            return SecItemAdd(item as CFDictionary, nil)
+        }
+        guard result == errSecSuccess else { throw Failure.keychain }
     }
 }

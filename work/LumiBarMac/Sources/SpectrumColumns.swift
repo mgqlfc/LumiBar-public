@@ -87,16 +87,18 @@ struct SpectrumColumns: View {
     let levels: [Double]
     let color: Color
     let opacity: Double
+    var columnCount = 40
+    var solid = false
 
     var body: some View {
         Canvas { context, size in
             guard !levels.isEmpty else { return }
-            let count = 40
+            let count = columnCount
             let step = size.width / Double(count)
             let barWidth = max(0.8, step * 0.46)
             let gradient = Gradient(colors: [color.opacity(opacity), .clear])
             for index in 0..<count {
-                let position = Double(index) * Double(levels.count - 1) / Double(count - 1)
+                let position = Double(index) * Double(levels.count - 1) / Double(max(1, count - 1))
                 let lower = Int(position)
                 let upper = min(lower + 1, levels.count - 1)
                 let fraction = position - Double(lower)
@@ -104,9 +106,13 @@ struct SpectrumColumns: View {
                 let height = min(size.height, max(1, level * size.height))
                 let rect = CGRect(x: step * Double(index) + (step - barWidth) / 2,
                                   y: size.height - height, width: barWidth, height: height)
-                context.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
-                             with: .linearGradient(gradient, startPoint: CGPoint(x: 0, y: rect.minY),
-                                                   endPoint: CGPoint(x: 0, y: size.height)))
+                let path = Path(roundedRect: rect, cornerRadius: barWidth / 2)
+                if solid {
+                    context.fill(path, with: .color(color.opacity(opacity)))
+                } else {
+                    context.fill(path, with: .linearGradient(gradient, startPoint: CGPoint(x: 0, y: rect.minY),
+                                                             endPoint: CGPoint(x: 0, y: size.height)))
+                }
             }
         }
         .allowsHitTesting(false)

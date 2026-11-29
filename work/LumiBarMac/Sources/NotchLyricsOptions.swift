@@ -1,8 +1,13 @@
 import Foundation
 
 struct NotchLyricsOptions: Codable, Equatable {
+    enum CompactTranslationColor: String, Codable {
+        case artist, original
+    }
+
     static let hideWhenPausedLabel = "暂停播放时自动隐藏歌词"
     static let hideInFullScreenLabel = "全屏时自动隐藏歌词"
+    static let webMusicOnlyLabel = "网页播放仅接收音乐站"
     static let translationOpacityRange = 0.72...0.96
     static let compactWidthRange = 192.0...420.0
     static let compactHeightRange = 64.0...144.0
@@ -33,6 +38,7 @@ struct NotchLyricsOptions: Codable, Equatable {
     // Older releases require this key when they read the saved settings.
     private var translationColor = "#A6C4BA"
     private var contextualOpacity: Double?
+    private var savedCompactTranslationColor: CompactTranslationColor?
     var shadow = 0.6
     var showIntroMetadata = true
     var showCountdown = true
@@ -48,6 +54,7 @@ struct NotchLyricsOptions: Codable, Equatable {
     private var hoverFade: Bool?
     private var hideWhenPaused: Bool?
     private var hideInFullScreen: Bool?
+    private var webMusicOnly: Bool?
     private var reducedLightTextShadow: Bool?
     private var roundedTopCorners: Bool?
     private var hdrLyricHighlights: Bool?
@@ -78,6 +85,11 @@ struct NotchLyricsOptions: Codable, Equatable {
     var hidesInFullScreen: Bool {
         get { hideInFullScreen ?? false }
         set { hideInFullScreen = newValue }
+    }
+
+    var onlyAcceptsVerifiedWebMusic: Bool {
+        get { webMusicOnly ?? false }
+        set { webMusicOnly = newValue }
     }
 
     var reducesLightTextShadow: Bool {
@@ -175,6 +187,11 @@ struct NotchLyricsOptions: Codable, Equatable {
             contextualOpacity = Self.bounded(newValue, in: Self.translationOpacityRange,
                                               fallback: Self.defaultTranslationOpacity)
         }
+    }
+
+    var compactTranslationColor: CompactTranslationColor {
+        get { savedCompactTranslationColor ?? .artist }
+        set { savedCompactTranslationColor = newValue }
     }
 
     static func load(from defaults: UserDefaults) -> Self {

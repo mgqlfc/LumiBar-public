@@ -3,6 +3,8 @@ import QuartzCore
 
 @MainActor
 final class AttachedLyricsTools: NSView, NSMenuDelegate {
+    static let optionsTitle = "歌词与音量"
+
     private struct Tool {
         let item: AttachedLyricsHeader.Item
         let name: String
@@ -18,9 +20,9 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     }
 
     private static let tools = [
-        Tool(item: .options, name: "歌词选项", symbol: "ellipsis", identifier: "options", x: 0, width: 20),
-        Tool(item: .volumeDown, name: "降低音量一格", symbol: "speaker.minus", identifier: "volumeDown", x: 23, width: 22),
-        Tool(item: .volumeUp, name: "提高音量一格", symbol: "speaker.plus", identifier: "volumeUp", x: 48, width: 22)
+        Tool(item: .options, name: optionsTitle, symbol: "ellipsis", identifier: "options", x: 0, width: 20),
+        Tool(item: .offsetDown, name: "歌词时移减 0.2 秒", symbol: "minus", identifier: "offsetDown", x: 23, width: 22),
+        Tool(item: .offsetUp, name: "歌词时移加 0.2 秒", symbol: "plus", identifier: "offsetUp", x: 48, width: 22)
     ]
     nonisolated static let sideInset: CGFloat = 6
     static let width: CGFloat = 70 + 2 * sideInset
@@ -39,12 +41,8 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     private var buttons: [ToolButton] = []
     private var currentHover: AttachedLyricsHeader.Item?
     private var currentCover: NSColor?
-    private var volumeAvailable = false
-    private var volumeCheckedAt: CFTimeInterval = -.infinity
-    private weak var offsetCard: OffsetMenuCard?
     private weak var optionsMenu: NSMenu?
     private var opensLibraryAfterMenu = false
-    private var animatesFeedback = false
     var isShowingOptions: Bool { optionsMenu != nil }
 
     init(music: MusicModel, prepareMenu: @escaping () -> Void, openLyricLibrary: @escaping () -> Void) {
@@ -107,21 +105,17 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     }
 
     func update(header: AttachedLyricsHeader, cover: NSColor?, animated: Bool) {
-        let now = CACurrentMediaTime()
-        if now - volumeCheckedAt >= 0.5 {
-            volumeAvailable = SystemOutputVolume.isAdjustable
-            volumeCheckedAt = now
-        }
-        animatesFeedback = animated
-        offsetCard?.refresh()
         let tintChanged = currentHover != header.hovered || currentCover != cover
         for (tool, button) in zip(Self.tools, buttons) {
             if tintChanged || button.contentTintColor == nil {
                 button.contentTintColor = header.tint(for: tool.item, cover: cover)
             }
-            if tool.item.adjustsVolume, button.isEnabled != volumeAvailable {
-                button.isEnabled = volumeAvailable
-                button.setAccessibilityHelp(volumeAvailable ? tool.name : "当前输出设备的音量由设备控制")
+            if let delta = tool.item.offsetDelta {
+                let offset = music.offset
+                let enabled = music.currentTrackAllowsLyrics && (delta < 0 ? offset > -60 : offset < 60)
+                if button.isEnabled != enabled { button.isEnabled = enabled }
+                let help = tool.item.offsetHint(at: offset)
+                if button.accessibilityHelp() != help { button.setAccessibilityHelp(help) }
             }
             button.updateFeedback(header.backgroundOpacity(for: tool.item), animated: animated)
         }
@@ -132,8 +126,8 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     @objc private func activateTool(_ sender: NSButton) {
         switch Self.tools[sender.tag].item {
         case .options: showOptions(from: sender)
-        case .volumeDown: SystemOutputVolume.step(up: false)
-        case .volumeUp: SystemOutputVolume.step(up: true)
+        case .offsetDown, .offsetUp:
+            if let delta = Self.tools[sender.tag].item.offsetDelta { music.adjustOffset(delta) }
         default: break
         }
     }
@@ -143,22 +137,30 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.font = .menuFont(ofSize: 12)
-        let card = OffsetMenuCard(music: music, animated: animatesFeedback)
-        offsetCard = card
-        let timing = NSMenuItem()
-        timing.view = card
-        menu.addItem(timing)
+        let volume = MenuVolumeView()
+        let volumeItem = NSMenuItem(title: "系统音量", action: nil, keyEquivalent: "")
+        volumeItem.view = volume
+        menu.addItem(volumeItem)
+        menu.addItem(.separator())
+        let reset = add("重置歌词时移", to: menu, action: #selector(resetOffset(_:)),
+                        enabled: music.currentTrackAllowsLyrics && music.offset != 0)
+        if music.currentTrackAllowsLyrics, let track = music.track {
+            reset.representedObject = music.lyricLibrary.id(for: track)
+            reset.badge = NSMenuItemBadge(string: "目前 \(AttachedLyricsHeader.offsetLabel(music.offset))")
+        }
         let sources = NSMenu()
         sources.autoenablesItems = false
         sources.font = menu.font
         sources.delegate = self
         menuNeedsUpdate(sources)
-        let sourceMenu = add("切换歌词来源", to: menu, action: nil, enabled: music.track != nil)
+        let sourceMenu = add("切换歌词来源", to: menu, action: nil, enabled: music.currentTrackAllowsLyrics)
         sourceMenu.submenu = sources
         add("打开歌词管理…", to: menu, action: #selector(showLyricLibrary))
         optionsMenu = menu
+        volume.start(preview: music.previewSpectrum != nil)
         let menuY = button.isFlipped ? button.bounds.maxY + 3 : button.bounds.minY - 3
         menu.popUp(positioning: nil, at: CGPoint(x: button.bounds.minX, y: menuY), in: button)
+        volume.stop()
         optionsMenu = nil
         if opensLibraryAfterMenu {
             opensLibraryAfterMenu = false
@@ -177,7 +179,7 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
             menu.addItem(withTitle: message, action: nil, keyEquivalent: "").isEnabled = false
         }
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        add("导入本地歌词…", to: menu, action: #selector(importLyrics), enabled: music.track != nil).keyEquivalent = "i"
+        add("导入本地歌词…", to: menu, action: #selector(importLyrics), enabled: music.currentTrackAllowsLyrics).keyEquivalent = "i"
     }
 
     @discardableResult
@@ -186,6 +188,11 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
         item.target = self
         item.isEnabled = enabled
         return item
+    }
+
+    @objc private func resetOffset(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String else { return }
+        music.adjustOffset(-music.lyricOffset(for: key), for: key)
     }
 
     @objc private func importLyrics() {
@@ -204,75 +211,79 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
         music.chooseLyricSource(source)
     }
 
-    private final class OffsetMenuCard: NSView {
-        private let music: MusicModel
+    private final class MenuVolumeView: NSView {
+        private let audio = SystemOutputVolume()
+        private let slider = NSSlider(value: 0, minValue: 0, maxValue: 100, target: nil, action: nil)
+        private let speaker = NSImageView()
         private let readout = NSTextField(labelWithString: "")
-        private var buttons: [ToolButton] = []
 
-        init(music: MusicModel, animated: Bool) {
-            self.music = music
-            super.init(frame: CGRect(x: 0, y: 0, width: 218, height: 48))
+        init() {
+            super.init(frame: NSRect(x: 0, y: 0, width: 182, height: 32))
             autoresizingMask = [.width]
-            readout.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-            readout.alignment = .center
+            speaker.imageScaling = .scaleNone
+            speaker.contentTintColor = .secondaryLabelColor
+            speaker.setAccessibilityElement(false)
+            slider.controlSize = .small
+            slider.isContinuous = true
+            slider.target = self
+            slider.action = #selector(changeVolume(_:))
+            slider.setAccessibilityLabel("系统音量")
+            slider.setAccessibilityIdentifier("LumiBar.attached.volumeSlider")
+            readout.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
             readout.textColor = .secondaryLabelColor
-            readout.setAccessibilityIdentifier("LumiBar.attached.offset.value")
+            readout.lineBreakMode = .byTruncatingTail
+            addSubview(speaker)
+            addSubview(slider)
             addSubview(readout)
-            for (index, item) in [("minus", "歌词延后 0.2 秒", "delay"),
-                                  ("arrow.counterclockwise", "重置本曲歌词时移", "reset"),
-                                  ("plus", "歌词提前 0.2 秒", "advance")].enumerated() {
-                let button = ToolButton(symbol: item.0, name: item.1, identifier: "offset." + item.2)
-                button.menuFeedback = animated
-                button.toolTip = item.1
-                button.tag = index
-                button.target = self
-                button.action = #selector(adjust(_:))
-                addSubview(button)
-                buttons.append(button)
-            }
-            refresh()
+            audio.onChange = { [weak self] in self?.update() }
         }
 
         required init?(coder: NSCoder) { nil }
 
+        func start(preview: Bool) {
+            audio.start(preview: preview)
+            update()
+        }
+
+        func stop() { audio.stop() }
+
         override func layout() {
             super.layout()
-            readout.frame = CGRect(x: 8, y: 26, width: bounds.width - 16, height: 16)
-            let width = min(46, (bounds.width - 24) / 3)
-            for (index, button) in buttons.enumerated() {
-                button.frame = CGRect(x: bounds.midX + (CGFloat(index) - 1.5) * width,
-                                      y: 2, width: width, height: 24)
+            let center = bounds.midY
+            let right = bounds.maxX - 12
+            speaker.frame = NSRect(x: 12, y: center - 8, width: 16, height: 16)
+            slider.frame = NSRect(x: 35, y: center - 11, width: max(0, right - 35 - 38), height: 22)
+            let readoutX: CGFloat = slider.isHidden ? 35 : right - 32
+            readout.frame = NSRect(x: readoutX, y: center - 7, width: right - readoutX, height: 14)
+        }
+
+        private func update() {
+            let name = audio.muted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+            speaker.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+            let hidesSlider = audio.level == nil
+            if slider.isHidden != hidesSlider {
+                slider.isHidden = hidesSlider
+                needsLayout = true
+            }
+            readout.alignment = slider.isHidden ? .left : .right
+            readout.setAccessibilityElement(slider.isHidden)
+            if let level = audio.level {
+                slider.doubleValue = audio.muted ? 0 : level * 100
+                readout.stringValue = Int(slider.doubleValue.rounded()).formatted() + "%"
+            } else {
+                readout.stringValue = "音量由输出设备控制"
             }
         }
 
-        override func draw(_ dirtyRect: NSRect) {
-            let card = NSBezierPath(roundedRect: bounds.insetBy(dx: 7, dy: 2), xRadius: 8, yRadius: 8)
-            NSColor.labelColor.withAlphaComponent(0.065).setFill()
-            card.fill()
-        }
-
-        func refresh() {
-            let offset = music.offset
-            let amount = offset.formatted(.number.precision(.fractionLength(0...1)).sign(strategy: .always(includingZero: false)))
-            let caption = "本曲时移 · 目前 \(amount) 秒"
-            if readout.stringValue != caption { readout.stringValue = caption }
-            let hasTrack = music.track != nil
-            buttons[0].isEnabled = hasTrack && offset > -60
-            buttons[1].isEnabled = hasTrack && offset != 0
-            buttons[2].isEnabled = hasTrack && offset < 60
-        }
-
-        @objc private func adjust(_ sender: NSButton) {
-            music.adjustOffset(sender.tag == 0 ? -0.2 : sender.tag == 1 ? -music.offset : 0.2)
-            refresh()
+        @objc private func changeVolume(_ sender: NSSlider) {
+            audio.setLevel(sender.doubleValue / 100)
+            if let level = audio.level { sender.doubleValue = audio.muted ? 0 : level * 100 }
         }
     }
 
     private final class ToolButton: NSButton {
         private let feedback = CALayer()
-        private var tracking: NSTrackingArea?
-        private var hovered = false
-        var menuFeedback: Bool?
 
         init(symbol: String, name: String, identifier: String, pointSize: CGFloat = 13, weight: NSFont.Weight = .semibold) {
             super.init(frame: .zero)
@@ -290,62 +301,8 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            guard menuFeedback != nil else { return }
-            if let tracking { removeTrackingArea(tracking) }
-            let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                                      owner: self, userInfo: nil)
-            addTrackingArea(area)
-            tracking = area
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            hovered = true
-            refreshMenuFeedback()
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            hovered = false
-            refreshMenuFeedback()
-        }
-
-        override func highlight(_ flag: Bool) {
-            super.highlight(flag)
-            refreshMenuFeedback(pressed: flag)
-        }
-
-        private func refreshMenuFeedback(pressed: Bool = false) {
-            guard let menuFeedback, let layer else { return }
-            let opacity = isEnabled ? (pressed ? 1.0 : hovered ? 0.86 : 0) : 0
-            contentTintColor = opacity > 0 ? .selectedMenuItemTextColor : nil
-            var color = NSColor.clear.cgColor
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                color = NSColor.selectedContentBackgroundColor.withAlphaComponent(opacity).cgColor
-            }
-            guard layer.backgroundColor != color else { return }
-            let previous = layer.presentation()?.backgroundColor ?? layer.backgroundColor
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.backgroundColor = color
-            CATransaction.commit()
-            if menuFeedback, let previous {
-                let animation = CABasicAnimation(keyPath: "backgroundColor")
-                animation.fromValue = previous
-                animation.duration = 0.13
-                animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                layer.add(animation, forKey: "menuHighlight")
-            }
-        }
-
         override func layout() {
             super.layout()
-            if menuFeedback != nil {
-                wantsLayer = true
-                layer?.cornerRadius = 5
-                if layer?.backgroundColor == nil { refreshMenuFeedback() }
-                return
-            }
             if feedback.superlayer == nil {
                 wantsLayer = true
                 feedback.cornerRadius = 5

@@ -11,9 +11,31 @@ struct Player: Hashable, Sendable {
     static let music = Self(rawValue: "com.apple.Music", name: "Apple Music")
     static let spotify = Self(rawValue: "com.spotify.client", name: "Spotify")
     static let allCases = [netease, music, spotify]
+    private static let browsers: Set<String> = [
+        "com.apple.safari", "com.apple.webkit.gpu", "org.mozilla.firefox", "org.mozilla.nightly", "com.google.chrome", "org.chromium.chromium",
+        "com.microsoft.edgemac", "com.brave.browser", "com.operasoftware.opera", "com.vivaldi.vivaldi",
+        "company.thebrowser.browser", "app.zen-browser.zen", "com.kagi.kagimacos"
+    ]
+
+    var isBrowser: Bool {
+        let id = rawValue.lowercased()
+        return Self.browsers.contains { id == $0 || id.hasPrefix($0 + ".") }
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.rawValue == rhs.rawValue }
     func hash(into hasher: inout Hasher) { hasher.combine(rawValue) }
+}
+
+enum LyricMediaKind: Equatable, Sendable {
+    case music, playbackOnly, uncertain
+
+    func allowsLyrics(manualSearch: Bool) -> Bool {
+        self == .music || (self == .uncertain && manualSearch)
+    }
+}
+
+enum BrowserLyricOrigin: Equatable, Sendable {
+    case musicSite, videoSite, unverified
 }
 
 struct Track: Equatable, Sendable {
@@ -32,9 +54,17 @@ struct Track: Equatable, Sendable {
     var systemSession = false
     var playbackRate = 1.0
     var webDurationVerified = false
+    var lyricMediaKind: LyricMediaKind = .music
+    var browserLyricOrigin: BrowserLyricOrigin?
     var key: String {
         if player == .netease, let catalogID { return player.rawValue + "|" + catalogID }
         return [player.rawValue, title, artist, album, String(Int(duration))].joined(separator: "|")
+    }
+
+    func lyricKind(onlyVerifiedWebMusic: Bool) -> LyricMediaKind {
+        guard let browserLyricOrigin, lyricMediaKind != .playbackOnly else { return lyricMediaKind }
+        if browserLyricOrigin == .musicSite { return .music }
+        return onlyVerifiedWebMusic ? .playbackOnly : lyricMediaKind
     }
 
     func position(at now: Date) -> Double {
@@ -93,12 +123,20 @@ enum PlayerBridge {
         }
     }
 
+    static func downloadArtwork(at url: URL, timeout: TimeInterval, neteaseOnly: Bool = false) async -> Data? {
+        guard let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: timeout)),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              data.count <= 8_000_000 else { return nil }
+        if neteaseOnly {
+            guard let source = http.url, source.scheme == "https",
+                  NeteaseBridge.isArtworkHost(source.host) else { return nil }
+        }
+        return data
+    }
+
     static func artwork(for track: Track) async -> Data? {
         if let url = track.artworkURL {
-            guard let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 8)),
-                  let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  data.count <= 8_000_000 else { return nil }
-            return data
+            return await downloadArtwork(at: url, timeout: 8)
         }
         guard track.player == .music,
               let folder = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
@@ -137,29 +175,15 @@ enum PlayerBridge {
     }
 
     private static func run(_ script: String) async -> Result<String, ScriptError> {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
-            process.standardOutput = output
-            process.standardError = output
-            process.terminationHandler = { finished in
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                var text = String(decoding: data, as: UTF8.self)
-                if text.last?.isNewline == true { text.removeLast() }
-                let result: Result<String, ScriptError> = finished.terminationStatus == 0
-                    ? .success(text) : .failure(.init(output: text))
-                continuation.resume(returning: result)
-            }
-            do {
-                try process.run()
-                DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
-                    if process.isRunning { process.terminate() }
-                }
-            } catch {
-                continuation.resume(returning: .failure(.init(output: error.localizedDescription)))
-            }
+        let result = await MediaSubprocess.capture(URL(fileURLWithPath: "/usr/bin/osascript"),
+                                                   arguments: ["-e", script], timeout: 8, mergeError: true)
+        switch result {
+        case .exited(let status, let data):
+            var text = String(decoding: data, as: UTF8.self)
+            if text.last?.isNewline == true { text.removeLast() }
+            return status == 0 ? .success(text) : .failure(.init(output: text))
+        case .failed(let failure):
+            return .failure(.init(output: failure.message))
         }
     }
 }
@@ -197,16 +221,48 @@ struct Lyric: Identifiable, Sendable, Codable {
         return text.firstMatch(of: credits) != nil || text.firstMatch(of: instrumental) != nil
     }
 
-    static func firstVocal(in lyrics: [Lyric], for track: Track, acceptsManualText: Bool = false) -> (index: Int, time: Double)? {
+    static func firstVocal(in lyrics: [Lyric], for track: Track, acceptsManualText: Bool = false,
+                           skipsOpeningTrackInfo: Bool = false) -> (index: Int, time: Double)? {
         let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trackInfo = skipsOpeningTrackInfo ? OpeningTrackInfo(track: track) : nil
+        var lastCreditTime: Double?
         var manualFallback: (index: Int, time: Double)?
         for (index, lyric) in lyrics.enumerated() {
             let text = lyric.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, lyric.time.isFinite, lyric.time >= 0 else { continue }
             let isMetadata = isNonVocalText(text)
+            if isMetadata, trackInfo != nil {
+                lastCreditTime = lyric.time
+                continue
+            }
             if isMetadata && !acceptsManualText { continue }
             let wordTime = lyric.firstWordTime
+            if let trackInfo {
+                switch trackInfo.field(in: text) {
+                case .labeled:
+                    lastCreditTime = lyric.time
+                    continue
+                case let .standalone(key) where wordTime == nil:
+                    // Unlabeled names can also be the first lyric. Require a nearby
+                    // credit or a different piece of track information.
+                    let followsCredit = lastCreditTime.map { (0...3).contains(lyric.time - $0) } ?? false
+                    if followsCredit || lyrics.dropFirst(index + 1).prefix(2).contains(where: {
+                        guard (0...3).contains($0.time - lyric.time) else { return false }
+                        let next = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if isNonVocalText(next) { return true }
+                        switch trackInfo.field(in: next) {
+                        case .labeled: return true
+                        case let .standalone(other): return other != key && $0.firstWordTime == nil
+                        case nil: return false
+                        }
+                    }) {
+                        lastCreditTime = lyric.time
+                        continue
+                    }
+                default: break
+                }
+            }
             let vocal = (index: index, time: wordTime ?? lyric.time)
             if acceptsManualText {
                 if track.duration.isFinite, track.duration > 0, vocal.time >= track.duration { continue }
@@ -215,12 +271,44 @@ struct Lyric: Identifiable, Sendable, Codable {
             }
             if isMetadata { continue }
             if wordTime != nil { return vocal }
-            if lyric.time <= 2,
+            if trackInfo == nil, lyric.time <= 2,
                text.compare(title, options: .caseInsensitive) == .orderedSame ||
                text.compare(artist, options: .caseInsensitive) == .orderedSame { continue }
             return vocal
         }
         return manualFallback
+    }
+
+    private struct OpeningTrackInfo {
+        enum Field {
+            case labeled, standalone(String)
+        }
+
+        private let title: String
+        private let credits: Set<String>
+
+        init(track: Track) {
+            let title = Self.key(track.title)
+            self.title = title
+            let performers = track.artist.split(whereSeparator: { "/／、;；".contains($0) }).map(String.init)
+            credits = Set(([track.artist, track.album] + performers).map(Self.key)
+                .filter { $0.count >= 2 && $0 != title })
+        }
+
+        func field(in text: String) -> Field? {
+            let label = /^(?:\[(?:ti|ar|al)\s*[:：][^\]]+\]|(?:歌曲|曲名|歌名|艺人|专辑|制作人|发行|Title|Artist|Album|Produced by|Written by)\s*[:：]\s*\S)/.ignoresCase()
+            if text.firstMatch(of: label) != nil { return .labeled }
+            let key = Self.key(text)
+            guard !key.isEmpty else { return nil }
+            if key == title || credits.contains(key) { return .standalone(key) }
+            if !title.isEmpty, credits.contains(where: { key == title + $0 || key == $0 + title }) { return .labeled }
+            return nil
+        }
+
+        private static func key(_ value: String) -> String {
+            value.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+                .filter { $0.isLetter || $0.isNumber }
+        }
     }
 
     static func hasSyncedVocals(in lyrics: [Lyric], for track: Track, acceptsManualText: Bool = false) -> Bool {

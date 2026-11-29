@@ -43,9 +43,10 @@ private struct NativeOverlayScrollIndicator: NSViewRepresentable {
 }
 
 struct FlyoutChrome: ViewModifier {
-    static let inset: CGFloat = 16
+    nonisolated static let inset: CGFloat = 16
     let appearance: AppearanceModel
     var hasShadow = true
+    var topInset = FlyoutChrome.inset
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
@@ -54,14 +55,110 @@ struct FlyoutChrome: ViewModifier {
             .background(shape.fill(appearance.tint(scheme)))
             .clipShape(shape)
             .glassEffect(.regular, in: shape)
+            .modifier(InactiveGlassCompensation(shape: shape))
         return Group {
             if hasShadow {
                 surface.shadow(color: .black.opacity(scheme == .dark ? 0.32 : 0.18), radius: 7, x: 0, y: 2)
             } else {
-                surface
+                // Clip the glass output as well as its content so the clear flyout padding stays clear.
+                surface.clipShape(shape)
             }
-        }.padding(Self.inset)
+        }
+        .padding(.horizontal, Self.inset)
+        .padding(.bottom, Self.inset)
+        .padding(.top, topInset)
     }
+}
+
+struct InactiveGlassCompensation<Outline: Shape>: ViewModifier {
+    let shape: Outline
+    var expansion: CGFloat = 0
+    @ViewState private var appIsActive = NSApp.isActive
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if !appIsActive && !reduceTransparency {
+                    InactiveGlassHighlight(shape: shape, expansion: expansion, dark: scheme == .dark)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                appIsActive = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                appIsActive = false
+            }
+    }
+}
+
+private struct InactiveGlassHighlight<Outline: Shape>: View, Animatable {
+    nonisolated var shape: Outline
+    nonisolated var expansion: CGFloat
+    let dark: Bool
+    @Environment(\.displayScale) private var scale
+
+    nonisolated var animatableData: AnimatablePair<Outline.AnimatableData, CGFloat> {
+        get { AnimatablePair(shape.animatableData, expansion) }
+        set {
+            shape.animatableData = newValue.first
+            expansion = newValue.second
+        }
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let bounds = CGRect(origin: .zero, size: proxy.size)
+            let path = shape.path(in: bounds)
+            let contour = path.boundingRect
+            if contour.width > 0, contour.height > 0, bounds.width > 0, bounds.height > 0 {
+                // Native glass has a narrow bright rim that fades into the surface
+                // and loses intensity around the sides and corners.
+                let lightExpansion = dark ? 0 : min(1, max(0, expansion))
+                let crest = dark ? 0.25 : 0.76 + 0.07 * lightExpansion
+                let side = Color.white.opacity(dark ? 0.00 : 0.025)
+                let reflection = LinearGradient(stops: [
+                    .init(color: .white.opacity(crest), location: 0),
+                    .init(color: side, location: 0.27),
+                    .init(color: side, location: 0.73),
+                    .init(color: .white.opacity(crest), location: 1)
+                ], startPoint: UnitPoint(x: 0.5, y: contour.minY / bounds.height),
+                   endPoint: UnitPoint(x: 0.5, y: contour.maxY / bounds.height))
+                let feather = min(0.25, 22 / contour.width)
+                let edge = Color.black.opacity(dark ? 0.10 : 0.70)
+                let shoulder = Color.black.opacity(dark ? 0.42 : 0.86)
+                let cornerFalloff = LinearGradient(stops: [
+                    .init(color: edge, location: 0),
+                    .init(color: shoulder, location: feather * 0.45),
+                    .init(color: .black, location: feather),
+                    .init(color: .black, location: 1 - feather),
+                    .init(color: shoulder, location: 1 - feather * 0.45),
+                    .init(color: edge, location: 1)
+                ], startPoint: UnitPoint(x: contour.minX / bounds.width, y: 0.5),
+                   endPoint: UnitPoint(x: contour.maxX / bounds.width, y: 0.5))
+                ZStack {
+                    path.fill(.white.opacity(dark ? 0.045 : 0.06))
+                    if lightExpansion > 0 {
+                        path.stroke(.white.opacity(0.32 * lightExpansion), lineWidth: 34)
+                            .blur(radius: 5.5)
+                    }
+                    path.stroke(reflection, lineWidth: dark ? 5 : 9)
+                        .blur(radius: dark ? 1.35 : 2.0)
+                        .opacity(dark ? 0.38 : 0.42)
+                    path.stroke(reflection, lineWidth: (dark ? 2.8 : 4.0) / max(1, scale))
+                }
+                .clipShape(path)
+                .mask(cornerFalloff)
+            }
+        }
+    }
+}
+
+enum FlyoutReturnStage {
+    case fadingContent, movingGlass, revealingHover
 }
 
 enum MenuBarCapsuleShape {
@@ -126,8 +223,7 @@ struct MenuBarCapsuleChrome: ViewModifier {
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let surface = content.background(scheme == .dark ? Color(red: 0.24, green: 0.29, blue: 0.37).opacity(0.70)
-                                                        : .white.opacity(0.74))
+        let surface = content.background(Self.backgroundColor(for: scheme))
         Group {
             switch layer {
             case .complete:
@@ -143,6 +239,10 @@ struct MenuBarCapsuleChrome: ViewModifier {
                 content
             }
         }.accessibilityHidden(true)
+    }
+
+    static func backgroundColor(for scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 0.24, green: 0.29, blue: 0.37).opacity(0.70) : .white.opacity(0.74)
     }
 
     nonisolated private static func borderOpacity(for scheme: ColorScheme) -> (top: Double, bottom: Double) {
@@ -288,7 +388,6 @@ struct WeatherCapsule: View {
         let temperature = forecast?.temperature ?? (showsSample ? 8 : nil)
         let code = forecast?.code ?? (showsSample ? 0 : 2)
         let isDay = forecast?.isDay ?? (showsSample && forecast == nil ? true : nil)
-        let tintScale = model.tintScale
         HStack(spacing: 3) {
             WeatherIcon(code: code, day: isDay, size: mainSize, centersArtwork: true)
             if let temperature {
@@ -310,29 +409,108 @@ struct WeatherCapsule: View {
         .fixedSize(horizontal: true, vertical: false)
         .opacity(layer == .surface ? 0 : 1)
         .background {
-            if layer != .content, temperature != nil, tintScale > 0 {
+            if layer != .content, temperature != nil, model.tintScale > 0 {
                 GeometryReader { geometry in
-                    let width = geometry.size.width
-                    let (primary, secondary) = WeatherLight.colors(code: code, day: isDay, saturation: model.capsuleTintSaturation)
-                    let density = (scheme == .dark ? 0.46 : 0.38) * tintScale
-                    let phase = (lightTime ?? 0) * 2 * .pi / 11
-                    let sweep = lightTime.map { _ in 0.50 + sin(phase) * 0.32 } ?? (0.18 + mainSize / (2 * width))
-                    let drift = lightTime.map { _ in cos(phase) * 0.13 } ?? 0
-                    ZStack {
-                        LinearGradient(colors: [primary.opacity(density), secondary.opacity(density * 0.83),
-                                                primary.opacity(density * 0.72)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
-                        RadialGradient(colors: [primary.opacity(density), primary.opacity(density * 0.44), .clear],
-                                       center: UnitPoint(x: sweep, y: 0.54 + drift),
-                                       startRadius: 0, endRadius: max(height, width * 0.58))
-                        RadialGradient(colors: [secondary.opacity(density * 0.49), .clear],
-                                       center: UnitPoint(x: 0.96 - sweep * 0.46, y: 0.12 - drift),
-                                       startRadius: 0, endRadius: max(height, width * 0.48))
-                    }
+                    WeatherCapsuleLight(size: geometry.size, code: code, isDay: isDay, tint: model.tintScale,
+                                        saturation: model.capsuleTintSaturation, time: lightTime, scheme: scheme)
                 }
             }
         }
         .modifier(MenuBarCapsuleChrome(height: height))
+    }
+}
+
+struct WeatherCapsuleLight: View {
+    let size: CGSize
+    let code: Int
+    let isDay: Bool?
+    let tint: Double
+    let saturation: Double
+    let time: TimeInterval?
+    let scheme: ColorScheme
+
+    var body: some View {
+        let palette = WeatherCapsuleLightPalette(code: code, day: isDay, tint: tint, saturation: saturation, scheme: scheme)
+        let light = WeatherCapsuleLightGeometry(size: size, time: time)
+        ZStack {
+            LinearGradient(colors: palette.base, startPoint: .topLeading, endPoint: .bottomTrailing)
+            RadialGradient(colors: palette.primary, center: light.primary, startRadius: 0, endRadius: light.primaryRadius)
+            RadialGradient(colors: palette.secondary, center: light.secondary, startRadius: 0, endRadius: light.secondaryRadius)
+        }.frame(width: size.width, height: size.height)
+    }
+}
+
+private struct WeatherCapsuleLightGeometry {
+    let primary: UnitPoint
+    let secondary: UnitPoint
+    let primaryRadius: CGFloat
+    let secondaryRadius: CGFloat
+
+    init(size: CGSize, time: TimeInterval?) {
+        let phase = (time ?? 0) * 2 * .pi / 11
+        let sweep = time.map { _ in 0.50 + sin(phase) * 0.32 }
+            ?? (0.18 + min(22, size.height - 3) / (2 * size.width))
+        let drift = time.map { _ in cos(phase) * 0.13 } ?? 0
+        primary = UnitPoint(x: sweep, y: 0.54 + drift)
+        secondary = UnitPoint(x: 0.96 - sweep * 0.46, y: 0.12 - drift)
+        primaryRadius = max(size.height, size.width * 0.58)
+        secondaryRadius = max(size.height, size.width * 0.48)
+    }
+}
+
+private struct WeatherCapsuleLightPalette {
+    let base: [Color]
+    let primary: [Color]
+    let secondary: [Color]
+
+    init(code: Int, day: Bool?, tint: Double, saturation: Double, scheme: ColorScheme) {
+        let (first, second) = WeatherLight.colors(code: code, day: day, saturation: saturation)
+        let density = (scheme == .dark ? 0.46 : 0.38) * tint
+        base = [first.opacity(density), second.opacity(density * 0.83), first.opacity(density * 0.72)]
+        primary = [first.opacity(density), first.opacity(density * 0.44), first.opacity(0)]
+        secondary = [second.opacity(density * 0.49), second.opacity(0)]
+    }
+}
+
+struct WeatherCapsuleLightRasterizer {
+    private let background: CGColor
+    private let linear: CGGradient
+    private let primary: CGGradient
+    private let secondary: CGGradient
+
+    @MainActor
+    init?(code: Int, day: Bool?, tint: Double, saturation: Double, scheme: ColorScheme) {
+        let palette = WeatherCapsuleLightPalette(code: code, day: day, tint: tint, saturation: saturation, scheme: scheme)
+        guard let space = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else { return nil }
+        func gradient(_ colors: [Color]) -> CGGradient? {
+            let components = colors.compactMap { NSColor($0).cgColor.converted(to: space, intent: .relativeColorimetric, options: nil) }
+            guard components.count == colors.count else { return nil }
+            return CGGradient(colorsSpace: space, colors: components as CFArray, locations: nil)
+        }
+        guard let background = NSColor(MenuBarCapsuleChrome.backgroundColor(for: scheme)).usingColorSpace(.sRGB),
+              let linear = gradient(palette.base), let primary = gradient(palette.primary),
+              let secondary = gradient(palette.secondary) else { return nil }
+        self.background = background.cgColor
+        self.linear = linear
+        self.primary = primary
+        self.secondary = secondary
+    }
+
+    func draw(in rect: CGRect, time: TimeInterval?, context: CGContext) {
+        let light = WeatherCapsuleLightGeometry(size: rect.size, time: time)
+        func point(_ center: UnitPoint) -> CGPoint {
+            CGPoint(x: rect.minX + rect.width * center.x, y: rect.maxY - rect.height * center.y)
+        }
+        context.setFillColor(background)
+        context.fill(rect)
+        context.drawLinearGradient(linear, start: CGPoint(x: rect.minX, y: rect.maxY),
+                                   end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+        let focus = point(light.primary)
+        context.drawRadialGradient(primary, startCenter: focus, startRadius: 0, endCenter: focus,
+                                   endRadius: light.primaryRadius, options: [])
+        let edge = point(light.secondary)
+        context.drawRadialGradient(secondary, startCenter: edge, startRadius: 0, endCenter: edge,
+                                   endRadius: light.secondaryRadius, options: [])
     }
 }
 

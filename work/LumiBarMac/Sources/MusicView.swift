@@ -36,6 +36,12 @@ struct MusicView: View {
         return CGRect(x: x, y: frame.midY - size / 2, width: size, height: size)
     }
 
+    static func entryCoverFrame(in frame: CGRect) -> CGRect {
+        let side = min(21, frame.height - 4)
+        return CGRect(x: entryControlFrame(in: frame).minX - entrySpacing - side,
+                      y: frame.midY - side / 2, width: side, height: side)
+    }
+
     static func entryBands(from levels: [Double], response: Double) -> [Int] {
         let count = 5
         return (0..<count).map { index in
@@ -46,11 +52,12 @@ struct MusicView: View {
 
     enum Surface {
         case entry(height: CGFloat, bands: [Int], playback: EntryPlayback?, lightTime: TimeInterval?)
-        case hover, referenceLyrics, attachedLyrics, attachedBackdrop
+        case hover(showsInformation: Bool), referenceLyrics, attachedLyrics, attachedBackdrop
     }
     let model: MusicModel
     let appearance: AppearanceModel
     let surface: Surface
+    var openCurrentLyricLibrary: ((Track) -> Void)? = nil
     let toggle: () -> Void
     @Environment(\.menuBarCapsuleLayer) private var capsuleLayer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -72,8 +79,8 @@ struct MusicView: View {
                 if capsuleLayer != .content { capsuleCoverLight(at: lightTime) }
             }
             .modifier(MenuBarCapsuleChrome(height: height))
-        case .hover:
-            if let track = model.track { hoverPanel(track) }
+        case .hover(let showsInformation):
+            if let track = model.track { hoverPanel(track, showsInformation: showsInformation) }
         case .referenceLyrics:
             if let track = model.track { lyricsPanel(track, attached: false) }
         case .attachedLyrics:
@@ -117,7 +124,7 @@ struct MusicView: View {
         }
     }
 
-    private func hoverPanel(_ track: Track) -> some View {
+    private func hoverPanel(_ track: Track, showsInformation: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 15)
         let scrolls = appearance.animation && !reduceMotion
         return HStack(spacing: Self.hoverSpacing) {
@@ -131,8 +138,8 @@ struct MusicView: View {
                         .foregroundStyle(.secondary)
                 }
                 if !track.album.isEmpty {
-                    ScrollingTrackText(text: track.album, appearance: appearance, scroll: scrolls, size: Self.hoverAlbumSize,
-                                       weight: .regular, linePadding: 2)
+                    ScrollingTrackText(text: track.album, appearance: appearance, scroll: scrolls,
+                                       size: Self.hoverAlbumSize, weight: .regular, linePadding: 2)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -140,12 +147,12 @@ struct MusicView: View {
         }
         .padding(.horizontal, Self.hoverPadding)
         .frame(height: Self.hoverHeight)
+        .opacity(showsInformation ? 1 : 0)
+        .accessibilityHidden(!showsInformation)
         .background {
             shape.fill(appearance.tint(colorScheme))
             albumLight(shape, opacity: 0.68, mist: true, animates: model.capsuleGlow)
         }
-        .clipShape(shape)
-        .glassEffect(.regular, in: shape)
     }
 
     @ViewBuilder
@@ -201,19 +208,7 @@ struct MusicView: View {
                     Text(playbackMessage).font(.caption).foregroundStyle(.secondary)
                         .accessibilityAddTraits(.updatesFrequently)
                 }
-                HStack(spacing: 12) {
-                    cover(size: 58)
-                    if showsTrackSummary {
-                        Spacer(minLength: 0).frame(minHeight: track.album.isEmpty ? 58 : 66)
-                    } else {
-                        trackNames(track, attached: attached)
-                    }
-                    if attached {
-                        playbackControls(track)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .zIndex(1)
-                    }
-                }
+                footerSummary(track, showsTrackSummary: showsTrackSummary, attached: attached)
                 if attached {
                     AttachedPlaybackProgress(track: track, music: model, appearance: appearance)
                         .id(track.key)
@@ -243,6 +238,22 @@ struct MusicView: View {
                 albumLight(shape, opacity: detailGlowOpacity(attached: false), mist: true)
             }
             .modifier(FlyoutChrome(appearance: appearance))
+        }
+    }
+
+    private func footerSummary(_ track: Track, showsTrackSummary: Bool, attached: Bool) -> some View {
+        HStack(spacing: 12) {
+            cover(size: 58)
+            if showsTrackSummary {
+                Spacer(minLength: 0).frame(minHeight: track.album.isEmpty ? 58 : 66)
+            } else {
+                trackNames(track, attached: attached)
+            }
+            if attached {
+                playbackControls(track)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .zIndex(1)
+            }
         }
     }
 
@@ -329,7 +340,7 @@ struct MusicView: View {
         return GeometryReader { geometry in
             if appearance.coverTint {
                 TimelineView(.animation(minimumInterval: 1 / 18, paused: !moving)) { context in
-                    let time = attachedLyrics && moving ? model.lyricGlowTime(expanded: true)
+                    let time = attachedLyrics && moving ? model.expandedLyricGlowTime()
                         : context.date.timeIntervalSinceReferenceDate
                     let dx = moving ? sin(time * 2 * .pi / 17) * 0.022 : 0
                     let dy = moving ? sin(time * 2 * .pi / 21) * 0.015 : 0
@@ -450,10 +461,23 @@ struct MusicView: View {
     private func lyricView(_ track: Track, attached: Bool, fadeExtension: CGFloat) -> some View {
         Group {
             if model.lyrics.isEmpty {
+                let instrumental = model.currentTrackIsInstrumental
                 if attached {
-                    VStack(alignment: .leading, spacing: 6) {
+                    let canAct = !model.lyricsLoading && !model.libraryEntryIsRemoved(track)
+                    let showsInstrumentalAction = canAct && !instrumental && model.currentLyricKind == .music
+                        && openCurrentLyricLibrary != nil
+                    let summarySpacing: CGFloat = 6
+                    let instrumentalActionHeight: CGFloat = 20
+                    VStack(alignment: .leading, spacing: summarySpacing) {
                         appearance.styledText(track.title, size: max(25, appearance.lyricsSize), weight: .semibold)
                             .lineLimit(3)
+                            .overlay(alignment: .topLeading) {
+                                if instrumental {
+                                    LibraryBadge(kind: .instrumental)
+                                        .fixedSize()
+                                        .offset(y: -26)
+                                }
+                            }
                         if !track.artist.isEmpty {
                             appearance.styledText(track.artist, size: 16).foregroundStyle(.primary.opacity(0.78))
                                 .lineLimit(2)
@@ -462,11 +486,47 @@ struct MusicView: View {
                             appearance.styledText(track.album, size: 13).foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
+                        if canAct {
+                            if model.currentLyricKind == .uncertain && !instrumental {
+                                Button("查找歌词", systemImage: "magnifyingglass") {
+                                    model.findLyrics(for: track)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                .padding(.top, 4)
+                                .accessibilityIdentifier("LumiBar.attached.findCurrentLyrics")
+                                if let message = model.lyricSourceMessage {
+                                    Text(message).font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else if instrumental || model.currentLyricKind == .music, let openCurrentLyricLibrary {
+                                Button("管理本曲歌词", systemImage: "music.note.list") {
+                                    openCurrentLyricLibrary(track)
+                                }
+                                .buttonStyle(.glass)
+                                .controlSize(.small)
+                                .padding(.top, 4)
+                                .accessibilityIdentifier("LumiBar.attached.manageCurrentLyrics")
+                                if showsInstrumentalAction {
+                                    Button("标记为纯音乐", systemImage: "music.note") {
+                                        model.markCurrentTrackInstrumental(track)
+                                    }
+                                    .buttonStyle(.glass)
+                                    .controlSize(.small)
+                                    .frame(height: instrumentalActionHeight)
+                                    .accessibilityIdentifier("LumiBar.attached.markCurrentInstrumental")
+                                }
+                            }
+                        }
                     }
+                    // Keep the vertically centered summary anchored when the extra action is removed.
+                    .padding(.top, showsInstrumentalAction ? summarySpacing + instrumentalActionHeight : 0)
                     .padding(.trailing, 12)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 } else {
-                    appearance.styledText(model.lyricsLoading ? "正在查找同步歌词…" : "暂无同步歌词", size: 18, weight: .medium)
+                    let caption = if instrumental { "纯音乐" }
+                        else if model.lyricsLoading { "正在查找同步歌词…" }
+                        else { "暂无同步歌词" }
+                    appearance.styledText(caption, size: 18, weight: .medium)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 }
@@ -546,8 +606,13 @@ private struct LyricsPane: View {
     @ViewState private var focusedFrame: CGRect?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private enum RowID: Hashable {
+        case lyric(Int), countdown(Int)
+    }
+
     private struct ScrollFocus: Equatable {
         let index: Int?
+        let isCountdown: Bool
         let cueTime: Double?
         let text: String?
         let translation: String?
@@ -570,7 +635,8 @@ private struct LyricsPane: View {
             let height = max(1, geometry.size.height)
             let originalHeight = max(1, height - fadeExtension)
             ScrollViewReader { reader in
-                TimelineView(.periodic(from: .now, by: frozen ? 120 : attachedStyle == nil ? 0.12 : 0.06)) { _ in
+                TimelineView(.animation(minimumInterval: attachedStyle == nil ? 0.12 : 0.06,
+                                        paused: frozen || !track.playing)) { _ in
                     let shift = calibration + offset
                     let position = track.lyricPosition(offset: shift, frozen: frozen)
                     let usesVocalTiming = showsCountdown && (!acceptsManualText || lines.contains(where: \.isVocalLine))
@@ -581,15 +647,24 @@ private struct LyricsPane: View {
                                                                             offset: shift, acceptsManualText: acceptsManualText) : nil
                     let anchor = countdown?.nextIndex ?? active
                     let line = (anchor ?? lines.indices.first).map { lines[$0] }
-                    let focus = ScrollFocus(index: anchor, cueTime: line?.time, text: line?.text,
+                    let focus = ScrollFocus(index: anchor, isCountdown: countdown != nil, cueTime: line?.time, text: line?.text,
                                             translation: line?.translation, viewport: geometry.size, step: step)
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: gap) {
-                            ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                                let intensity = active.map {
-                                    $0 == index ? 1.0 : abs($0 - index) <= 2 ? AttachedLyricsStyle.adjacentOpacity : 0.40
-                                } ?? 0.78
+                            ForEach(lines.indices, id: \.self) { index in
+                                if let countdown, countdown.nextIndex == index {
+                                    ExpandedCountdownDots(countdown: countdown, style: attachedStyle,
+                                                          scale: appearance.lyricsSize / 10)
+                                        .frame(height: appearance.lyricsSize * 1.3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .accessibilityAddTraits(.isSelected)
+                                        .id(RowID.countdown(index))
+                                }
+                                let line = lines[index]
                                 let singing = countdown == nil && active == index
+                                let intensity = singing ? 1 : (anchor.map {
+                                    abs($0 - index) <= 2 ? AttachedLyricsStyle.adjacentOpacity : 0.40
+                                } ?? 0.78)
                                 lyricRow(line, active: singing, width: geometry.size.width)
                                     .opacity(attachedStyle != nil ? intensity : active.map {
                                         $0 == index ? 1 : abs($0 - index) <= 2 ? 0.62 : 0.30
@@ -601,20 +676,7 @@ private struct LyricsPane: View {
                                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(name)) }) { rect in
                                         if attachedStyle == nil, active == index { focusedFrame = rect }
                                     }
-                                    .overlay(alignment: .topLeading) {
-                                        if let countdown, countdown.nextIndex == index {
-                                            HStack(spacing: 4) {
-                                                ForEach(0..<3, id: \.self) { dot in
-                                                    Circle().fill(.primary.opacity(LyricCountdown.opacity(of: dot, progress: countdown.progress)))
-                                                        .frame(width: 4, height: 4)
-                                                }
-                                            }
-                                            .accessibilityElement(children: .ignore).accessibilityLabel(countdown.caption)
-                                            .offset(y: -gap / 2 - 2)
-                                            .allowsHitTesting(false)
-                                        }
-                                    }
-                                    .id(line.id)
+                                    .id(RowID.lyric(index))
                             }
                         }
                         .padding(.top, min(scrollFocusTop, originalHeight * 0.54) + fadeExtension)
@@ -629,14 +691,16 @@ private struct LyricsPane: View {
                         let scrollHeight = max(1, originalHeight - lineHeight)
                         let focusY = min(scrollHeight * 0.67, scrollFocusTop) + fadeExtension
                         let target = UnitPoint(x: 0, y: focusY / (scrollHeight + fadeExtension))
-                        let animated = motion && old.index != new.index && old.viewport == new.viewport
+                        let id = new.isCountdown ? RowID.countdown(index) : .lyric(index)
+                        let animated = motion && (old.index != new.index || old.isCountdown != new.isCountdown)
+                            && old.viewport == new.viewport
                             && old.step == new.step && old.index.map { abs($0 - index) <= 2 } == true
                         Task { @MainActor in
                             if animated {
                                 withAnimation(.timingCurve(1.0 / 3, 0, 2.0 / 3, 1, duration: 0.68)) {
-                                    reader.scrollTo(lines[index].id, anchor: target)
+                                    reader.scrollTo(id, anchor: target)
                                 }
-                            } else { reader.scrollTo(lines[index].id, anchor: target) }
+                            } else { reader.scrollTo(id, anchor: target) }
                         }
                     }
                 }

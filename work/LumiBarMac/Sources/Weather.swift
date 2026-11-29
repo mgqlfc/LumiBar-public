@@ -25,11 +25,42 @@ enum WeatherWindUnit: String, CaseIterable {
     }
 }
 
+private struct SkipDecodable: Decodable {}
+
+private struct LossyArray<Element: Decodable>: Decodable {
+    let elements: [Element]
+
+    init(from decoder: any Decoder) throws {
+        var container = try decoder.unkeyedContainer()
+        var items: [Element] = []
+        while !container.isAtEnd {
+            if let value = try? container.decode(Element.self) {
+                items.append(value)
+            } else {
+                _ = try? container.decode(SkipDecodable.self)
+            }
+        }
+        elements = items
+    }
+}
+
+extension KeyedDecodingContainer {
+    fileprivate func decodeLossyArray<T: Decodable>(forKey key: Key) -> [T] {
+        (try? decodeIfPresent(LossyArray<T>.self, forKey: key))?.elements ?? []
+    }
+
+    fileprivate func decodeLossyOptionalArray<T: Decodable>(forKey key: Key) -> [T]? {
+        guard contains(key) else { return nil }
+        if (try? decodeNil(forKey: key)) == true { return nil }
+        return (try? decode(LossyArray<T>.self, forKey: key))?.elements
+    }
+}
+
 enum WeatherDetailItem: String, CaseIterable {
     case current, temperatureRange, feelsLike, alerts, precipitation, hourly, daily
-    case humidity, wind, airQuality, pressure, ultraviolet
+    case humidity, wind, airQuality, ultraviolet, dataCenter
 
-    static let readings: [Self] = [.humidity, .wind, .airQuality, .pressure, .ultraviolet]
+    static let readings: [Self] = [.humidity, .wind, .airQuality, .ultraviolet, .dataCenter]
 
     var title: String {
         switch self {
@@ -39,34 +70,182 @@ enum WeatherDetailItem: String, CaseIterable {
         case .alerts: "天气预警"
         case .precipitation: "未来 1 小时降水"
         case .hourly: "未来 24 小时"
-        case .daily: "10 天天气预报"
+        case .daily: "5 日天气预报"
         case .humidity: "湿度"
         case .wind: "风速与风向"
         case .airQuality: "空气质量"
-        case .pressure: "气压"
         case .ultraviolet: "紫外线"
+        case .dataCenter: "气象数据入口"
         }
     }
 }
 
-struct Weather: Codable {
-    struct Hour: Codable {
+struct Weather: Codable, Sendable {
+    struct Hour: Codable, Sendable {
         let time: String
         let temperature: Double
         let code: Int
         let rain: Double?
         let isDay: Bool?
+        var forecastTime: String? = nil
+        var conditionText: String? = nil
+        var feelsLike: Double? = nil
+        var humidity: Double? = nil
+        var pressureHpa: Double? = nil
+        var windKmh: Double? = nil
+        var windGustKmh: Double? = nil
+        var visibilityKm: Double? = nil
+        var dewPointC: Double? = nil
+        var cloudCover: Double? = nil
+        var uvIndex: Double? = nil
+        var precipitationMm: Double? = nil
+        var precipitationProbability: Double? = nil
+        var precipitationType: String? = nil
     }
 
-    struct Day: Codable {
+    struct Day: Codable, Sendable {
+        struct Period: Codable, Sendable {
+            let start: String?
+            let end: String?
+            let conditionCode: String?
+            let text: String?
+            let min: Double?
+            let max: Double?
+            let humidity: Double?
+            let cloudCover: Double?
+            let windKmh: Double?
+            let windDirection: Double?
+            let windScale: Int?
+            let windGustMaxKmh: Double?
+            let precipitationMm: Double?
+            let precipitationProbability: Double?
+            let precipitationType: String?
+        }
+
+        struct Astro: Codable, Sendable {
+            let sunrise: String?
+            let sunset: String?
+            let moonrise: String?
+            let moonset: String?
+            let moonPhase: String?
+            let moonPhaseLabel: String?
+        }
+
         let date: String
         let min: Double
         let max: Double
         let code: Int
         let rain: Double?
+        var start: String? = nil
+        var end: String? = nil
+        var uvIndexMax: Double? = nil
+        var windGustMaxKmh: Double? = nil
+        var daytime: Period? = nil
+        var nighttime: Period? = nil
+        var astro: Astro? = nil
     }
 
-    struct Alert: Codable, Identifiable {
+    struct PrimaryPollutant: Codable, Sendable, Equatable {
+        let code: String?
+        let name: String?
+        let fullName: String?
+    }
+
+    struct Pollutant: Codable, Sendable, Identifiable, Equatable {
+        let code: String
+        let name: String
+        let value: Double
+        let unit: String
+        var id: String { code }
+    }
+
+    struct AirQuality: Codable, Sendable, Equatable {
+        let aqi: Double?
+        let aqiDisplay: String?
+        let standard: String?
+        let indexCode: String?
+        let category: String?
+        let primaryPollutant: PrimaryPollutant?
+        let pollutants: [Pollutant]?
+
+        init(aqi: Double?, aqiDisplay: String?, standard: String?, indexCode: String?,
+             category: String?, primaryPollutant: PrimaryPollutant?, pollutants: [Pollutant]?) {
+            self.aqi = aqi; self.aqiDisplay = aqiDisplay; self.standard = standard; self.indexCode = indexCode
+            self.category = category; self.primaryPollutant = primaryPollutant; self.pollutants = pollutants
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            aqi = try? c.decodeIfPresent(Double.self, forKey: .aqi)
+            aqiDisplay = try? c.decodeIfPresent(String.self, forKey: .aqiDisplay)
+            standard = try? c.decodeIfPresent(String.self, forKey: .standard)
+            indexCode = try? c.decodeIfPresent(String.self, forKey: .indexCode)
+            category = try? c.decodeIfPresent(String.self, forKey: .category)
+            primaryPollutant = try? c.decodeIfPresent(PrimaryPollutant.self, forKey: .primaryPollutant)
+            pollutants = c.decodeLossyOptionalArray(forKey: .pollutants)
+        }
+    }
+
+    struct AirQualityPoint: Codable, Sendable, Identifiable, Equatable {
+        let time: String
+        let aqi: Double?
+        let aqiDisplay: String?
+        let standard: String?
+        let indexCode: String?
+        let category: String?
+        let primaryPollutant: PrimaryPollutant?
+        let pollutants: [Pollutant]?
+        var id: String { time }
+    }
+
+    struct AirQualityDay: Codable, Sendable, Identifiable, Equatable {
+        let start: String
+        let end: String?
+        let aqi: Double?
+        let aqiDisplay: String?
+        let standard: String?
+        let indexCode: String?
+        let category: String?
+        let primaryPollutant: PrimaryPollutant?
+        let pollutants: [Pollutant]?
+        var id: String { start }
+    }
+
+    struct AirQualityForecast: Codable, Sendable, Equatable {
+        let hourly: [AirQualityPoint]?
+        let daily: [AirQualityDay]?
+
+        init(hourly: [AirQualityPoint]?, daily: [AirQualityDay]?) {
+            self.hourly = hourly
+            self.daily = daily
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            hourly = c.decodeLossyOptionalArray(forKey: .hourly)
+            daily = c.decodeLossyOptionalArray(forKey: .daily)
+        }
+    }
+
+    struct LifeIndex: Codable, Sendable, Identifiable, Equatable {
+        let date: String
+        let type: String
+        let name: String
+        let level: String
+        let category: String
+        let text: String
+        var id: String { "\(date)-\(type)" }
+    }
+
+    struct Pricing: Codable, Sendable, Equatable {
+        let note: String?
+        let group: String?
+        let freeRequestsPerMonth: Int?
+        let firstOveragePricePerRequest: Double?
+        let checkedAt: String?
+    }
+
+    struct Alert: Codable, Sendable, Identifiable {
         let id: String
         let event: String
         let level: String
@@ -87,24 +266,160 @@ struct Weather: Codable {
         var id: String { event }
     }
 
-    struct Rain: Codable {
-        struct Interval: Codable {
+    struct Rain: Codable, Sendable {
+        static let forecastMinutes = 60.0
+
+        struct Interval: Codable, Sendable {
             let start: String
             let end: String
             let amountMm: Double?
+            var type: String? = nil
         }
         let updatedAt: String
         let source: String
         let precisionNote: String
+        var summary: String? = nil
         let intervals: [Interval]
 
-        func nextHour(at now: Date = .now) -> [Interval] {
+        init(updatedAt: String, source: String, precisionNote: String, summary: String? = nil, intervals: [Interval]) {
+            self.updatedAt = updatedAt
+            self.source = source
+            self.precisionNote = precisionNote
+            self.summary = summary
+            self.intervals = intervals
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            updatedAt = try c.decode(String.self, forKey: .updatedAt)
+            source = try c.decode(String.self, forKey: .source)
+            precisionNote = try c.decode(String.self, forKey: .precisionNote)
+            summary = try? c.decodeIfPresent(String.self, forKey: .summary)
+            intervals = c.decodeLossyArray(forKey: .intervals)
+        }
+
+        func isExpired(at now: Date = .now) -> Bool {
             guard let updated = WeatherAPI.date(updatedAt),
-                  (-300...10800).contains(now.timeIntervalSince(updated)) else { return [] }
+                  (-300...10800).contains(now.timeIntervalSince(updated)) else { return true }
+            if !intervals.isEmpty {
+                let latestEnd = intervals.compactMap { WeatherAPI.date($0.end) }.max()
+                if let latestEnd, latestEnd <= now { return true }
+            }
+            return false
+        }
+
+        func stepMinutes(at now: Date = .now) -> Int? {
+            let active = activeIntervals(at: now)
+            let source = active.isEmpty ? intervals : active
+            let durations = source.compactMap { item -> Int? in
+                guard let s = WeatherAPI.date(item.start), let e = WeatherAPI.date(item.end), e > s else { return nil }
+                return max(1, Int((e.timeIntervalSince(s) / 60).rounded()))
+            }.sorted()
+            guard !durations.isEmpty else { return nil }
+            return durations[durations.count / 2]
+        }
+
+        private func activeIntervals(at now: Date) -> [Interval] {
+            guard !isExpired(at: now) else { return [] }
+            let deadline = now.addingTimeInterval(Self.forecastMinutes * 60)
             return intervals.filter {
                 guard let start = WeatherAPI.date($0.start), let end = WeatherAPI.date($0.end) else { return false }
-                return end > now && start < now.addingTimeInterval(3600)
-            }.sorted { $0.start < $1.start }
+                return end > start && end > now && start < deadline
+            }
+        }
+
+        struct Sample {
+            let start: Double
+            let end: Double
+            let amount: Double
+            let type: String?
+
+            var subtitle: String {
+                let amountText = amount.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))
+                return "\(Int(start.rounded()))–\(Int(end.rounded())) 分钟 · \(amountText) mm"
+            }
+        }
+
+        struct Outlook {
+            let segments: [[Sample]]
+            let status: Status
+            var samples: [Sample] { segments.flatMap { $0 } }
+        }
+
+        enum Status: Equatable {
+            enum Kind: Equatable {
+                case rain, snow, precipitation
+
+                init(_ type: String?) {
+                    switch type?.lowercased() {
+                    case "rain", "雨": self = .rain
+                    case "snow", "雪": self = .snow
+                    default: self = .precipitation
+                    }
+                }
+
+                var action: String {
+                    switch self {
+                    case .rain: "下雨"
+                    case .snow: "下雪"
+                    case .precipitation: "有降水"
+                    }
+                }
+            }
+
+            case unavailable, dry, partialDry, ongoing(Kind), upcoming(Int, Kind, followsDryPeriod: Bool)
+
+            var title: String {
+                switch self {
+                case .unavailable: "暂无临近降水预报"
+                case .dry: "未来一小时无降水"
+                case .partialDry: "已有预报时段无降水"
+                case .ongoing(.precipitation): "目前有降水"
+                case .ongoing(let kind): "正在" + kind.action
+                case .upcoming(let minutes, let kind, let followsDryPeriod):
+                    "约 \(minutes) 分钟后" + (followsDryPeriod && kind != .precipitation ? "开始" : "") + kind.action
+                }
+            }
+        }
+
+        func outlook(at now: Date) -> Outlook {
+            let samples = activeIntervals(at: now).compactMap { interval -> Sample? in
+                guard let start = WeatherAPI.date(interval.start), let end = WeatherAPI.date(interval.end),
+                      let amount = interval.amountMm, amount.isFinite, amount >= 0 else { return nil }
+                return Sample(start: max(0, start.timeIntervalSince(now) / 60),
+                              end: min(Self.forecastMinutes, end.timeIntervalSince(now) / 60),
+                              amount: amount, type: interval.type)
+            }.sorted { ($0.start, $0.end) < ($1.start, $1.end) }
+            let tolerance = 1.0 / 60
+            var segments: [[Sample]] = []
+            var coverageEnd = -Double.infinity
+            for sample in samples {
+                if sample.start <= coverageEnd + tolerance, let index = segments.indices.last {
+                    segments[index].append(sample)
+                    coverageEnd = max(coverageEnd, sample.end)
+                } else {
+                    segments.append([sample])
+                    coverageEnd = sample.end
+                }
+            }
+            let status: Status
+            if let wet = samples.first(where: { $0.amount > 0 }) {
+                let kind = Status.Kind(wet.type)
+                if wet.start == 0 {
+                    status = .ongoing(kind)
+                } else {
+                    let first = segments.first ?? []
+                    let followsDry = first.first?.start == 0 && first.contains { $0.start == wet.start && $0.amount > 0 }
+                    status = .upcoming(Int(wet.start.rounded(.up)), kind, followsDryPeriod: followsDry)
+                }
+            } else if samples.isEmpty {
+                status = .unavailable
+            } else if segments.count == 1, samples.first?.start == 0, coverageEnd >= Self.forecastMinutes - tolerance {
+                status = .dry
+            } else {
+                status = .partialDry
+            }
+            return Outlook(segments: segments, status: status)
         }
     }
 
@@ -132,12 +447,269 @@ struct Weather: Codable {
     let attributions: [String]?
     var providerNote: [String]? = nil
     var aqiCategory: String? = nil
+    var hourlyTimeZone: String? = nil
+    var primaryPollutant: PrimaryPollutant? = nil
+    var airQuality: AirQuality? = nil
+    var airQualityForecast: AirQualityForecast? = nil
+    var indices: [LifeIndex]? = nil
+    var pricing: Pricing? = nil
 
-    var windLevel: Int? {
-        guard wind.isFinite, wind >= 0 else { return nil }
+    init(temperature: Double, feelsLike: Double, code: Int, humidity: Double, wind: Double, windDirection: Double?,
+         rain: Double?, hours: [Hour], days: [Day], updated: String, aqi: Double?, pm25: Double?, pm10: Double?,
+         source: String, shortTermPrecipitation: Rain?, isDay: Bool?, pressureHpa: Double?, uvIndex: Double?,
+         alerts: [Alert]?, aqiStandard: String?, conditionText: String?, attributions: [String]?,
+         providerNote: [String]? = nil, aqiCategory: String? = nil, hourlyTimeZone: String? = nil,
+         primaryPollutant: PrimaryPollutant? = nil, airQuality: AirQuality? = nil,
+         airQualityForecast: AirQualityForecast? = nil, indices: [LifeIndex]? = nil, pricing: Pricing? = nil) {
+        self.temperature = temperature; self.feelsLike = feelsLike; self.code = code; self.humidity = humidity
+        self.wind = wind; self.windDirection = windDirection; self.rain = rain; self.hours = hours; self.days = days
+        self.updated = updated; self.aqi = aqi; self.pm25 = pm25; self.pm10 = pm10; self.source = source
+        self.shortTermPrecipitation = shortTermPrecipitation; self.isDay = isDay; self.pressureHpa = pressureHpa
+        self.uvIndex = uvIndex; self.alerts = alerts; self.aqiStandard = aqiStandard; self.conditionText = conditionText
+        self.attributions = attributions; self.providerNote = providerNote; self.aqiCategory = aqiCategory
+        self.hourlyTimeZone = hourlyTimeZone; self.primaryPollutant = primaryPollutant; self.airQuality = airQuality
+        self.airQualityForecast = airQualityForecast; self.indices = indices; self.pricing = pricing
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        temperature = try c.decode(Double.self, forKey: .temperature)
+        feelsLike = try c.decode(Double.self, forKey: .feelsLike)
+        code = try c.decode(Int.self, forKey: .code)
+        humidity = try c.decode(Double.self, forKey: .humidity)
+        wind = try c.decode(Double.self, forKey: .wind)
+        windDirection = try? c.decodeIfPresent(Double.self, forKey: .windDirection)
+        rain = try? c.decodeIfPresent(Double.self, forKey: .rain)
+        hours = c.decodeLossyArray(forKey: .hours)
+        days = c.decodeLossyArray(forKey: .days)
+        updated = try c.decode(String.self, forKey: .updated)
+        aqi = try? c.decodeIfPresent(Double.self, forKey: .aqi)
+        pm25 = try? c.decodeIfPresent(Double.self, forKey: .pm25)
+        pm10 = try? c.decodeIfPresent(Double.self, forKey: .pm10)
+        source = try c.decode(String.self, forKey: .source)
+        shortTermPrecipitation = try? c.decodeIfPresent(Rain.self, forKey: .shortTermPrecipitation)
+        isDay = try? c.decodeIfPresent(Bool.self, forKey: .isDay)
+        pressureHpa = try? c.decodeIfPresent(Double.self, forKey: .pressureHpa)
+        uvIndex = try? c.decodeIfPresent(Double.self, forKey: .uvIndex)
+        alerts = c.decodeLossyOptionalArray(forKey: .alerts)
+        aqiStandard = try? c.decodeIfPresent(String.self, forKey: .aqiStandard)
+        conditionText = try? c.decodeIfPresent(String.self, forKey: .conditionText)
+        attributions = try? c.decodeIfPresent([String].self, forKey: .attributions)
+        providerNote = try? c.decodeIfPresent([String].self, forKey: .providerNote)
+        aqiCategory = try? c.decodeIfPresent(String.self, forKey: .aqiCategory)
+        hourlyTimeZone = try? c.decodeIfPresent(String.self, forKey: .hourlyTimeZone)
+        primaryPollutant = try? c.decodeIfPresent(PrimaryPollutant.self, forKey: .primaryPollutant)
+        airQuality = try? c.decodeIfPresent(AirQuality.self, forKey: .airQuality)
+        airQualityForecast = try? c.decodeIfPresent(AirQualityForecast.self, forKey: .airQualityForecast)
+        indices = c.decodeLossyOptionalArray(forKey: .indices)
+        pricing = try? c.decodeIfPresent(Pricing.self, forKey: .pricing)
+    }
+
+    var hasAirForecast: Bool {
+        (airQualityForecast?.hourly?.isEmpty == false) || (airQualityForecast?.daily?.isEmpty == false)
+    }
+
+    var hasIndices: Bool {
+        indices?.isEmpty == false
+    }
+
+    var hasExtendedData: Bool {
+        hasAirForecast && hasIndices &&
+            hours.contains { $0.dewPointC != nil || $0.visibilityKm != nil || $0.cloudCover != nil }
+    }
+
+    /// Timestamp-safe merge: never merges across different data sources and never regresses
+    /// live weather to an older observation while preserving extended modules within the same source.
+    func mergingExtended(from incoming: Weather) -> Weather {
+        guard source == incoming.source else { return incoming }
+        let selfDate = WeatherAPI.date(updated) ?? .distantPast
+        let incomingDate = WeatherAPI.date(incoming.updated) ?? .distantPast
+        let primary = incomingDate >= selfDate ? incoming : self
+        let secondary = incomingDate >= selfDate ? self : incoming
+
+        let mergedAirForecast: AirQualityForecast? = {
+            let pHourly = primary.airQualityForecast?.hourly
+            let sHourly = secondary.airQualityForecast?.hourly
+            let pDaily = primary.airQualityForecast?.daily
+            let sDaily = secondary.airQualityForecast?.daily
+            let hourly = (pHourly?.isEmpty == false) ? pHourly : sHourly
+            let daily = (pDaily?.isEmpty == false) ? pDaily : sDaily
+            if hourly == nil && daily == nil { return nil }
+            return AirQualityForecast(hourly: hourly, daily: daily)
+        }()
+
+        let mergedIndices = (primary.indices?.isEmpty == false) ? primary.indices : secondary.indices
+        let mergedAirQuality = primary.airQuality ?? secondary.airQuality
+        let mergedPrimaryPollutant = primary.primaryPollutant ?? secondary.primaryPollutant
+        let mergedPricing = primary.pricing ?? secondary.pricing
+        let mergedZone = primary.hourlyTimeZone ?? secondary.hourlyTimeZone
+
+        // Backfill optional extended fields on matching hours/days when primary lacked them.
+        let secHoursByKey = Dictionary(secondary.hours.map { ($0.forecastTime ?? $0.time, $0) },
+                                       uniquingKeysWith: { first, _ in first })
+        let mergedHours: [Hour] = primary.hours.map { h in
+            guard let extra = secHoursByKey[h.forecastTime ?? h.time] else { return h }
+            var copy = h
+            if copy.forecastTime == nil { copy.forecastTime = extra.forecastTime }
+            if copy.conditionText == nil { copy.conditionText = extra.conditionText }
+            if copy.feelsLike == nil { copy.feelsLike = extra.feelsLike }
+            if copy.humidity == nil { copy.humidity = extra.humidity }
+            if copy.pressureHpa == nil { copy.pressureHpa = extra.pressureHpa }
+            if copy.windKmh == nil { copy.windKmh = extra.windKmh }
+            if copy.windGustKmh == nil { copy.windGustKmh = extra.windGustKmh }
+            if copy.visibilityKm == nil { copy.visibilityKm = extra.visibilityKm }
+            if copy.dewPointC == nil { copy.dewPointC = extra.dewPointC }
+            if copy.cloudCover == nil { copy.cloudCover = extra.cloudCover }
+            if copy.uvIndex == nil { copy.uvIndex = extra.uvIndex }
+            if copy.precipitationMm == nil { copy.precipitationMm = extra.precipitationMm }
+            if copy.precipitationProbability == nil { copy.precipitationProbability = extra.precipitationProbability }
+            if copy.precipitationType == nil { copy.precipitationType = extra.precipitationType }
+            return copy
+        }
+
+        let secDaysByDate = Dictionary(secondary.days.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
+        let mergedDays: [Day] = primary.days.map { d in
+            guard let extra = secDaysByDate[d.date] else { return d }
+            var copy = d
+            if copy.start == nil { copy.start = extra.start }
+            if copy.end == nil { copy.end = extra.end }
+            if copy.uvIndexMax == nil { copy.uvIndexMax = extra.uvIndexMax }
+            if copy.windGustMaxKmh == nil { copy.windGustMaxKmh = extra.windGustMaxKmh }
+            if copy.daytime == nil { copy.daytime = extra.daytime }
+            if copy.nighttime == nil { copy.nighttime = extra.nighttime }
+            if copy.astro == nil { copy.astro = extra.astro }
+            return copy
+        }
+
+        return Weather(
+            temperature: primary.temperature, feelsLike: primary.feelsLike, code: primary.code,
+            humidity: primary.humidity, wind: primary.wind, windDirection: primary.windDirection,
+            rain: primary.rain, hours: mergedHours, days: mergedDays, updated: primary.updated,
+            aqi: primary.aqi ?? secondary.aqi, pm25: primary.pm25 ?? secondary.pm25,
+            pm10: primary.pm10 ?? secondary.pm10, source: primary.source,
+            shortTermPrecipitation: primary.shortTermPrecipitation ?? secondary.shortTermPrecipitation,
+            isDay: primary.isDay, pressureHpa: primary.pressureHpa ?? secondary.pressureHpa,
+            uvIndex: primary.uvIndex ?? secondary.uvIndex, alerts: primary.alerts,
+            aqiStandard: primary.aqiStandard ?? secondary.aqiStandard,
+            conditionText: primary.conditionText, attributions: primary.attributions,
+            providerNote: primary.providerNote, aqiCategory: primary.aqiCategory ?? secondary.aqiCategory,
+            hourlyTimeZone: mergedZone, primaryPollutant: mergedPrimaryPollutant,
+            airQuality: mergedAirQuality, airQualityForecast: mergedAirForecast,
+            indices: mergedIndices, pricing: mergedPricing
+        )
+    }
+
+    func resolvedTimeZone(cityTimeZone: String?) -> TimeZone {
+        if let zone = (hourlyTimeZone ?? cityTimeZone).flatMap(TimeZone.init(identifier:)) {
+            return zone
+        }
+        if let sample = hours.first?.forecastTime ?? days.first?.start ?? days.first?.astro?.sunrise,
+           let parsedOffset = Self.isoTimeZoneOffset(sample) {
+            return parsedOffset
+        }
+        if source == "MET Norway" { return TimeZone(secondsFromGMT: 0) ?? .current }
+        return .current
+    }
+
+    private static func isoTimeZoneOffset(_ text: String) -> TimeZone? {
+        if text.hasSuffix("Z") { return TimeZone(secondsFromGMT: 0) }
+        guard text.count >= 6 else { return nil }
+        let suffix = String(text.suffix(6))
+        let sign = suffix.first
+        guard sign == "+" || sign == "-" else { return nil }
+        let parts = suffix.dropFirst().split(separator: ":").compactMap { Int($0) }
+        guard parts.count == 2 else { return nil }
+        let seconds = (parts[0] * 3600 + parts[1] * 60) * (sign == "-" ? -1 : 1)
+        return TimeZone(secondsFromGMT: seconds)
+    }
+
+    func parseHourDate(_ hour: Hour, cityTimeZone: String?) -> Date? {
+        if let ft = hour.forecastTime, let date = WeatherAPI.date(ft) { return date }
+        if let date = WeatherAPI.date(hour.time) { return date }
+        let zone = resolvedTimeZone(cityTimeZone: cityTimeZone)
+        let parser = Date.ISO8601FormatStyle(timeZone: zone).year().month().day().time(includingFractionalSeconds: false)
+        return try? parser.parse(hour.time.count == 16 ? hour.time + ":00" : hour.time)
+    }
+
+    struct ChartHourEntry: Sendable {
+        let hour: Hour
+        let date: Date?
+        let isObservation: Bool
+    }
+
+    /// Full 24h series for Data Center: keeps all 24 forecast hours intact and prepends a
+    /// clearly labeled live observation point matching the header temperature when fresh.
+    func dataCenterHours(at now: Date, cityTimeZone: String?) -> [ChartHourEntry] {
+        guard !hours.isEmpty else { return [] }
+        let upcoming: [ChartHourEntry] = hours.compactMap { h in
+            let parsed = parseHourDate(h, cityTimeZone: cityTimeZone)
+            if let parsed, now.timeIntervalSince(parsed) >= 3600 { return nil }
+            return ChartHourEntry(hour: h, date: parsed, isObservation: false)
+        }
+        let forecastSlice = Array((upcoming.isEmpty ? hours.map { ChartHourEntry(hour: $0, date: parseHourDate($0, cityTimeZone: cityTimeZone), isObservation: false) } : upcoming).prefix(24))
+        guard let observation = WeatherAPI.date(updated), (-300..<3600).contains(now.timeIntervalSince(observation)) else {
+            return forecastSlice
+        }
+        // Live observation carries ONLY real observation fields from top-level weather;
+        // forecast-only fields (dewPointC, visibilityKm, cloudCover, windGustKmh, precip) stay nil
+        // so forecast data is never silently mislabeled as live observation.
+        let live = Hour(
+            time: now.ISO8601Format(), temperature: temperature, code: code, rain: nil, isDay: isDay,
+            forecastTime: now.ISO8601Format(), conditionText: conditionText,
+            feelsLike: feelsLike, humidity: humidity, pressureHpa: pressureHpa,
+            windKmh: wind, windGustKmh: nil, visibilityKm: nil,
+            dewPointC: nil, cloudCover: nil,
+            uvIndex: uvIndex,
+            precipitationMm: nil,
+            precipitationProbability: nil,
+            precipitationType: nil
+        )
+        // An observation and the first hourly forecast describe different data,
+        // even when their chart timestamps are only a few minutes apart.
+        return [ChartHourEntry(hour: live, date: now, isObservation: true)] + forecastSlice
+    }
+
+    func displayedHours(at now: Date, cityTimeZone: String?) -> (hours: [Hour], marksFirstAsCurrent: Bool) {
+        guard !hours.isEmpty else { return ([], false) }
+        let zone = (hourlyTimeZone ?? cityTimeZone).flatMap(TimeZone.init(identifier:))
+            ?? (source == "MET Norway" ? TimeZone(secondsFromGMT: 0) : nil)
+        let parser = zone.map {
+            Date.ISO8601FormatStyle(timeZone: $0).year().month().day().time(includingFractionalSeconds: false)
+        }
+        func start(of hour: Hour) -> Date? {
+            WeatherAPI.date(hour.time) ?? (try? parser?.parse(hour.time.count == 16 ? hour.time + ":00" : hour.time))
+        }
+        let upcoming = hours.filter { hour in
+            start(of: hour).map { now.timeIntervalSince($0) < 3600 } ?? true
+        }
+        if let first = upcoming.first, let time = start(of: first), time <= now {
+            return (upcoming, true)
+        }
+        guard let observation = WeatherAPI.date(updated), (-300..<3600).contains(now.timeIntervalSince(observation)) else {
+            return (upcoming.isEmpty ? hours : upcoming, false)
+        }
+        let nextHour = upcoming.first
+        let current = Hour(time: now.ISO8601Format(), temperature: temperature, code: code, rain: rain, isDay: isDay,
+                           forecastTime: now.ISO8601Format(), conditionText: conditionText ?? nextHour?.conditionText,
+                           feelsLike: feelsLike, humidity: humidity, pressureHpa: pressureHpa ?? nextHour?.pressureHpa,
+                           windKmh: wind, windGustKmh: nextHour?.windGustKmh, visibilityKm: nextHour?.visibilityKm,
+                           dewPointC: nextHour?.dewPointC, cloudCover: nextHour?.cloudCover,
+                           uvIndex: uvIndex ?? nextHour?.uvIndex,
+                           precipitationMm: nextHour?.precipitationMm,
+                           precipitationProbability: rain ?? nextHour?.precipitationProbability,
+                           precipitationType: nextHour?.precipitationType)
+        return ([current] + upcoming, true)
+    }
+
+    static func beaufortLevel(forKmh kmh: Double) -> Int? {
+        guard kmh.isFinite, kmh >= 0 else { return nil }
         // Lower bounds in km/h for QWeather's standard and extended Beaufort scale.
         let bounds: [Double] = [2, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118, 134, 150, 167, 184, 202, 221]
-        return bounds.firstIndex { wind < $0 } ?? bounds.count
+        return bounds.firstIndex { kmh < $0 } ?? bounds.count
+    }
+
+    var windLevel: Int? {
+        Self.beaufortLevel(forKmh: wind)
     }
 
     var aqiCaption: String {
@@ -205,7 +777,11 @@ struct Weather: Codable {
 
 enum WeatherAPI {
     static let defaultProxy = "https://124.156.224.125/lumibar-weather/"
-    private struct ProxyResponse: Decodable { let forecast: Weather }
+    static let extendedIncludes = "air-hourly,air-daily,indices"
+    private struct ProxyResponse: Decodable {
+        let forecast: Weather
+        let pricing: Weather.Pricing?
+    }
     private struct CityResponse: Decodable {
         struct Match: Decodable {
             let name: String
@@ -321,14 +897,8 @@ enum WeatherAPI {
     }
 
     static func forecast(_ city: City, proxy: String) async throws -> Weather {
-        if let base = proxyURL(proxy) {
-            var parts = URLComponents(url: base.appending(path: "v1/forecast"), resolvingAgainstBaseURL: false)!
-            parts.queryItems = coordinates(city, precision: 2)
-            if let result = try? JSONDecoder().decode(ProxyResponse.self, from: await get(parts.url!)).forecast,
-               (0...100).contains(result.humidity), result.wind >= 0, date(result.updated) != nil,
-               result.hours.count <= 240, result.days.count <= 30 {
-                return result
-            }
+        if let result = try? await proxyForecast(city, proxy: proxy, include: nil) {
+            return result
         }
         try Task.checkCancellation()
         do { return try await openMeteo(city) }
@@ -336,6 +906,31 @@ enum WeatherAPI {
             try Task.checkCancellation()
             return try await metNorway(city)
         }
+    }
+
+    static func extendedForecast(_ city: City, proxy: String) async throws -> Weather {
+        try await proxyForecast(city, proxy: proxy, include: extendedIncludes)
+    }
+
+    private static func proxyForecast(_ city: City, proxy: String, include: String?) async throws -> Weather {
+        guard let base = proxyURL(proxy),
+              var parts = URLComponents(url: base.appending(path: "v1/forecast"), resolvingAgainstBaseURL: false) else {
+            throw URLError(.badURL)
+        }
+        var items = coordinates(city, precision: 2)
+        if let include, !include.isEmpty {
+            items.append(URLQueryItem(name: "include", value: include))
+        }
+        parts.queryItems = items
+        guard let url = parts.url else { throw URLError(.badURL) }
+        let decoded = try JSONDecoder().decode(ProxyResponse.self, from: await get(url))
+        var result = decoded.forecast
+        if result.pricing == nil { result.pricing = decoded.pricing }
+        guard (0...100).contains(result.humidity), result.wind >= 0, date(result.updated) != nil,
+              result.hours.count <= 240, result.days.count <= 30 else {
+            throw URLError(.cannotParseResponse)
+        }
+        return result
     }
 
     private static func openMeteo(_ city: City) async throws -> Weather {
@@ -402,7 +997,8 @@ enum WeatherAPI {
                        pm10: quality["pm10"] as? Double, source: "Open-Meteo", shortTermPrecipitation: trend,
                        isDay: (current["is_day"] as? Int).map { $0 == 1 },
                        pressureHpa: current["pressure_msl"] as? Double, uvIndex: quality["uv_index"] as? Double,
-                       alerts: nil, aqiStandard: "US AQI", conditionText: nil, attributions: nil)
+                       alerts: nil, aqiStandard: "US AQI", conditionText: nil, attributions: nil,
+                       hourlyTimeZone: parser.timeZone.identifier)
     }
 
     private static func metNorway(_ city: City) async throws -> Weather {
