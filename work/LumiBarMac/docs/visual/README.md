@@ -1,41 +1,41 @@
-# Windows 同步视觉参考
+# LumiBar Mac 最新界面参考
 
-这里收录 Mac 原生窗口的截图及隔离样本。按下面的条目编号对照同步说明。旧版本图用于判断排布、间距与密度，现行文案、尺寸、状态和时序以 [Windows 同步说明](../Windows同步说明.md) 和 [行为基准](../../../../MACOS_BEHAVIOR.md) 为准。截图状态无需登录或读取用户曲库来复现。
+2026-11-29 · **0.2.1 build 180** · [同版 Mac 源码](https://github.com/mgqlfc/LumiBar-public/commit/e6da7d53407c4b1409377e4b0079a36a07f440d1)
 
-| 图片 | 来源 | 同步条目 | 对照重点 |
-| --- | --- | --- | --- |
-| [天气速览 · 浅色](screenshots/01-weather-quick-light.png) | 0.2.0 原生验证 | W01 | 侧置实况、数字与单位、AQI 小点。 |
-| [天气速览 · 深色](screenshots/02-weather-quick-dark.png) | 0.2.0 原生验证 | W01 | 同一个速览的深色对照。 |
-| [基础天气详情](screenshots/03-weather-detail.png) | 0.2.0 原生验证 | W04–W07 | 看城市栏、小时曲线和底栏对齐。现行五日标题与更新反馈以行为说明为准。 |
-| [Antigravity 气象中心](screenshots/04-weather-center.png) | build 126 早期 QA | W13–W17 | 看同窗层级、图表和卡片。现行降水为一小时，返回钮及滚动看文档。 |
-| [Antigravity 空气质量卡](screenshots/05-weather-air.png) | build 126 早期 QA | W13–W15 | 看 AQI 主读数与污染物的空间分配。 |
-| [同位气象入口](screenshots/06-weather-to-center.png) | ea9d342 原生验证 | W16–W17 | 看左页入口的锚点，返回态的位置与交互以行为基准为准。 |
-| [音乐三键条](screenshots/08-music-transport.png) | build 122 原生验证 | U02–U07 | 看小型播控和玻璃轮廓，最终浮出高度与淡出规则看文字。 |
-| [收起歌词间奏](screenshots/09-lyrics-compact.png) | build 122 原生验证 | L01–L07 | 看两行排版和三点在歌词前的关系。 |
-| [展开歌词间奏](screenshots/10-lyrics-expanded.png) | build 122 原生验证 | L03–L07 | 看三点独立焦点行。使用 Windows 自己的展开边缘与播控。 |
-| [无词标题进度](screenshots/11-instrumental-progress.png) | build 178 隔离样本 | L05 | 参考标题一半点亮、歌手和两侧音符的层级。 |
-| [展开纯音乐徽标](screenshots/12-instrumental-mark.png) | build 180 隔离样本 | G12 | 看长歌名前上方的徽标与管理入口。局部透明窗口截图用于布局。 |
-| [天气设置](screenshots/13-settings-weather.png) | build 151 原生验证 | S01–S04 | 单行预览和右侧天气模式。 |
-| [Lumi 歌词设置](screenshots/14-settings-lyrics.png) | build 154 原生验证 | S01–S04 | 看正文分类、预览和歌词管理／歌词来源。 |
-| [设置搜索定位](screenshots/15-settings-search.png) | 独立原生预览 | S02 | 只看搜索滚动定位，高层布局以 13–14 为准。 |
-| [关于页](screenshots/16-settings-about.png) | build 151 原生验证 | S06 | 看应用卡片、顶部 GitHub 和特别鸣谢。 |
-| [歌词管理宽窗](screenshots/17-library-browse.png) | build 169 独立预览 | G01–G07 | 看双栏、时间轴、分割线。筛选最终命名见 23。 |
-| [歌词管理窄栏与来源筛选](screenshots/18-library-narrow.png) | build 169 独立预览 | G03–G05 | 看窄布局和来源标记。 |
-| [候选三列和整数分](screenshots/19-library-score.png) | build 177 隔离样本 | L11–L12、G06 | 看评分、颜色与理由；排序沿自己的原始分。 |
-| [右侧原地编辑](screenshots/20-library-editor.png) | build 168 独立预览 | G08 | 看表格层级和工具栏替换。 |
-| [删除本曲确认](screenshots/21-library-delete.png) | build 168 独立预览 | G10 | 看确认对象和高风险操作。 |
-| [批量勾选和全选结果](screenshots/22-library-batch.png) | build 178 隔离样本 | G11–G12 | 看操作位与批量勾选。 |
-| [最终筛选名与说明](screenshots/23-library-locked.png) | build 180 隔离样本 | G03 | 看已锁定词文案与固定延时提示。 |
+25 张截图均取自 build 180 的原生界面和预览样本。本次使用模拟天气和样本歌词。胶囊取自实际菜单栏渲染位图，歌曲速览和三键播控使用同版控件在中性底板上采图。展开 Lumi 歌词合成同一时刻的原生窗口层。截图用于对照静态布局与视觉层级，动效、筛选与业务边界见 [Windows 同步说明](../Windows同步说明.md)。
 
-## 建议先看的几张
+| 界面 | 对照重点 | 同步条目 |
+| --- | --- | --- |
+| [标准天气胶囊](screenshots/01-capsule-weather.png) | 单独的天气胶囊，带临近降水百分比 | U01、W01 |
+| [音乐与天气双胶囊](screenshots/02-capsule-paired.png) | 封面、频谱与精简天气并排 | U01–U02 |
+| [天气速览 · 浅色](screenshots/04-weather-quick-light.jpg) | 侧置实况和右侧三项读数 | W01 |
+| [天气速览 · 深色](screenshots/05-weather-quick-dark.jpg) | 同一状态在深色玻璃上的对照 | W01 |
+| [天气详情 · 浅色](screenshots/06-weather-detail.jpg) | 一小时降水、24 小时曲线、五日预报和底栏 | W02–W08 |
+| [天气详情 · 深色](screenshots/06b-weather-detail-dark.jpg) | 同一布局，深色主题对照 | W02–W08 |
+| [天气预警](screenshots/06d-weather-alert.jpg) | 用隔离样本打开预警详情 | W12 |
+| [气象数据中心](screenshots/07-weather-center.jpg) | 逐时趋势、同窗目录与悬浮返回按钮 | W13–W17 |
+| [歌曲速览](screenshots/10-music-info.jpg) | 封面、歌名、歌手、专辑 | U03 |
+| [浮光三键播控](screenshots/11-music-transport.jpg) | 上一首、播放／暂停、下一首 | U02、U07 |
+| [收起 Lumi 歌词](screenshots/12-lyrics-compact.jpg) | 原文和译文两行、封面光色 | L01–L07 |
+| [展开 Lumi 歌词](screenshots/13-lyrics-expanded.jpg) | 时间轴、工具、来源、封面频谱及进度栏 | L03、L08、U08–U09 |
+| [纯音乐徽标](screenshots/14-instrumental.jpg) | 长歌名上方的纯音乐标签和管理入口 | G12 |
+| [设置 · 界面外观](screenshots/16-settings-appearance.jpg) | 五栏导航、双胶囊预览、中西文字体 | S01–S05 |
+| [设置 · 天气与气象](screenshots/17-settings-weather.jpg) | 天气预览和常用配置 | S01–S05 |
+| [设置 · 音乐与播放](screenshots/18-settings-music.jpg) | 音乐胶囊和播放配置 | S01–S05 |
+| [设置 · Lumi 歌词](screenshots/19-settings-lyrics.jpg) | 收起预览与正文分类 | S01–S05 |
+| [设置 · Lumi 歌词深色](screenshots/19b-settings-lyrics-dark.jpg) | 预览、分段和表单的明暗对照 | S03–S05 |
+| [设置 · 关于](screenshots/20-settings-about.jpg) | 正式版本、GitHub 和致谢 | S06 |
+| [歌词管理 · 浅色](screenshots/21-library-light.jpg) | 当前曲目、筛选、时间轴、颜色标签 | G01–G07 |
+| [歌词管理 · 深色](screenshots/22-library-dark.jpg) | 同布局的深色对照 | G01–G07 |
+| [歌词候选](screenshots/23-library-candidates.jpg) | 三列候选、来源标记与百分制分数 | L11–L12、G06 |
+| [歌词编辑](screenshots/24-library-editor.jpg) | 同一右栏内编辑逐行与逐字歌词 | G08 |
+| [未找到歌词](screenshots/25-library-no-lyrics.jpg) | 无时间轴提示、匹配和标记入口 | G07、G12 |
+| [歌曲多选](screenshots/26-library-batch.jpg) | 当前结果勾选和底部批量操作 | G10–G12 |
 
-![天气详情](screenshots/03-weather-detail.png)
+## 先看这三张
 
-![气象数据中心](screenshots/04-weather-center.png)
+![气象数据中心](screenshots/07-weather-center.jpg)
 
-![候选歌词](screenshots/19-library-score.png)
+![展开 Lumi 歌词](screenshots/13-lyrics-expanded.jpg)
 
-## 继续对照
-
-- [Windows 0.7.56 原始参考](../../../../outputs/Mac前端还原包/README.md)保留当时的真实 WinUI 浅深色对照，适合确认 Windows 自身的外观基础。
-- 是否采用 Mac 的转场由 Windows 两个前端自行决定。静态截图表达层级和位置，播放同步、快点、缩放和退场用同步表里的行为目标验收。
+![歌词候选](screenshots/23-library-candidates.jpg)
