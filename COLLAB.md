@@ -5,6 +5,7 @@
 后续跨端更新在 [Mac ↔ Windows / Antigravity 对接表](CROSS_PLATFORM_HANDOFF.md)登记和回填。
 
 - **下一棒** · Windows 本轮已同批接入天气、歌词管理与评分、跨源补译、设置和共用样式（`W-20261130-06`）。[本轮验收](outputs/qa/windows-handoff-qa-2026-11-30.md)和[全部 69 项状态](outputs/qa/windows-mac-port-coverage-2026-11-30.md)已回填。按原编号继续跟踪浏览器辅助时钟、HDR 及其余来源。
+- **Windows 本机现用构建** · `W-20261130-07` 已将上一条的验收包替换到原运行路径。两颗胶囊已显示，保留完整旧目录以便回退。
 - **专项实机** · Antigravity H11 的 SDK 联调见 `W-20261130-04`。多人共用同机验收时，外置任务栏接管、混合 DPI 多屏、真播放器切换和明确确认后写音量单独跑，当前内置使用环境保留。
 - **Mac 源码** · 当前公开分支为 build 180。本机用于构建的质检提交为 `50f2c96`，验收记录为 `94dd64d`。[构建与逐提交索引](work/LumiBarMac/docs/Mac更新逐提交索引.md)包括 0.1.54 之后的本地历史细节。
 - **外观核对** · [视觉参考](work/LumiBarMac/docs/visual/README.md)区分原生截图、样本和较早预览，现行细节见[行为基准](MACOS_BEHAVIOR.md)。
