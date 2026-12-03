@@ -8,33 +8,99 @@ namespace LumiBar;
 internal sealed class RainPreview:Grid
 {
     private readonly Canvas _chart=new(){Height=74};private readonly PrecipitationTrend? _trend;
+    private readonly TextBlock _probe=Ui.Text("",10,.8);
     internal RainPreview(PrecipitationTrend? trend)
     {
-        _trend=trend;CornerRadius=new CornerRadius(16);Padding=new Thickness(14,10,14,10);Background=Ui.Brush(ColorHelper.FromArgb(24,255,255,255));BorderThickness=new Thickness(1);BorderBrush=Ui.Brush(ColorHelper.FromArgb(32,255,255,255));
-        var grid=new Grid{ColumnSpacing=12};grid.ColumnDefinitions.Add(new(){Width=new GridLength(144)});grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var words=Ui.Stack(5);words.VerticalAlignment=VerticalAlignment.Top;var title=Ui.Text("未来 1 小时降水",15);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;words.Children.Add(title);words.Children.Add(Ui.Text(trend?.IntervalMinutes==5?"5 分钟临近预报":"15 分钟模式趋势",10,.8));grid.Children.Add(words);Grid.SetColumn(_chart,1);grid.Children.Add(_chart);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>Draw();
+        _trend=trend;CornerRadius=new CornerRadius(12);Padding=new Thickness(14,10,14,10);BorderThickness=new Thickness(1);
+        void ApplySurface()
+        {
+            var dark=ActualTheme==ElementTheme.Dark;
+            Background=Ui.Brush(dark?ColorHelper.FromArgb(18,255,255,255):ColorHelper.FromArgb(15,0,0,0));
+            BorderBrush=Ui.Brush(dark?ColorHelper.FromArgb(26,255,255,255):ColorHelper.FromArgb(20,0,0,0));
+        }
+        ApplySurface();
+        var grid=new Grid{ColumnSpacing=12};grid.ColumnDefinitions.Add(new(){Width=new GridLength(148)});grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var words=Ui.Stack(5);words.VerticalAlignment=VerticalAlignment.Center;
+        var hasKnown=trend!=null&&Precipitation.KnownSegments(trend).Count>0;
+        var hasRain=hasKnown&&trend!.Intervals.Any(item=>item?.AmountMm is >0.01);
+        var headline=!hasKnown?"未来 1 小时降水":hasRain?"未来 1 小时预计有降水":"未来 1 小时无降水";
+        var title=Ui.Text(headline,13.5);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;words.Children.Add(title);words.Children.Add(_probe);ResetProbe();grid.Children.Add(words);Grid.SetColumn(_chart,1);grid.Children.Add(_chart);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>{ApplySurface();Draw();};
+        ToolTipService.SetToolTip(_probe,_trend?.PrecisionNote);
+        grid.SizeChanged+=(_,e)=>
+        {
+            if(e.NewSize.Width<=0)return;
+            var compact=e.NewSize.Width<290;
+            if(compact==(grid.RowDefinitions.Count>0))return;
+            if(compact)
+            {
+                grid.RowDefinitions.Add(new(){Height=GridLength.Auto});
+                grid.RowDefinitions.Add(new(){Height=GridLength.Auto});
+            }
+            else grid.RowDefinitions.Clear();
+            grid.RowSpacing=compact?5:0;
+            grid.ColumnDefinitions[0].Width=new GridLength(compact?0:148);
+            SetRow(_chart,compact?1:0);
+            SetColumn(_chart,1);
+            SetColumn(words,compact?1:0);
+        };
+        _chart.Background=Ui.Brush(Colors.Transparent);
+        _chart.PointerMoved+=(_,args)=>ReadInterval(args.GetCurrentPoint(_chart).Position.X);
+        _chart.PointerExited+=(_,_)=>ResetProbe();
+    }
+    private const double MinPlotLeft=28,PlotRight=3;
+    private double _plotLeft=MinPlotLeft;
+    private void ResetProbe()=>_probe.Text=_trend switch
+    {
+        null=>"暂无分钟预报",
+        {Complete:false}=>_trend.IntervalMinutes==5?"5 分钟临近预报 · 部分时段缺测":"15 分钟模式趋势 · 部分时段缺测",
+        {IntervalMinutes:5}=>"5 分钟临近预报",
+        _=>"15 分钟模式趋势"
+    };
+    private void ReadInterval(double x)
+    {
+        if(_trend==null)return;
+        if(x<_plotLeft||x>_chart.ActualWidth-PlotRight){ResetProbe();return;}
+        var at=_trend.WindowStart.AddMinutes(60*Math.Clamp((x-_plotLeft)/Math.Max(1,_chart.ActualWidth-_plotLeft-PlotRight),0,.99999));
+        var interval=_trend.Intervals.FirstOrDefault(item=>item.Start<=at&&item.End>at);
+        _probe.Text=interval?.AmountMm is {} amount?$"{interval.Start:HH:mm}–{interval.End:HH:mm} · {amount:0.##} mm":"该时段暂无数据";
     }
     private void Draw()
     {
-        _chart.Children.Clear();var w=_chart.ActualWidth;if(w<30)return;const double x0=28,y0=19,y1=55;var width=w-x0-3;var accent=ColorHelper.FromArgb(255,34,181,190);
+        _chart.Children.Clear();var w=_chart.ActualWidth;if(w<=MinPlotLeft+PlotRight)return;const double y0=19,y1=55;
         void Text(string text,double x,double y,double width=30){var label=Ui.Text(text,10,.85);label.Width=width;Canvas.SetLeft(label,x);Canvas.SetTop(label,y);_chart.Children.Add(label);}
-        var max=Math.Max(2,_trend?.Intervals.Max(x=>x.AmountMm??0)??0);
-        var tickNumbers=Enumerable.Range(0,3).Select(i=>Ui.Text((max*(2-i)/2).ToString("0.#"),10,.85)).ToArray();
+        var max=Math.Max(2,_trend?.Intervals.Where(x=>x!=null).Select(x=>x.AmountMm is {} mm&&double.IsFinite(mm)&&mm>=0?mm:0).DefaultIfEmpty(0).Max()??0);
+        var tickNumbers=Enumerable.Range(0,3).Select(i=>Ui.Text((max*(1-i/2d)).ToString("0.#"),10,.85)).ToArray();
         foreach(var number in tickNumbers){number.TextWrapping=TextWrapping.NoWrap;number.TextAlignment=TextAlignment.Center;number.VerticalAlignment=VerticalAlignment.Top;number.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));}
         var numberWidth=Math.Ceiling(tickNumbers.Max(n=>n.DesiredSize.Width));
         var unitProbe=Ui.Text("mm",9,.85);unitProbe.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));var unitWidth=Math.Ceiling(unitProbe.DesiredSize.Width);
+        var x0=_plotLeft=Math.Max(MinPlotLeft,numberWidth+unitWidth+4);
+        var width=w-x0-PlotRight;
+        if(width<=0)return;
         for(int i=0;i<3;i++){
             var y=y0+i*(y1-y0)/2;var tick=new Grid{Width=numberWidth+unitWidth};
             tick.ColumnDefinitions.Add(new(){Width=new GridLength(numberWidth)});tick.ColumnDefinitions.Add(new(){Width=new GridLength(unitWidth)});
             tick.Children.Add(tickNumbers[i]);var unit=Ui.Text("mm",9,.85);unit.TextWrapping=TextWrapping.NoWrap;unit.VerticalAlignment=VerticalAlignment.Top;unit.Margin=new Thickness(0,tickNumbers[i].BaselineOffset-unitProbe.BaselineOffset,0,0);Grid.SetColumn(unit,1);tick.Children.Add(unit);
-            // The unit stays anchored; only the number centres inside its shared column.
-            // All added label width extends left, leaving the plot and grid lines unchanged.
-            Canvas.SetLeft(tick,10-tick.Width);Canvas.SetTop(tick,y-5);_chart.Children.Add(tick);
+            Canvas.SetLeft(tick,x0-4-tick.Width);Canvas.SetTop(tick,y-5);_chart.Children.Add(tick);
             var line=new Line{X1=x0,X2=w,Y1=y,Y2=y,Stroke=Ui.Brush(ColorHelper.FromArgb(20,128,128,128)),StrokeThickness=1};_chart.Children.Add(line);
         }
         Text("现在",x0,59);Text("30 分钟",x0+width/2-18,59,45);Text("60 分钟",w-40,59,42);
-        if(_trend==null||!_trend.Complete){Text(_trend==null?"暂无数据":"数据不完整",x0+20,25,100);return;}
-        var values=_trend.Intervals.Select(x=>x.AmountMm??0).ToArray();if(values.Length==0)return;var points=_trend.Intervals.Select(v=>new Point(x0+width*Math.Clamp((v.End-_trend.WindowStart).TotalMinutes/60,0,1),y1-v.AmountMm!.Value/max*(y1-y0))).ToArray();
-        PathFigure Curve(){var f=new PathFigure{StartPoint=points[0]};for(int i=1;i<points.Length;i++){var a=points[i-1];var b=points[i];f.Segments.Add(new BezierSegment{Point1=new(a.X+(b.X-a.X)/3,a.Y),Point2=new(b.X-(b.X-a.X)/3,b.Y),Point3=b});}return f;}
-        var area=Curve();area.IsClosed=true;area.Segments.Add(new LineSegment{Point=new(points[^1].X,y1)});area.Segments.Add(new LineSegment{Point=new(points[0].X,y1)});_chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={area}},Fill=AccentTheme.Area(70)});_chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={Curve()}},Stroke=Ui.AccentBrush(),StrokeThickness=1.6});
+        var segments=_trend==null?Array.Empty<RainInterval[]>():Precipitation.KnownSegments(_trend);
+        if(segments.Count==0){Text("暂无数据",x0+20,25,100);return;}
+        double X(DateTimeOffset at)=>x0+width*Math.Clamp((at-_trend!.WindowStart).TotalMinutes/60,0,1);
+        double Y(double amount)=>y1-amount/max*(y1-y0);
+        foreach(var segment in segments)
+        {
+            var points=segment.Select(interval=>new Point(X(interval.End),Y(interval.AmountMm!.Value)))
+                .Prepend(new Point(X(segment[0].Start),Y(segment[0].AmountMm!.Value))).ToArray();
+            PathFigure Curve()
+            {
+                var figure=new PathFigure{StartPoint=points[0]};
+                for(var i=1;i<points.Length;i++){var a=points[i-1];var b=points[i];var dx=(b.X-a.X)/3;figure.Segments.Add(new BezierSegment{Point1=new(a.X+dx,a.Y),Point2=new(b.X-dx,b.Y),Point3=b});}
+                return figure;
+            }
+            var area=Curve();area.IsClosed=true;
+            area.Segments.Add(new LineSegment{Point=new(points[^1].X,y1)});area.Segments.Add(new LineSegment{Point=new(points[0].X,y1)});
+            _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={area}},Fill=AccentTheme.Area(70)});
+            _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={Curve()}},Stroke=Ui.AccentBrush(),StrokeThickness=1.6});
+        }
     }
 }

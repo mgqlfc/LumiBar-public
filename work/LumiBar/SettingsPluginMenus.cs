@@ -14,10 +14,9 @@ internal sealed partial class SettingsWindow
         var entries=App.Instance.PluginMenus.Views(Environment.TickCount64).Where(x=>PluginMenuRegistry.ForLocation(x.Items,"settings").Length>0).ToArray();
         if(entries.Length>0){_pluginNavigation.Children.Add(new Border{Height=1,Margin=new Thickness(0,8,0,8),Background=Ui.Brush(Windows.UI.Color.FromArgb(24,128,128,128))});}
         foreach(var menu in entries){
-            var row=Ui.Row(12);row.Children.Add(Ui.Icon("\uEA86",18));
-            var label=Ui.Text(menu.NavigationTitle,15);label.TextWrapping=TextWrapping.NoWrap;label.TextTrimming=TextTrimming.CharacterEllipsis;label.MaxWidth=94;row.Children.Add(label);
-            var page=PluginPagePrefix+menu.RegistrationId;var button=new Button{Content=row,Tag=page,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left,Height=42,Padding=new Thickness(12,0,8,0),CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(0)};
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,menu.NavigationTitle);ToolTipService.SetToolTip(button,menu.NavigationTitle);button.Click+=(_,_)=>Render(page);NavigationState(button,_selected==page);_navButtons.Add(button);_pluginNavigationButtons.Add(button);_pluginNavigation.Children.Add(button);
+            var page=PluginPagePrefix+menu.RegistrationId;
+            var button=NavigationButton(menu.NavigationTitle,"\uEA86",page);
+            NavigationState(button,_selected==page);_navButtons.Add(button);_pluginNavigationButtons.Add(button);_pluginNavigation.Children.Add(button);
         }
         if(_selected.StartsWith(PluginPagePrefix,StringComparison.Ordinal))Render(entries.Any(x=>PluginPagePrefix+x.RegistrationId==_selected)?_selected:"插件");
     }

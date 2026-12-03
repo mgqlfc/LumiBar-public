@@ -2,12 +2,55 @@ using LumiBar;
 
 var results=new List<string>();
 void Check(bool value,string name){results.Add($"{(value?"PASS":"FAIL")} {name}");}
+if(args.Contains("--catalog-source-qa"))
+{
+    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(18));
+    var custom=args.Length>=5&&double.TryParse(args[4],System.Globalization.NumberStyles.Float,System.Globalization.CultureInfo.InvariantCulture,out _);
+    var duration=custom?double.Parse(args[4],System.Globalization.CultureInfo.InvariantCulture):213;
+    var testRecording=new LyricLibraryEntry("public-catalog-test",custom?args[1]:"Never Gonna Give You Up",custom?args[2]:"Rick Astley",
+        custom?args[3]:"Whenever You Need Somebody","qa",duration,DateTimeOffset.UtcNow);
+    var (catalog,partial)=await OnlineLyricCatalog.Search(testRecording,default(LyricSearchTerms),timeout.Token);
+    foreach(var source in catalog.GroupBy(item=>item.Source))
+        Console.WriteLine($"{source.Key}: {source.Count()} candidates; synchronized {source.Count(item=>item.Lines.Any(line=>double.IsFinite(line.Seconds)))}; word synchronized {source.Count(item=>item.Lines.Any(LyricMatchScore.HasWordTiming))}; translated {source.Count(item=>item.Lines.Any(line=>!string.IsNullOrWhiteSpace(line.Translation)))}");
+    var exact=await OnlineLyricCatalog.FindLrclib(testRecording,timeout.Token);
+    var primary=exact.Candidate;
+    if(primary==null)Console.WriteLine("Direct LRCLIB lookup did not return a matching song.");
+    else
+    {
+        var merged=LyricTranslation.Fill(testRecording,primary,catalog);
+        Console.WriteLine($"Same-recording translations joined to a live unmodified LRCLIB result: {merged.Count(line=>!string.IsNullOrWhiteSpace(line.Translation))}/{primary.Lines.Length}");
+        if(args.Contains("--alignment-evidence"))
+            foreach(var donor in catalog.Where(item=>item.Lines.Any(line=>line.Translation!=null)))
+            {
+                var translated=donor.Lines.Where(line=>line.Translation!=null).ToArray();
+                var same=primary.Lines.Count(line=>translated.Any(other=>LyricMatchScore.Identity(line.Text)==LyricMatchScore.Identity(other.Text)));
+                var aligned=primary.Lines.Count(line=>translated.Any(other=>LyricMatchScore.Identity(line.Text)==LyricMatchScore.Identity(other.Text)&&Math.Abs(line.Seconds-other.Seconds)<=1.2));
+                Console.WriteLine($"{donor.Source} {donor.Title}/{donor.Artist}/{donor.Album}/{donor.Duration}: {LyricMatchScore.Compare(testRecording,donor).Percent}; text {same}, text/time {aligned}");
+            }
+    }
+    Console.WriteLine($"Partial provider failure: {partial}");
+    return new[]{OnlineLyricCatalog.NeteaseName,OnlineLyricCatalog.QqName,OnlineLyricCatalog.KugouName,OnlineLyricCatalog.KuwoName}
+        .All(source=>catalog.Any(item=>item.Source==source&&item.Lines.Any(line=>double.IsFinite(line.Seconds))))?0:1;
+}
+LyricMatchingHandoffTests.Run(Check);
+if(args.Contains("--online-lyric-qa"))
+{
+    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(18));
+    var testRecording=new LyricLibraryEntry("public-test","Never Gonna Give You Up","Rick Astley","Whenever You Need Somebody","qa",213,DateTimeOffset.UtcNow);
+    var (candidates,partial)=await OnlineLyricCatalog.Search(testRecording,"",timeout.Token);
+    var lrclib=candidates.Count(item=>item.Source=="LRCLIB");
+    var amll=candidates.Count(item=>item.Source=="AMLL"&&item.Lines.Any(line=>line.Words is {Count:>0}));
+    Console.WriteLine($"LRCLIB candidates: {lrclib}; AMLL timed candidates: {amll}; partial: {partial}");
+    return lrclib>0&&amll>0?0:1;
+}
 foreach(var light in new[]{true,false}){
     var values=Enumerable.Range(0,61).Select(i=>GlassDensity.WashOpacity(.35+i*.01,light)).ToArray();
     Check(values[0]==0&&values.All(v=>v>=0&&v<1)&&values.Zip(values.Skip(1)).All(p=>p.First<=p.Second),$"Glass density changes monotonically inside a fixed acrylic material ({light})");
     Check(GlassDensity.WashOpacity(double.NaN,light)==GlassDensity.WashOpacity(.62,light)&&GlassDensity.WashOpacity(-1,light)==values[0]&&GlassDensity.WashOpacity(2,light)==values[^1],$"Glass density clamps saved values without invalid composition opacity ({light})");
 }
 async Task Cancelled(Task task,string name){try{await task;Check(false,name);}catch(OperationCanceledException){Check(true,name);}}
+Check(WindUnits.Value(0,false,true)==0&&WindUnits.Value(10.8*3.6,false,true)==6&&WindUnits.Value(120,false,true)==12,
+    "Beaufort converts calm, exact thresholds, and hurricane-force winds");
 var screenBar=new ScreenRect(0,1522,2560,1600);var fullDesktop=new ScreenRect(0,0,2560,1600);
 Check(!FullscreenPolicy.Covers(fullDesktop,screenBar,"XamlExplorerHostIslandWindow",true),"Explorer taskbar preview islands are not fullscreen applications");
 Check(!FullscreenPolicy.Covers(fullDesktop,screenBar,"TaskListThumbnailWnd",true),"Shell thumbnails leave capsules visible");
@@ -30,6 +73,116 @@ var now=DateTimeOffset.UtcNow;
 Check(WeatherProxyAddress.Normalize("https://example.com/weather")=="https://example.com/weather/","Weather proxy address keeps a normalized HTTPS base path");
 foreach(var bad in new[]{"http://example.com/","https://user:secret@example.com/","https://example.com/?key=secret","https://example.com/#x"})Check(WeatherProxyAddress.Normalize(bad)==null,"Weather proxy rejects insecure or credential-bearing address");
 Check(WeatherProxyAddress.Normalize("http://127.0.0.1:8767/")!=null,"Weather proxy permits isolated loopback development");
+var routingCity=new City("测试",39.9,116.4);
+var proxyA=WeatherRequestIdentity.From(routingCity,"Auto","https://example.com/a");
+var proxyB=WeatherRequestIdentity.From(routingCity,"Auto","https://example.com/b");
+var publicWeather=WeatherRequestIdentity.From(routingCity,"Public","https://example.com/a");
+Check(proxyA.Key!=proxyB.Key&&proxyA.Key!=publicWeather.Key&&
+    proxyA.CacheName("和风天气")!=proxyA.CacheName("Open-Meteo"),"Weather cache identity isolates proxy, selection, and actual source");
+Check(publicWeather.Key==WeatherRequestIdentity.From(routingCity,"Public","https://example.com/b").Key&&
+    !publicWeather.Sources.Contains("和风天气"),"Public forecasts never reuse the configured proxy namespace");
+using(var routeRequest=new LatestRequest<string>())
+{
+    var oldResponse=new TaskCompletionSource<string>();
+    var old=routeRequest.Run(proxyA.Key,_=>oldResponse.Task);
+    var current=await routeRequest.Run(proxyB.Key,_=>Task.FromResult("new source"));
+    oldResponse.SetResult("old source");
+    await Cancelled(old,"A late response cannot replace a new proxy for the same city");
+    Check(current.Version==routeRequest.Version&&current.Value=="new source","Same-city proxy switch publishes only its newest result");
+}
+using(var detailsJson=System.Text.Json.JsonDocument.Parse("""
+    {"forecast":{"temperature":8,"feelsLike":5,"humidity":60,"wind":12,"windDirection":90,
+    "updated":"2026-11-29T05:00:00Z","source":"和风天气",
+    "hours":[{"time":"2026-11-29T14:00:00","temperature":10,"code":3,"rain":null,"windGustKmh":22.4}],"days":[],
+    "indices":[null,{"date":"2026-11-29","type":"1","name":"运动","category":"适宜","text":"适合户外活动"}],
+    "airQualityForecast":{"hourly":[{"time":"2026-11-29T14:00:00+08:00","aqi":87,"standard":"CN AQI","pollutants":[{"code":"pm2p5","name":"PM2.5","value":30,"unit":"μg/m³"}]}]}}}
+    """))
+{
+    var details=WeatherDetails.Read(detailsJson.RootElement);
+    Check(details.Forecast.Hours[0].Rain==null&&details.Forecast.Hours[0].WindGustKmh==22.4&&
+        details.Indices.Single().Category=="适宜"&&details.HourlyAir.Single().Pollutants?.Single().Value==30,
+        "Extended provider payload retains observed gaps, gusts, dated indices and pollutant values");
+}
+var timedLyrics=TimedLyrics.ParseTtml("""
+    <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+      <p begin="1s" end="2s">作词：Sample</p>
+      <p begin="00:05.000" end="8s"><span begin="5s" end="6s">One</span> <span begin="7000ms" end="8s">two</span><span ttm:role="translation">译文</span></p>
+      <p begin="14s" end="15s">Next line</p>
+      <p begin="25s" end="28s"><span begin="26s" end="25s">Invalid span</span></p>
+    </div></body></tt>
+    """);
+Check(timedLyrics[1].Text=="One two"&&timedLyrics[1].Words?.Count==3&&timedLyrics[1].VocalEnd==8&&
+    timedLyrics[3].Words==null,"TTML preserves word timing and spacing, excludes annotations and downgrades invalid spans");
+var timedCues=TimedLyrics.Cues(timedLyrics).ToArray();
+Check(timedCues.Length==2&&timedCues[0].NextIndex==1&&timedCues[0].Progress(2.5,0,40)==.5&&
+    timedCues[1].Progress(10,1,40)==.5&&timedCues[1].Progress(13,1,40)==null,
+    "Lyric cues skip credits, follow per-song offset and stop when singing begins");
+Check(TimedLyrics.Cues(Lrc.Parse("[00:05]First\n[00:20]Second")).Count()==1,
+    "A line-only gap does not fabricate an instrumental interval");
+var relativeLyrics=TimedLyrics.ParseTtml("""
+    <tt xmlns="http://www.w3.org/ns/ttml"><body><div><p begin="12s" end="16s">
+    <span begin="0s" end="2s">First</span> <span begin="2s" end="4s">second</span></p></div></body></tt>
+    """);
+Check(relativeLyrics[0].Words?.First(w=>double.IsFinite(w.Start)).Start==12&&relativeLyrics[0].VocalEnd==16,
+    "Standard TTML relative word timing resolves against the line start");
+var exportedLyrics=LyricDocument.Parse(LyricDocument.Export(timedLyrics,true),true);
+Check(exportedLyrics[1].Text=="One two"&&exportedLyrics[1].Translation=="译文"&&
+    exportedLyrics[1].Words?.Last().End==8,"TTML export and reimport preserve word timing and translation");
+var editedWords=LyricDocument.EditedLine(17,"","在河边等我","0 | 2 |Meet me \r2 | 4 |by the river");
+Check(editedWords is {VocalEnd:21,Translation:"在河边等我",Text:"Meet me by the river",Words.Count:2}&&
+    LyricDocument.Parse("[00:01]One\r[00:02]Two",false).Count==2,
+    "WinUI CR line endings preserve separate word entries and LRC lines");
+try
+{
+    LyricDocument.Parse("<!DOCTYPE tt [<!ENTITY bad SYSTEM 'file:///missing.txt'>]><tt>&bad;</tt>",true);
+    Check(false,"TTML rejects external entities");
+}
+catch(System.Xml.XmlException){Check(true,"TTML rejects external entities");}
+var libraryPath=Path.Combine(Path.GetTempPath(),"LumiBar-Lyrics-"+Guid.NewGuid().ToString("N"));
+try
+{
+    var library=new LyricLibraryStore(libraryPath);
+    var original=library.Observe("recording","Song","Singer","Studio","Player",180);
+    var saved=library.Replace(original,original with{Lines=exportedLyrics.ToArray(),Source="手动编辑",Locked=true});
+    Check(new LyricLibraryStore(libraryPath).Find(original.Key) is {HasWords:true,HasTranslation:true,Locked:true},
+        "Lyric library restarts with committed word timing, translation and lock");
+    var marked=library.Replace(saved,saved with{Instrumental=true});
+    var unmarked=library.Replace(marked,marked with{Instrumental=false});
+    Check(ReferenceEquals(saved.Lines,unmarked.Lines)&&unmarked.Locked,"Instrumental marker preserves the prior lyrics and lock");
+    var removed=library.Replace(unmarked,unmarked with{Lines=null,Source=null,Deleted=true,Locked=false});
+    try
+    {
+        library.Replace(unmarked,unmarked with{Source="old response"});
+        Check(false,"Old writes cannot resurrect deleted lyrics");
+    }
+    catch(InvalidOperationException){Check(new LyricLibraryStore(libraryPath).List().Length==0&&removed.Deleted,"Old writes cannot resurrect deleted lyrics");}
+    var recordingLines=new[] {new LyricLine(8,"First vocals"),new LyricLine(33,"Second vocals"),new LyricLine(58,"Third vocals")};
+    var similar=new LyricCandidate("Song","Singer","Live",180,"cache",recordingLines);
+    var exact=similar with{Album="Studio"};
+    Check(!LyricMatchScore.Compare(original,similar).Automatic&&LyricMatchScore.Compare(original,exact) is {Automatic:true,Percent:100},
+        "Batch matching verifies album and duration before replacing a recording");
+}
+finally
+{
+    if(Directory.Exists(libraryPath))
+    {
+        foreach(var file in Directory.EnumerateFiles(libraryPath))File.Delete(file);
+        Directory.Delete(libraryPath);
+    }
+}
+var splitRain=new PrecipitationSeries(now,"和风天气","",Enumerable.Range(0,12)
+    .Select(i=>new RainInterval(now.AddMinutes(i*5),now.AddMinutes((i+1)*5),i==4?null:i==6?.02:0)).ToList());
+var splitTrend=Precipitation.NextHour(splitRain,now)!;
+var splitSegments=Precipitation.KnownSegments(splitTrend);
+Check(!splitTrend.Complete&&splitSegments.Count==2&&splitSegments[0].Last().End<splitSegments[1].First().Start&&
+    splitSegments[1].Any(item=>item.AmountMm==.02),"Minute rain retains real zero and trace amounts with a visible gap for missing intervals");
+var midnight=new DateTimeOffset(2026,11,29,23,45,0,TimeSpan.FromHours(8));
+var dayCrossing=new Forecast(1,0,0,50,0,0,null,[
+    new(midnight.AddMinutes(-45).DateTime,0,0,0,ForecastTime:midnight.AddMinutes(-45)),
+    new(midnight.AddMinutes(15).DateTime,2,0,0,ForecastTime:midnight.AddMinutes(15))],[],midnight.DateTime,null,null,null,null);
+var midnightHours=WeatherClock.FutureHours(dayCrossing,"Asia/Shanghai",midnight);
+Check(midnightHours.Length==1&&midnightHours[0].Time.Day==30&&midnightHours[0].Time.Hour==0,
+    "Hourly charts exclude the elapsed prediction and preserve the city's midnight slot");
 var fiveMinuteRain=new PrecipitationSeries(now,"和风天气","5 分钟临近预报",Enumerable.Range(0,12).Select(i=>new RainInterval(now.AddMinutes(5*i),now.AddMinutes(5*(i+1)),.1)).ToList());
 var fiveMinuteTrend=Precipitation.NextHour(fiveMinuteRain,now);Check(fiveMinuteTrend?.Complete==true&&fiveMinuteTrend.IntervalMinutes==5&&fiveMinuteTrend.Kind=="nowcast","QWeather 5-minute amounts cover the next hour without 15-minute relabeling");
 using(var payload=System.Text.Json.JsonDocument.Parse("""{"forecast":{"temperature":9,"feelsLike":5,"humidity":66,"wind":14.4,"windDirection":45,"hours":[],"days":[],"updated":"2026-11-15T04:00:00Z","source":"和风天气","aqi":120,"aqiStandard":"CN AQI"}}""")){var parsed=WeatherProxyPayload.Read(payload.RootElement);Check(parsed.Temperature==9&&parsed.AqiStandard=="CN AQI"&&parsed.Aqi==120,"Proxy forecast maps camelCase data and preserves Chinese AQI standard");}
@@ -144,6 +297,33 @@ var space=TaskbarSpace.Measure(taskbar,[new(new(0,1522,91,1600),false),new(new(4
 Check(space?.Left==826&&space?.Right==1896,"Taskbar geometry follows actual XAML buttons rather than stale legacy HWND bounds");
 Check(TaskbarSpace.Measure(taskbar,[new(new(461,1522,534,1600),false)],true)==null,"Missing tray measurement cannot manufacture free space");
 Check(TaskbarSpace.Measure(taskbar,[new(new(461,1522,534,1600),false),new(new(1900,1522,2000,1600),true)],false)==null,"Unknown shell layout remains unavailable");
+Check(TaskbarSpace.TryRoundBounds(-1280.25,26.75,-1240.25,61.5,out var roundedItem)&&
+    roundedItem==new ScreenRect(-1281,26,-1240,62),"UIA item bounds round outward on negative monitors");
+Check(!TaskbarSpace.TryRoundBounds(double.NaN,1,10,20,out _)&&
+    !TaskbarSpace.TryRoundBounds(0,1,double.PositiveInfinity,20,out _)&&
+    !TaskbarSpace.TryRoundBounds(0,1,10,(double)int.MaxValue+1,out _),"Invalid UIA item bounds cannot produce advertised free geometry");
+Check(ReservationSnapshot.IsStale(2501,1000)&&!ReservationSnapshot.ConnectionExpired(2501,0,1000,3),
+    "A brief taskbar heartbeat gap withdraws the reservation geometry without reconnecting");
+Check(ReservationSnapshot.ConnectionExpired(7001,0,1000,2)&&
+    ReservationSnapshot.ConnectionExpired(7001,0,1000,3)&&
+    ReservationSnapshot.ConnectionExpired(7001,0,1000,7),"Stopped native heartbeats reconnect even after a successful reservation or layer-only response");
+Check(ReservationSnapshot.ConnectionExpired(8001,0,0,0)&&ReservationSnapshot.ConnectionExpired(8001,0,8001,1)&&
+    !ReservationSnapshot.ConnectionExpired(8001,0,8001,7),"Native attachment has a startup deadline but a healthy layering-only lease remains active");
+using(var sharedReservation=System.IO.MemoryMappedFiles.MemoryMappedFile.CreateNew(null,144))
+using(var nativeView=sharedReservation.CreateViewAccessor())
+{
+    nativeView.Write(44,1);
+    nativeView.Write(48,3);nativeView.Write(52,12);nativeView.Write(56,4000L);
+    nativeView.Write(64,1800);nativeView.Write(68,1548);nativeView.Write(72,1960);nativeView.Write(76,1600);
+    nativeView.Write(80,128d);nativeView.Write(96,42);nativeView.Write(100,43u);nativeView.Write(104,44);
+    nativeView.Write(108,45u);nativeView.Write(132,46);nativeView.Write(136,47u);nativeView.Write(140,48u);
+    Check(ReservationSnapshot.ReadNative(nativeView,123,out _)==null,"In-progress native layout frame is ignored");
+    nativeView.Write(44,2);
+    var nativeResponse=ReservationSnapshot.ReadNative(nativeView,123,out var responseStatus);
+    Check(responseStatus==3&&nativeResponse is {Status:"reserved",Error:12,WidthDip:128,ExplorerPid:123,At:4000,CallbackCount:42,
+        CandidateCount:43,DiscoveryError:44,ContainerKind:45,LayerError:46,TaskbarBand:47,LayerRepairs:48}&&
+        nativeResponse.Slot==new ScreenRect(1800,1548,1960,1600),"Committed native frame reads geometry and diagnostics from protocol offsets");
+}
 var crowded=TaskbarSpace.Measure(taskbar,[new(new(1800,1522,2000,1600),false),new(new(1900,1522,2560,1600),true)],true);
 Check(crowded?.Left==1900&&crowded?.Right==1900,"Crowded taskbar yields zero width instead of overlapping rectangle");
 var popup=TaskbarSpace.Measure(taskbar,[new(new(0,1522,800,1600),false),new(new(0,100,2400,900),false),new(new(1900,1522,2560,1600),true)],true);
@@ -165,10 +345,14 @@ Check(!reconnectWide.Elevated&&!reconnectWide.Capsules.Lite,"Reservation reconne
 var reconnectTight=new ReservationLayoutPolicy().Calculate(reservedBar,1580,1900,null,1.5,156,357,12,false);
 Check(!reconnectTight.Elevated&&reconnectTight.Capsules.Lite,"Reservation reconnect keeps Lite inside a verified fitting blank area");
 Check(new ReservationLayoutPolicy().Calculate(reservedBar,1880,1900,null,1.5,156,357,12,false).Elevated,"Genuine lack of blank space still prevents overlap during reconnect");
+WeatherPortRegression.Run(Check);
+FrontendPortTests.Run(Check);
+LibraryPortRegression.Run(Check);
+MediaPortRegression.Run(Check);
 results.AddRange(await PipeTests.Run());
 results.AddRange(await DiagnosticsTests.Run());
 results.AddRange(await RendererTests.Run());
 results.AddRange(await PluginMenuSdkTests.Run());
 foreach(var line in results)Console.WriteLine(line);
 Console.WriteLine($"{results.Count(x=>x.StartsWith("PASS"))}/{results.Count} passed");
-Environment.ExitCode=results.Any(x=>x.StartsWith("FAIL"))?1:0;
+return results.Any(x=>x.StartsWith("FAIL"))?1:0;

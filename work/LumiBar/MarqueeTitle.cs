@@ -1,50 +1,558 @@
+using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
 using Windows.UI.ViewManagement;
+
 namespace LumiBar;
-internal sealed class MarqueeTitle:Grid
+
+internal sealed class MarqueeTitle : Grid
 {
-    private readonly TextBlock _text;private readonly Canvas _source=new();private readonly UISettings _system=new();
-    private CompositionPropertySet? _state;private CompositionVisualSurface? _surface;private CompositionSurfaceBrush? _brush;private SpriteVisual? _output;
-    private bool _enabled=true,_active=true,_queued,_loaded;private double _reserved,_natural;private bool _running;private string? _layoutKey;
-    internal MarqueeTitle(TextBlock text)
+    private const double Inset=8;
+    private const int MaxSweepClips=12;
+    private readonly TextBlock _text;
+    private readonly TextBlock? _sweep;
+    private readonly TextBlock? _measure;
+    private readonly Canvas _source=new();
+    private readonly UISettings _system=new();
+    private readonly List<(TextBlock Text,RectangleGeometry Clip)> _overlays=[];
+    private readonly List<Interval> _painted=[];
+    private readonly Dictionary<int,double> _prefixWidths=[];
+    private CompositionPropertySet? _state;
+    private CompositionVisualSurface? _surface;
+    private CompositionSurfaceBrush? _brush;
+    private CompositionLinearGradientBrush? _mask;
+    private CompositionMaskBrush? _masked;
+    private SpriteVisual? _output;
+    private InsetClip? _viewportClip;
+    private bool _enabled=true,_active=true,_queued,_loaded,_running,_scrollPaused;
+    private double _reserved,_natural,_visibleWidth,_textHeight;
+    private bool _animate;
+    private LayoutKey? _layout;
+    private SweepFrame? _timing;
+    private (int Start,int End)? _geometryKey;
+    private GlyphSegment[] _past=[],_word=[];
+    private double _offset;
+    private long _lastFollowUpdate;
+    private bool _rightToLeft;
+
+    private readonly record struct SweepFrame(int Start,int End,double Progress,bool Follow);
+    private readonly record struct GlyphSegment(double From,double To)
     {
-        _text=text;_source.Children.Add(text);Canvas.SetLeft(text,8);var staging=new Canvas();staging.Children.Add(_source);Canvas.SetLeft(_source,-10000);Children.Add(staging);text.HorizontalAlignment=HorizontalAlignment.Left;
-        SizeChanged+=(_,_)=>Schedule();text.RegisterPropertyChangedCallback(TextBlock.TextProperty,(_,_)=>Schedule());
-        Loaded+=(_,_)=>{_loaded=true;_system.AnimationsEnabledChanged+=SystemMotionChanged;Schedule();};Unloaded+=(_,_)=>{_loaded=false;_system.AnimationsEnabledChanged-=SystemMotionChanged;Stop();};
+        internal double Width=>Math.Abs(To-From);
     }
+    private readonly record struct Interval(double Left,double Right);
+    private readonly record struct LayoutKey(string Text,double Width,string? Chinese,string? Western,bool Animate,bool Follow);
+    private readonly record struct ScriptRun(Run Run,int Start);
+
+    internal MarqueeTitle(TextBlock text,TextBlock? sweep=null)
+    {
+        _text=text;
+        _sweep=sweep;
+        _text.HorizontalAlignment=HorizontalAlignment.Left;
+        _source.Children.Add(text);
+        Canvas.SetLeft(text,Inset);
+        var staging=new Canvas();
+        staging.Children.Add(_source);
+        Canvas.SetLeft(_source,-10000);
+        Children.Add(staging);
+        if(sweep!=null)
+        {
+            AddOverlay(sweep);
+            _measure=Ui.Text("",text.FontSize);
+        }
+
+        SizeChanged+=(_,_)=>Schedule();
+        _text.SizeChanged+=(_,_)=>_geometryKey=null;
+        _text.RegisterPropertyChangedCallback(TextBlock.TextProperty,(_,_)=>
+        {
+            if(_layout?.Text==_text.Text)return;
+            _geometryKey=null;
+            HideOverlays();
+            Schedule();
+        });
+        Loaded+=(_,_)=>
+        {
+            _loaded=true;
+            _system.AnimationsEnabledChanged+=SystemMotionChanged;
+            Schedule();
+        };
+        Unloaded+=(_,_)=>
+        {
+            _loaded=false;
+            _system.AnimationsEnabledChanged-=SystemMotionChanged;
+            ResetTravel();
+            ReleaseSurface();
+        };
+    }
+
     private void SystemMotionChanged(UISettings sender,object args)=>DispatcherQueue.TryEnqueue(Schedule);
-    internal void SetEnabled(bool enabled){_enabled=enabled;Schedule();}
-    internal void SetActive(bool active){_active=active;if(!active)Stop();else Schedule();}
+
+    internal void SetEnabled(bool enabled)
+    {
+        _enabled=enabled;
+        Schedule();
+    }
+
+    internal void SetActive(bool active)
+    {
+        if(_active==active)return;
+        _active=active;
+        if(!active)ResetTravel();
+        else Schedule();
+    }
+
+    internal void SetScrollPaused(bool paused)
+    {
+        if(paused==_scrollPaused)return;
+        _scrollPaused=paused;
+        if(paused)ResetTravel();
+        else _layout=null;
+        Schedule();
+    }
+
     internal void SetReserved(double reserved,bool animate)
     {
-        _reserved=reserved;if(_state==null)return;
-        if(!animate||!_system.AnimationsEnabled){_state.StopAnimation("Reserved");_state.InsertScalar("Reserved",(float)reserved);_layoutKey=null;Schedule();return;}
-        var motion=_state.Compositor.CreateScalarKeyFrameAnimation();motion.InsertKeyFrame(1,(float)reserved,_state.Compositor.CreateCubicBezierEasingFunction(new(.2f,.8f),new(.2f,1)));motion.Duration=TimeSpan.FromMilliseconds(260);_state.StartAnimation("Reserved",motion);if((!_running&&_natural>ActualWidth-reserved+1)||(_running&&reserved==0&&_natural<=ActualWidth+1)){_layoutKey=null;Schedule();}
+        if(_reserved==reserved)return;
+        _reserved=reserved;
+        if(_state==null)return;
+        if(!animate||!_system.AnimationsEnabled||!_animate)
+        {
+            _state.StopAnimation("Reserved");
+            _state.InsertScalar("Reserved",(float)reserved);
+            _layout=null;
+            Schedule();
+            return;
+        }
+        var motion=_state.Compositor.CreateScalarKeyFrameAnimation();
+        motion.InsertKeyFrame(1,(float)reserved,_state.Compositor.CreateCubicBezierEasingFunction(new(.2f,.8f),new(.2f,1)));
+        motion.Duration=TimeSpan.FromMilliseconds(260);
+        _state.StartAnimation("Reserved",motion);
+        if(_timing is {Follow:true})ApplyKaraoke();
+        else if(!_running&&_natural>ActualWidth-reserved+1||_running&&reserved==0&&_natural<=ActualWidth+1)
+        {
+            _layout=null;
+            Schedule();
+        }
     }
-    private void Schedule(){if(_queued)return;_queued=true;DispatcherQueue.TryEnqueue(()=>{_queued=false;Update();});}
-    private void Stop(){_running=false;if(_state!=null){_state.StopAnimation("Progress");_state.InsertScalar("Progress",0);}_layoutKey=null;}
+
+    internal void SetKaraoke(int startUtf16,int endUtf16,double wordProgress,bool follow=true)
+    {
+        if(_sweep==null)return;
+        var length=_text.Text.Length;
+        var start=Math.Clamp(startUtf16,0,length);
+        var end=Math.Clamp(endUtf16,start,length);
+        var oldFollow=_timing is {Follow:true};
+        _timing=new(start,end,double.IsFinite(wordProgress)?Math.Clamp(wordProgress,0,1):0,follow);
+        if(oldFollow!=follow){_layout=null;Schedule();}
+        else if(_layout?.Text==_text.Text)ApplyKaraoke();
+    }
+
+    internal void ClearKaraoke()
+    {
+        if(_timing==null)return;
+        var follow=_timing.Value.Follow;
+        _timing=null;
+        _geometryKey=null;
+        HideOverlays();
+        if(follow){_layout=null;Schedule();}
+    }
+
+    private void Schedule()
+    {
+        if(_queued)return;
+        _queued=DispatcherQueue.TryEnqueue(()=>{_queued=false;Update();});
+    }
+
+    private void ResetTravel()
+    {
+        _running=false;
+        _offset=0;
+        _lastFollowUpdate=0;
+        if(_state!=null)
+        {
+            _state.StopAnimation("Progress");
+            _state.InsertScalar("Progress",0);
+            _state.InsertScalar("Follow",0);
+        }
+        _geometryKey=null;
+        _layout=null;
+        _prefixWidths.Clear();
+        HideOverlays();
+    }
+
     private void Build()
     {
-        if(_output!=null)return;var c=ElementCompositionPreview.GetElementVisual(this).Compositor;
-        _state=c.CreatePropertySet();_state.InsertScalar("Progress",0);_state.InsertScalar("Reserved",(float)_reserved);_state.InsertScalar("Width",1);_state.InsertScalar("Height",1);_state.InsertScalar("Natural",1);
-        _surface=c.CreateVisualSurface();_surface.SourceVisual=ElementCompositionPreview.GetElementVisual(_source);_brush=c.CreateSurfaceBrush(_surface);_brush.Stretch=CompositionStretch.None;_brush.HorizontalAlignmentRatio=0;_brush.VerticalAlignmentRatio=0;
-        var offset=c.CreateExpressionAnimation("Vector2(-p.Progress * Max(0, p.Natural - Max(1, p.Width-p.Reserved)), 0)");offset.SetReferenceParameter("p",_state);_brush.StartAnimation("Offset",offset);
-        var mask=c.CreateLinearGradientBrush();mask.StartPoint=new(0,0);mask.EndPoint=new(1,0);mask.ColorStops.Add(c.CreateColorGradientStop(0,Colors.Transparent));mask.ColorStops.Add(c.CreateColorGradientStop(.05f,Colors.White));mask.ColorStops.Add(c.CreateColorGradientStop(.95f,Colors.White));mask.ColorStops.Add(c.CreateColorGradientStop(1,Colors.Transparent));
-        var masked=c.CreateMaskBrush();masked.Source=_brush;masked.Mask=mask;_output=c.CreateSpriteVisual();_output.Brush=masked;var size=c.CreateExpressionAnimation("Vector2(Max(1,p.Width-p.Reserved),p.Height)");size.SetReferenceParameter("p",_state);_output.StartAnimation("Size",size);
-        ElementCompositionPreview.SetElementChildVisual(this,_output);ElementCompositionPreview.GetElementVisual(this).Clip=c.CreateInsetClip();
+        if(_output!=null)return;
+        var visual=ElementCompositionPreview.GetElementVisual(this);
+        var compositor=visual.Compositor;
+        _state=compositor.CreatePropertySet();
+        _state.InsertScalar("Progress",0);
+        _state.InsertScalar("Follow",0);
+        _state.InsertScalar("Reserved",(float)_reserved);
+        _state.InsertScalar("Width",1);
+        _state.InsertScalar("Height",1);
+        _state.InsertScalar("Natural",1);
+
+        _surface=compositor.CreateVisualSurface();
+        _surface.SourceVisual=ElementCompositionPreview.GetElementVisual(_source);
+        _brush=compositor.CreateSurfaceBrush(_surface);
+        _brush.Stretch=CompositionStretch.None;
+        _brush.HorizontalAlignmentRatio=0;
+        _brush.VerticalAlignmentRatio=0;
+        var offset=compositor.CreateExpressionAnimation(
+            "Vector2(-Min(Max(0,p.Natural-Max(1,p.Width-p.Reserved)),p.Follow+p.Progress*Max(0,p.Natural-Max(1,p.Width-p.Reserved))),0)");
+        offset.SetReferenceParameter("p",_state);
+        _brush.StartAnimation("Offset",offset);
+
+        _mask=compositor.CreateLinearGradientBrush();
+        _mask.StartPoint=new(0,0);
+        _mask.EndPoint=new(1,0);
+        _mask.ColorStops.Add(compositor.CreateColorGradientStop(0,Colors.Transparent));
+        _mask.ColorStops.Add(compositor.CreateColorGradientStop(.05f,Colors.White));
+        _mask.ColorStops.Add(compositor.CreateColorGradientStop(.95f,Colors.White));
+        _mask.ColorStops.Add(compositor.CreateColorGradientStop(1,Colors.Transparent));
+        _masked=compositor.CreateMaskBrush();
+        _masked.Source=_brush;
+        _masked.Mask=_mask;
+        _output=compositor.CreateSpriteVisual();
+        _output.Brush=_masked;
+        var size=compositor.CreateExpressionAnimation("Vector2(Max(1,p.Width-p.Reserved),p.Height)");
+        size.SetReferenceParameter("p",_state);
+        _output.StartAnimation("Size",size);
+        ElementCompositionPreview.SetElementChildVisual(this,_output);
+        visual.Clip=_viewportClip=compositor.CreateInsetClip();
     }
+
+    private void ReleaseSurface()
+    {
+        if(_output==null)return;
+        ElementCompositionPreview.SetElementChildVisual(this,null);
+        ElementCompositionPreview.GetElementVisual(this).Clip=null;
+        _output.StopAnimation("Size");
+        _brush!.StopAnimation("Offset");
+        _output.Brush=null;
+        _masked!.Source=null;
+        _masked.Mask=null;
+        _surface!.SourceVisual=null;
+        _output.Dispose();
+        _masked.Dispose();
+        _mask!.Dispose();
+        _brush.Dispose();
+        _surface.Dispose();
+        _state!.Dispose();
+        _viewportClip?.Dispose();
+        _output=null;_masked=null;_mask=null;_brush=null;_surface=null;_state=null;_viewportClip=null;
+    }
+
     private void Update()
     {
-        if(!_loaded||!_active||ActualWidth<1){Stop();return;}Build();var animate=_enabled&&App.Instance.Prefs.Animations&&_system.AnimationsEnabled;
-        var key=$"{_text.Text}|{ActualWidth:F2}|{App.Instance.Prefs.ChineseFontFamily}|{App.Instance.Prefs.WesternFontFamily}|{animate}";if(key==_layoutKey)return;Stop();_layoutKey=key;
-        _text.Width=double.NaN;_text.TextTrimming=TextTrimming.None;_text.InvalidateMeasure();_text.Measure(new(double.PositiveInfinity,double.PositiveInfinity));var natural=Math.Ceiling(_text.DesiredSize.Width);Height=_text.DesiredSize.Height;var total=natural+16;_natural=total;var overflow=total-(ActualWidth-_reserved);
-        _text.Width=animate?natural:Math.Max(1,ActualWidth-_reserved-16);_text.TextTrimming=animate?TextTrimming.None:TextTrimming.CharacterEllipsis;_source.Width=animate?total:ActualWidth;_source.Height=Height;_surface!.SourceSize=new((float)_source.Width,(float)Height);
-        _state!.InsertScalar("Width",(float)ActualWidth);_state.InsertScalar("Height",(float)Height);_state.InsertScalar("Natural",(float)total);if(!animate||overflow<=1)return;
-        const double pause=1.8;var travel=Math.Max(1,overflow/22);var duration=2*(pause+travel);var c=_state.Compositor;var motion=c.CreateScalarKeyFrameAnimation();var ease=c.CreateCubicBezierEasingFunction(new(.25f,.12f),new(.75f,.88f));motion.InsertKeyFrame(0,0);motion.InsertKeyFrame((float)(pause/duration),0);motion.InsertKeyFrame((float)((pause+travel)/duration),1,ease);motion.InsertKeyFrame((float)((2*pause+travel)/duration),1);motion.InsertKeyFrame(1,0,ease);motion.Duration=TimeSpan.FromSeconds(duration);motion.IterationBehavior=AnimationIterationBehavior.Forever;_state.StartAnimation("Progress",motion);_running=true;
+        if(!_loaded||!_active||ActualWidth<1){ResetTravel();return;}
+        Build();
+        var prefs=App.Instance.Prefs;
+        var animate=_enabled&&prefs.Animations&&_system.AnimationsEnabled;
+        var follow=_timing is {Follow:true};
+        var key=new LayoutKey(_text.Text,ActualWidth,prefs.ChineseFontFamily,prefs.WesternFontFamily,animate,follow);
+        if(key==_layout)return;
+        var preserveFollow=_layout is {} previous&&previous.Text==key.Text&&previous.Follow&&follow&&animate&&_animate;
+        var preservedOffset=_offset;
+        var preservedUpdate=_lastFollowUpdate;
+        ResetTravel();
+        if(preserveFollow){_offset=preservedOffset;_lastFollowUpdate=preservedUpdate;}
+        _layout=key;
+        _animate=animate;
+
+        _text.Width=double.NaN;
+        _text.TextTrimming=TextTrimming.None;
+        _text.InvalidateMeasure();
+        _text.Measure(new(double.PositiveInfinity,double.PositiveInfinity));
+        _natural=Math.Ceiling(_text.DesiredSize.Width)+2*Inset;
+        _textHeight=_text.DesiredSize.Height;
+        if(double.IsFinite(_textHeight)&&_textHeight>0)Height=_textHeight;
+        _visibleWidth=Math.Max(1,ActualWidth-_reserved);
+        _text.Width=animate?_natural-2*Inset:Math.Max(1,_visibleWidth-2*Inset);
+        _text.TextTrimming=animate?TextTrimming.None:TextTrimming.CharacterEllipsis;
+        _source.Width=animate?_natural:ActualWidth;
+        _source.Height=Math.Max(1,_textHeight);
+        _surface!.SourceSize=new((float)_source.Width,(float)_source.Height);
+        _state!.InsertScalar("Width",(float)ActualWidth);
+        _state.InsertScalar("Height",(float)_source.Height);
+        _state.InsertScalar("Natural",(float)_natural);
+        foreach(var (copy,_) in _overlays)SyncOverlay(copy);
+
+        ApplyKaraoke();
+        var overflow=_natural-_visibleWidth;
+        if(!animate||_scrollPaused||follow||overflow<=1)return;
+        StartMarquee(overflow);
+    }
+
+    private void StartMarquee(double overflow)
+    {
+        const double pause=1.8;
+        var travel=Math.Max(1,overflow/22);
+        var duration=2*(pause+travel);
+        var compositor=_state!.Compositor;
+        var motion=compositor.CreateScalarKeyFrameAnimation();
+        var ease=compositor.CreateCubicBezierEasingFunction(new(.25f,.12f),new(.75f,.88f));
+        motion.InsertKeyFrame(0,0);
+        motion.InsertKeyFrame((float)(pause/duration),0);
+        motion.InsertKeyFrame((float)((pause+travel)/duration),1,ease);
+        motion.InsertKeyFrame((float)((2*pause+travel)/duration),1);
+        motion.InsertKeyFrame(1,0,ease);
+        motion.Duration=TimeSpan.FromSeconds(duration);
+        motion.IterationBehavior=AnimationIterationBehavior.Forever;
+        _state.StartAnimation("Progress",motion);
+        _running=true;
+    }
+
+    private void ApplyKaraoke()
+    {
+        if(_timing is not {} frame||!_loaded||!_active||_state==null||_text.ActualHeight<1)return;
+        if(_geometryKey!=(frame.Start,frame.End))
+        {
+            if(!ReadNativeGlyphs(frame))ReadMeasuredGlyphs(frame);
+            _geometryKey=(frame.Start,frame.End);
+        }
+
+        _painted.Clear();
+        foreach(var part in _past)Paint(part.From,part.To);
+        double wordWidth=0;
+        foreach(var part in _word)wordWidth+=part.Width;
+        var left=wordWidth*frame.Progress;
+        var edge=_word.Length>0?_word[0].From:_past.Length>0?_past[^1].To:_rightToLeft?_natural-2*Inset:0;
+        foreach(var part in _word)
+        {
+            if(left<=0)break;
+            var amount=Math.Min(left,part.Width);
+            edge=part.From+Math.CopySign(amount,part.To-part.From);
+            Paint(part.From,edge);
+            left-=amount;
+        }
+
+        ShowIntervals();
+        if(frame.Follow&&_animate&&!_scrollPaused)Follow(edge+Inset);
+    }
+
+    private bool ReadNativeGlyphs(SweepFrame frame)
+    {
+        var text=_text.Text;
+        if(_layout?.Text!=text)return false;
+        if(text.Length==0){_past=[];_word=[];return true;}
+        var runs=new List<ScriptRun>();
+        var index=0;
+        foreach(var inline in _text.Inlines)
+        {
+            if(inline is not Run run)continue;
+            runs.Add(new(run,index));
+            index+=run.Text.Length;
+        }
+        var mixedDirection=text.AsSpan().IndexOfAnyInRange('\u0590','\u08FF')>=0;
+        if(!TryRect(0,LogicalDirection.Forward,out var first)||!TryRect(text.Length,LogicalDirection.Backward,out var last))return false;
+        _rightToLeft=first.Left>last.Left;
+        if(!ReadRange(0,frame.Start,out _past)||!ReadRange(frame.Start,frame.End,out _word))return false;
+        return true;
+
+        bool ReadRange(int from,int to,out GlyphSegment[] result)
+        {
+            result=[];
+            if(to<=from)return true;
+            if(!mixedDirection||to-from>320)
+            {
+                if(!TrySegment(from,to,out var segment)||segment.Width<.01)return false;
+                result=[segment];
+                return true;
+            }
+
+            // Resolve disjoint visual positions for mixed bidi text. Merge
+            // neighboring graphemes before allocating overlays on the UI.
+            var parts=new List<GlyphSegment>();
+            var boundaries=StringInfo.ParseCombiningCharacters(text[from..to]);
+            for(var i=0;i<boundaries.Length;i++)
+            {
+                if(!TrySegment(from+boundaries[i],i+1<boundaries.Length?from+boundaries[i+1]:to,out var part))continue;
+                if(part.Width<.01)continue;
+                if(parts.Count>0&&Math.Abs(parts[^1].To-part.From)<1.2&&Math.Sign(parts[^1].To-parts[^1].From)==Math.Sign(part.To-part.From))
+                    parts[^1]=parts[^1] with {To=part.To};
+                else parts.Add(part);
+            }
+            result=parts.ToArray();
+            return result.Length>0;
+        }
+
+        bool TryRect(int offset,LogicalDirection direction,out Rect rect)
+        {
+            foreach(var run in runs)
+            {
+                var inner=offset-run.Start;
+                if(inner<0||inner>run.Run.Text.Length)continue;
+                if(direction==LogicalDirection.Forward&&inner==run.Run.Text.Length&&offset!=text.Length)continue;
+                if(direction==LogicalDirection.Backward&&inner==0&&offset>0)continue;
+                var pointer=inner==0?run.Run.ContentStart:inner==run.Run.Text.Length?run.Run.ContentEnd:
+                    run.Run.ContentStart.GetPositionAtOffset(inner,direction);
+                rect=pointer?.GetCharacterRect(direction)??Rect.Empty;
+                return LocalRect(rect);
+            }
+            var fallback=offset==0?_text.ContentStart:offset==text.Length?_text.ContentEnd:
+                _text.ContentStart.GetPositionAtOffset(offset,direction);
+            rect=fallback?.GetCharacterRect(direction)??Rect.Empty;
+            return LocalRect(rect);
+        }
+
+        bool LocalRect(Rect rect)=>!rect.IsEmpty&&double.IsFinite(rect.X)&&
+            rect.Left>=-2&&rect.Right<=_text.Width+2;
+
+        bool TrySegment(int from,int to,out GlyphSegment segment)
+        {
+            if(!TryRect(from,LogicalDirection.Forward,out var a)||!TryRect(to,LogicalDirection.Backward,out var b))
+            {segment=default;return false;}
+            var rtl=a.Left>b.Left||_rightToLeft&&Math.Abs(a.Left-b.Left)<.01;
+            segment=rtl?new(a.Right,b.Left):new(a.Left,b.Right);
+            return true;
+        }
+    }
+
+    private void ReadMeasuredGlyphs(SweepFrame frame)
+    {
+        // A VisualSurface keeps its source far offscreen. WinUI may omit the
+        // caret rectangles for that layout. Measure the same native fonts to
+        // locate each boundary while the rendered glyphs remain one full line.
+        var text=_text.Text;
+        var measure=_measure!;
+        if(_prefixWidths.Count==0)
+        {
+            CopyTypography(measure);
+            measure.TextTrimming=TextTrimming.None;
+            measure.TextWrapping=TextWrapping.NoWrap;
+            measure.Width=double.NaN;
+        }
+        var width=Math.Max(0,_natural-2*Inset);
+        var firstLetter=text.FirstOrDefault(char.IsLetter);
+        _rightToLeft=_text.FlowDirection==FlowDirection.RightToLeft||firstLetter is >= '\u0590' and <= '\u08FF';
+        var start=Boundary(frame.Start);
+        var end=Boundary(frame.End);
+        var origin=_rightToLeft?width:0;
+        _past=frame.Start>0?[new(origin,start)]:[];
+        _word=frame.End>frame.Start?[new(start,end)]:[];
+
+        double Boundary(int index)
+        {
+            var prefix=PrefixWidth(index);
+            return _rightToLeft?width-prefix:prefix;
+        }
+
+        double PrefixWidth(int index)
+        {
+            if(index==0)return 0;
+            if(index==text.Length)return width;
+            if(_prefixWidths.TryGetValue(index,out var cached))return cached;
+            var prefix=text[..index];
+            var result=char.IsWhiteSpace(prefix[^1])?Measure(prefix+"|")-Measure("|"):Measure(prefix);
+            return _prefixWidths[index]=Math.Clamp(result,0,width);
+        }
+
+        double Measure(string value)
+        {
+            measure.Text=value;
+            measure.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            return measure.DesiredSize.Width;
+        }
+    }
+
+    private void Paint(double from,double to)
+    {
+        var left=Math.Max(0,Math.Min(from,to));
+        var right=Math.Min(_text.Width,Math.Max(from,to));
+        if(right-left>.02)_painted.Add(new(left,right));
+    }
+
+    private void ShowIntervals()
+    {
+        _painted.Sort(static (a,b)=>a.Left.CompareTo(b.Left));
+        var shown=0;
+        for(var i=0;i<_painted.Count&&shown<MaxSweepClips;i++)
+        {
+            var interval=_painted[i];
+            while(i+1<_painted.Count&&_painted[i+1].Left<=interval.Right+.02)
+                interval=interval with {Right=Math.Max(interval.Right,_painted[++i].Right)};
+            var (copy,clip)=Overlay(shown++);
+            clip.Rect=new Rect(interval.Left,0,interval.Right-interval.Left,Math.Max(1,_textHeight));
+            copy.Opacity=1;
+        }
+        HideOverlays(shown);
+    }
+
+    private void Follow(double edge)
+    {
+        var visible=Math.Max(1,ActualWidth-_reserved);
+        var target=Math.Clamp(edge-visible*(_rightToLeft?.35:.65),0,Math.Max(0,_natural-visible));
+        var now=Stopwatch.GetTimestamp();
+        if(_lastFollowUpdate==0)_offset=target;
+        else
+        {
+            var elapsed=Math.Clamp(Stopwatch.GetElapsedTime(_lastFollowUpdate,now).TotalSeconds,0,.12);
+            _offset+=(target-_offset)*(1-Math.Exp(-elapsed/.105));
+            if(Math.Abs(target-_offset)<.025)_offset=target;
+        }
+        _lastFollowUpdate=now;
+        _state!.InsertScalar("Follow",(float)_offset);
+    }
+
+    private (TextBlock Text,RectangleGeometry Clip) Overlay(int index)
+    {
+        if(index<_overlays.Count)return _overlays[index];
+        var copy=Ui.Text("",_text.FontSize);
+        AddOverlay(copy);
+        SyncOverlay(copy);
+        return _overlays[index];
+    }
+
+    private void AddOverlay(TextBlock copy)
+    {
+        var clip=new RectangleGeometry{Rect=new Rect(0,0,0,0)};
+        copy.Clip=clip;
+        copy.Opacity=0;
+        copy.IsHitTestVisible=false;
+        copy.HorizontalAlignment=HorizontalAlignment.Left;
+        AutomationProperties.SetAccessibilityView(copy,AccessibilityView.Raw);
+        _overlays.Add((copy,clip));
+        _source.Children.Add(copy);
+        Canvas.SetLeft(copy,Inset);
+    }
+
+    private void SyncOverlay(TextBlock copy)
+    {
+        CopyTypography(copy);
+        copy.TextWrapping=_text.TextWrapping;
+        copy.TextTrimming=_text.TextTrimming;
+        copy.Width=_text.Width;
+        if(copy.Text!=_text.Text)copy.Text=_text.Text;
+        if(copy!=_sweep)copy.Foreground=_sweep?.Foreground;
+        Typography.Refresh(copy);
+    }
+
+    private void CopyTypography(TextBlock copy)
+    {
+        copy.FontSize=_text.FontSize;
+        copy.FontWeight=_text.FontWeight;
+        copy.FontStyle=_text.FontStyle;
+        copy.FontStretch=_text.FontStretch;
+        copy.CharacterSpacing=_text.CharacterSpacing;
+        copy.FlowDirection=_text.FlowDirection;
+        copy.LineHeight=_text.LineHeight;
+        copy.LineStackingStrategy=_text.LineStackingStrategy;
+    }
+
+    private void HideOverlays(int start=0)
+    {
+        for(var i=start;i<_overlays.Count;i++)_overlays[i].Text.Opacity=0;
     }
 }

@@ -1,0 +1,416 @@
+using System.Reflection;
+using System.Text.Json;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace LumiBar;
+
+public partial class App
+{
+    private sealed record InspectionText(string Tag,string Text,double FontSize,ushort Weight,string? Ink,
+        double GlyphWidth,double ViewportWidth,double? Left,double HighlightedWidth,string? SungInk,
+        bool AutoScroll,double Progress,double Follow);
+
+    private async Task InspectCapsuleLyrics()
+    {
+        if(!FrontendBackend||string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("LUMIBAR_DATA_DIR")))
+            throw new InvalidOperationException("Capsule lyric inspection requires isolated frontend-backend mode.");
+
+        const string title="City Lights";
+        const string artist="LumiBar Ensemble, Skylight Quartet and The Silver Lake Orchestra";
+        const string translation="灯光越过夜色与海面，我们沿着长长的河堤回到熟悉的城";
+        const string interludeOriginal="Letters from the window drift across the rooftops and disappear into the evening";
+        const string following="The stars stay above the oldest bridge while we wait for the tide to bring us home";
+        var firstWords=new LyricWord[]
+        {
+            new(7,9,"街灯慢慢亮起来，"),
+            new(9,11,"河水把灯火带到海面上，"),
+            new(11,13,"整个城市听见我们的回声")
+        };
+        var firstText=string.Concat(firstWords.Select(word=>word.Text));
+        var lines=new List<LyricLine>
+        {
+            new(7,firstText,firstWords,13,translation),
+            new(23,interludeOriginal,VocalEnd:27),
+            new(31,following,Translation:"星光守在最古老的桥上")
+        };
+        var result=new List<object>();
+        var passed=true;
+        void Record(string name,bool ok,object snapshot){passed&=ok;result.Add(new{name,pass=ok,snapshot});}
+
+        try
+        {
+            Prefs.Theme="Dark";
+            Prefs.Animations=true;
+            Prefs.CompactLyrics=true;
+            Prefs.Spectrum=true;
+            ApplyTheme(true);
+            var cover=File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,"Assets","weather-icons-clean.png"));
+            var track=new Track(title,artist,"Through the Glass","capsule-inspection",true,2,48,cover,
+                Color.FromArgb(255,211,94,120),"capsule-inspection",SecondaryAccent:Color.FromArgb(255,62,177,211),Kind:PlaybackKind.Music);
+            Lines=lines;
+            Track=track;
+            MusicCapsule.KeepOpen=true;
+            var hold=Environment.GetCommandLineArgs().Contains("--hold-capsule-lyrics");
+            MusicCapsule.Body.IsHitTestVisible=hold;
+            var handle=WinRT.Interop.WindowNative.GetWindowHandle(MusicCapsule);
+            if(hold)
+            {
+                MusicCapsule.Title="LumiBar · 胶囊歌词验收";
+                MusicCapsule.AppWindow.IsShownInSwitchers=true;
+                Native.SetWindowLong(handle,-20,(nint)((long)Native.GetWindowLong(handle,-20)&~0x80L));
+            }
+            var scale=Math.Max(1,Native.GetDpiForWindow(handle)/96d);
+            void SetWidth(bool compact)
+            {
+                var width=compact?48:238;
+                MusicCapsule.SetExtent(width,scale);
+                Native.Place(MusicCapsule,280,220,(int)Math.Round((width+CapsuleGeometry.Gutter*2)*scale),
+                    (int)Math.Round(CapsuleGeometry.OuterHeight*scale));
+            }
+            SetWidth(false);
+            MusicCapsule.SetLite(false);
+            MusicCapsule.ShowSurface(false,false);
+            MusicCapsule.SetPresent(true);
+            var spectrum=VisibleTree(MusicCapsule.Body).OfType<SpectrumBackdrop>().Single();
+            var peaks=Enumerable.Range(0,20).Select(i=>i%3==0?1f:.65f).ToArray();
+            double SpectrumOpacity()=>ElementCompositionPreview.GetElementVisual(spectrum).Opacity;
+            void PlaySpectrum()=>spectrum.Update(peaks,Track?.Playing==true,1,
+                Prefs.Theme=="Dark"?Color.FromArgb(255,240,221,236):track.Accent);
+
+            if(hold)
+            {
+                // Isolated clickable capsule for the ordinary preview flow. Keep a deterministic player clock
+                // with enough time in intro, singing, and interlude to observe each transition on the desktop.
+                MusicWindow.KeepOpen=true;
+                MusicWindow.RenderTrack(track);
+                MusicCapsule.Refresh();
+                var clock=System.Diagnostics.Stopwatch.StartNew();
+                while(clock.Elapsed.TotalSeconds<95)
+                {
+                    var position=clock.Elapsed.TotalSeconds%36;
+                    Track=track with{Position=position};
+                    MusicCapsule.UpdateLyrics();
+                    if(MusicWindow.IsOpen)MusicWindow.UpdatePosition();
+                    if(MusicWindow.IsOpen)MusicWindow.UpdatePosition();
+                    PlaySpectrum();
+                    await Task.Delay(33);
+                }
+                return;
+            }
+
+            async Task<(InspectionText[] Text,bool Dots,double? DotsLeft,double DotFill)> View(string name,double time,bool playing=true,
+                bool lite=false,bool enabled=true)
+            {
+                Track=track with{Position=time,Playing=playing};
+                Prefs.CompactLyrics=enabled;
+                MusicCapsule.SetLite(lite);
+                SetWidth(lite);
+                MusicCapsule.Refresh();
+                MusicCapsule.UpdateLyrics();
+                PlaySpectrum();
+                await Task.Delay(230);
+                MusicCapsule.UpdateLyrics();
+                await Task.Delay(60);
+                return Snapshot(name);
+            }
+
+            (InspectionText[] Text,bool Dots,double? DotsLeft,double DotFill) Snapshot(string name)
+            {
+                var elements=VisibleTree(MusicCapsule.Body).ToArray();
+                var snapshot=elements.OfType<TextBlock>().Where(text=>text.Tag is string tag&&
+                        tag.StartsWith("capsule-",StringComparison.Ordinal)&&!string.IsNullOrWhiteSpace(text.Text))
+                    .Select(text=>
+                    {
+                        var viewport=FindMarquee(text);
+                        var overlays=viewport==null?Array.Empty<TextBlock>():VisibleTree(viewport).OfType<TextBlock>()
+                            .Where(copy=>copy!=text&&copy.Text==text.Text&&copy.Opacity>0&&copy.Clip is RectangleGeometry)
+                            .ToArray();
+                        var highlighted=overlays.Sum(copy=>((RectangleGeometry)copy.Clip).Rect.Width);
+                        var sungInk=(overlays.FirstOrDefault()?.Foreground as SolidColorBrush)?.Color.ToString();
+                        var (running,progress,follow)=ReadMarqueeTravel(viewport);
+                        return new InspectionText((string)text.Tag,text.Text,text.FontSize,text.FontWeight.Weight,
+                            text.Foreground is SolidColorBrush ink?ink.Color.ToString():null,text.ActualWidth,viewport?.ActualWidth??0,
+                            viewport?.TransformToVisual(MusicCapsule.Body).TransformPoint(new(0,0)).X,highlighted,sungInk,
+                            running,progress,follow);
+                    }).ToArray();
+                var dots=elements.OfType<LyricCountdownView>().FirstOrDefault(d=>Equals(d.Tag,"capsule-countdown")&&d.Opacity>0);
+                var fill=dots==null?0:VisibleTree(dots).OfType<Microsoft.UI.Xaml.Shapes.Ellipse>()
+                    .Sum(dot=>dot.Clip is RectangleGeometry clip?clip.Rect.Width:0);
+                Trace("capsule-lyric-probe",$"{name}: visible labels={snapshot.Length}; countdown={dots!=null}");
+                return (snapshot,dots!=null,dots?.TransformToVisual(MusicCapsule.Body).TransformPoint(new(0,0)).X,fill);
+            }
+
+            async Task<(InspectionText[] Text,bool Dots,double? DotsLeft,double DotFill)> WaitInCountdown(
+                string name,double start,double end)
+            {
+                // Advance through multiple frames past the original 1.8 s automatic scroll delay.
+                for(var step=1;step<=12;step++)
+                {
+                    Track=track with{Position=start+(end-start)*step/12};
+                    MusicCapsule.UpdateLyrics();
+                    await Task.Delay(205);
+                }
+                return Snapshot(name);
+            }
+
+            static bool FrozenOverflow(InspectionText[] rows)=>rows.Count(row=>
+                (row.Tag is "capsule-original" or "capsule-secondary")&&
+                row.GlyphWidth>row.ViewportWidth+4&&!row.AutoScroll&&
+                Math.Abs(row.Progress)<.001&&Math.Abs(row.Follow)<.001)==2;
+
+            static bool Has(InspectionText[] texts,string tag,string value)=>
+                texts.Any(item=>item.Tag=="capsule-"+tag&&item.Text==value);
+            static string? Ink(InspectionText[] texts,string tag)=>texts.FirstOrDefault(t=>t.Tag=="capsule-"+tag)?.Ink;
+            static double Sweep(InspectionText[] texts)=>texts.FirstOrDefault(t=>t.Tag=="capsule-original")?.HighlightedWidth??0;
+            var intro=await View("intro",2);
+            Record("intro shows the upcoming lyric and its translation with three dots",
+                intro.Dots&&Has(intro.Text,"original",firstText)&&Has(intro.Text,"secondary",translation)&&
+                intro.DotsLeft<intro.Text.First(t=>t.Tag=="capsule-original").Left,intro);
+            var introLater=await WaitInCountdown("late intro",2,5.4);
+            Record("both overflowing lyrics stay at the start in the intro while the fixed dots advance",
+                introLater.Dots&&intro.DotsLeft==introLater.DotsLeft&&introLater.DotFill>intro.DotFill&&
+                (!Ui.SystemAnimationsEnabled||FrozenOverflow(intro.Text)&&FrozenOverflow(introLater.Text)),
+                new{intro,introLater});
+
+            var singing=await View("singing",7.8);
+            Record("the two rows use the music capsule typography and separate cover colors",
+                !singing.Dots&&singing.Text.Any(text=>text.Tag=="capsule-original"&&text.Text==firstText&&text.FontSize==13&&text.Weight==600)&&
+                singing.Text.Any(text=>text.Tag=="capsule-secondary"&&text.Text==translation&&text.FontSize==10&&text.Weight==400)&&
+                Ink(singing.Text,"original") is {} darkInk&&Ink(singing.Text,"secondary") is {} darkTranslation&&darkInk!=darkTranslation,singing);
+            var lyricSpectrum=SpectrumOpacity();
+            var peakBars=ElementCompositionPreview.GetElementChildVisual(spectrum) is ShapeVisual bars&&
+                bars.Shapes.OfType<CompositionSpriteShape>().Any(bar=>
+                    bar.Geometry is CompositionRoundedRectangleGeometry shape&&shape.Size.Y>0);
+            Record("dark spectrum and waiting text gently recede while translated ink stays separate",
+                spectrum.Visibility==Visibility.Visible&&peakBars&&lyricSpectrum is >.27 and <.29&&
+                Ink(singing.Text,"original")=="#FFEDBBC6"&&Ink(singing.Text,"secondary")=="#FFD6EFF6",
+                new{lyricSpectrum,peakBars,singing.Text});
+            var laterInWord=await View("later in the same word",8.5);
+            Record("the native highlight advances continuously within the same word",
+                Sweep(intro.Text)==0&&Sweep(singing.Text)>0&&Sweep(laterInWord.Text)>Sweep(singing.Text)+1,
+                new{start=Sweep(intro.Text),early=Sweep(singing.Text),late=Sweep(laterInWord.Text)});
+            var lateSinging=await View("late in the overflowing sung line",12.65);
+            Record("word timing starts horizontal follow after the intro",
+                !lateSinging.Dots&&lateSinging.Text.Any(t=>t.Tag=="capsule-original"&&t.HighlightedWidth>10&&
+                    (!Ui.SystemAnimationsEnabled||t.Follow>4)&&!t.AutoScroll),lateSinging);
+            Record("dark mode sung overlay is brighter than the previous cover blend",
+                SungBrightness(singing.Text) is {} darkSung&&darkSung>Luma(245,220,225)+8,singing);
+
+            var interlude=await View("interlude",18);
+            Record("interlude shows the next lyric and following line with three dots",
+                interlude.Dots&&Has(interlude.Text,"original",interludeOriginal)&&Has(interlude.Text,"secondary",following),interlude);
+            var interludeLater=await WaitInCountdown("late interlude",18,21.6);
+            Record("both overflowing lyrics stay at the start in the interlude while the dots advance",
+                interludeLater.Dots&&interlude.DotsLeft==interludeLater.DotsLeft&&interludeLater.DotFill>interlude.DotFill&&
+                (!Ui.SystemAnimationsEnabled||FrozenOverflow(interlude.Text)&&FrozenOverflow(interludeLater.Text)),
+                new{interlude,interludeLater});
+            var next=await View("following",23.5);
+            Record("the following row uses the waiting lyric color",
+                !next.Dots&&Has(next.Text,"original",interludeOriginal)&&Has(next.Text,"secondary",following)&&
+                Ink(next.Text,"secondary") is {} waitingInk&&waitingInk==Ink(singing.Text,"original"),next);
+            var seekBack=await View("backward seek",7.4);
+            Record("seeking backward returns to the earlier translated lyric",
+                !seekBack.Dots&&Has(seekBack.Text,"original",firstText)&&Has(seekBack.Text,"secondary",translation),seekBack);
+
+            var paused=await View("paused",24,false);
+            Record("pausing restores title and long artist name",
+                !paused.Dots&&Has(paused.Text,"title",title)&&Has(paused.Text,"artist",artist)&&
+                !paused.Text.Any(t=>t.Tag is "capsule-original" or "capsule-secondary"),paused);
+            var pausedSpectrum=SpectrumOpacity();
+            Record("dark spectrum uses the same tone when playback pauses",
+                pausedSpectrum is >.27 and <.29,new{pausedSpectrum});
+            Record("overflowing title-style text remains within its marquee viewport",
+                !Ui.SystemAnimationsEnabled||singing.Text.Any(t=>t.Tag=="capsule-original"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth)&&
+                    paused.Text.Any(t=>t.Tag=="capsule-artist"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth),
+                new{singing=singing.Text,paused=paused.Text});
+            var lite=await View("lite",24,lite:true);
+            Record("Lite hides lyric labels, countdown and spectrum",
+                !lite.Dots&&lite.Text.Length==0&&spectrum.Visibility==Visibility.Collapsed,lite);
+            var disabled=await View("disabled",8,enabled:false);
+            Record("turning lyrics off restores the normal labels",
+                !disabled.Dots&&Has(disabled.Text,"title",title)&&Has(disabled.Text,"artist",artist)&&!Has(disabled.Text,"original",firstText),disabled);
+            var resumed=await View("resumed",8.5);
+            Record("resuming in the full capsule restores the current lyric",
+                Has(resumed.Text,"original",firstText)&&Has(resumed.Text,"secondary",translation)&&!Has(resumed.Text,"title",title),resumed);
+            MusicWindow.KeepOpen=true;
+            MusicWindow.RenderTrack(Track);
+            OpenMusic();
+            var withDetails=await View("music detail opened",8.75);
+            var detailHwnd=WinRT.Interop.WindowNative.GetWindowHandle(MusicWindow);
+            Record("opening the normal music detail brings the title and artist back",
+                MusicWindow.IsOpen&&Native.IsWindowVisible(detailHwnd)&&IsMetadata(withDetails.Text),withDetails);
+            var withDetailSeek=await View("track position changed while detail remains visible",31.4);
+            Record("the capsule stays in metadata mode when position changes behind detail",
+                IsMetadata(withDetailSeek.Text),withDetailSeek);
+
+            MusicWindow.HideSurface();
+            MusicCapsule.UpdateLyrics();
+            var beforeReopen=Snapshot("detail closing before reopening");
+            Record("the capsule keeps metadata during the detail fade",
+                !Native.IsWindowVisible(detailHwnd)||IsMetadata(beforeReopen.Text),beforeReopen);
+            OpenMusic();
+            await Task.Delay(300);
+            var reopened=await View("detail reopened before exit fade finished",31.6);
+            Record("reopening the detail cancels the old close so the capsule remains metadata",
+                MusicWindow.IsOpen&&Native.IsWindowVisible(detailHwnd)&&IsMetadata(reopened.Text),reopened);
+
+            MusicWindow.HideSurface();
+            var closeBy=Environment.TickCount64+2400;
+            while(Native.IsWindowVisible(detailHwnd)&&Environment.TickCount64<closeBy)await Task.Delay(35);
+            var afterDetail=await View("detail closed at new position",31.8);
+            Record("closing music detail restores the current lyrics",
+                !Native.IsWindowVisible(detailHwnd)&&!afterDetail.Dots&&
+                Has(afterDetail.Text,"original",following)&&Has(afterDetail.Text,"secondary","星光守在最古老的桥上")&&
+                !afterDetail.Text.Any(t=>t.Tag is "capsule-title" or "capsule-artist"),afterDetail);
+
+            bool IsMetadata(InspectionText[] rows)=>Has(rows,"title",title)&&Has(rows,"artist",artist)&&
+                !rows.Any(t=>t.Tag is "capsule-original" or "capsule-secondary");
+
+            var normalPalette=track;
+            track=track with{Accent=Color.FromArgb(255,0,0,176),SecondaryAccent=Color.FromArgb(255,176,0,0)};
+            var saturated=await View("dark saturated cover",8.5);
+            Record("saturated cover keeps legible waiting ink and the original translation tint",
+                Ink(saturated.Text,"original")=="#FFB2B2E7"&&Ink(saturated.Text,"secondary")=="#FFEEC9C9",saturated);
+            track=normalPalette;
+            Prefs.Theme="Light";
+            ApplyTheme(true);
+            var light=await View("light",8.9);
+            Record("light mode keeps separate ink and adapts it to the brighter capsule",
+                Ink(light.Text,"original") is {} lightInk&&Ink(light.Text,"secondary") is {} lightTranslation&&
+                lightInk=="#FF442D3E"&&lightTranslation=="#FF1A3748"&&
+                SpectrumOpacity() is >.31 and <.33,light);
+            Record("light mode sung overlay is darker for contrast without dimming the translation",
+                SungBrightness(light.Text) is {} lightSung&&lightSung<Luma(55,41,56)-3,light);
+
+            // A pair must remain together during the native crossfade even when
+            // the second row changes from the next original to a translation.
+            Lines=
+            [
+                new(1,"First original"),
+                new(3,"Second original"),
+                new(5,"Third original",Translation:"第三句译文"),
+                new(7,"Fourth original",Translation:"第四句译文")
+            ];
+            void Jump(double time)
+            {
+                Track=track with{Position=time};
+                MusicCapsule.UpdateLyrics();
+            }
+            bool CanAnimate()=>Prefs.Animations&&Ui.SystemAnimationsEnabled;
+            (string Original,string Secondary)[] Pairs()=>VisibleTree(MusicCapsule.Body)
+                .Where(item=>Equals(item.Tag,"capsule-lyric-pair"))
+                .Select(group=>
+                {
+                    var rows=VisibleTree(group).OfType<TextBlock>().ToArray();
+                    return (rows.Single(row=>Equals(row.Tag,"capsule-original")).Text,
+                        rows.Single(row=>Equals(row.Tag,"capsule-secondary")).Text);
+                }).ToArray();
+            bool ShowsBoth((string Original,string Secondary)[] rows,
+                (string Original,string Secondary) outgoing,(string Original,string Secondary) incoming)=>
+                rows.Contains(incoming)&&(CanAnimate()?rows.Length==2&&rows.Contains(outgoing):rows.Length==1);
+
+            await View("before unpaired lyric change",1.4);
+            Jump(3.4);
+            var adjacentPairs=Pairs();
+            Record("untranslated lyrics crossfade two complete adjacent lines",
+                ShowsBoth(adjacentPairs,("First original","Second original"),("Second original","Third original")),adjacentPairs);
+
+            await View("before translated lyric change",5.4);
+            Jump(7.4);
+            var translatedPairs=Pairs();
+            Record("translated lyrics crossfade the original and its translation as a single pair",
+                ShowsBoth(translatedPairs,("Third original","第三句译文"),("Fourth original","第四句译文")),translatedPairs);
+            Jump(5.4);
+            Jump(1.4);
+            await Task.Delay(270);
+            var afterScrubbing=Pairs();
+            Record("rapid seeks cancel stale layer completion and keep the final lyric pair",
+                afterScrubbing.SequenceEqual(new[]{("First original","Second original")}),afterScrubbing);
+
+            Jump(3.4);
+            Prefs.Animations=false;
+            Jump(5.4);
+            var motionDisabled=Pairs();
+            Record("disabling motion finishes a pending crossfade immediately",
+                motionDisabled.SequenceEqual(new[]{("Third original","第三句译文")}),motionDisabled);
+            Prefs.Animations=true;
+
+            Lines=[];
+            var unavailable=await View("no available lyrics",9);
+            Record("lyrics loading or empty data keep title and artist visible",
+                Has(unavailable.Text,"title",title)&&Has(unavailable.Text,"artist",artist)&&!unavailable.Dots,unavailable);
+        }
+        catch(Exception ex)
+        {
+            Log("capsule-lyric-probe",ex);
+            Record("inspection completes",false,new{exception=ex.ToString()});
+        }
+        finally
+        {
+            var path=Path.Combine(Preferences.DataPath,"capsule-lyrics-qa.json");
+            File.WriteAllText(path,JsonSerializer.Serialize(new{passed,result},new JsonSerializerOptions{WriteIndented=true,IncludeFields=true}));
+            Exiting=true;
+            MusicWindow.HideImmediately();
+            MusicCapsule.HideImmediately();
+            Exit();
+            Environment.Exit(passed?0:1);
+        }
+    }
+
+    private static (bool Running,double Progress,double Follow) ReadMarqueeTravel(MarqueeTitle? marquee)
+    {
+        if(marquee==null)return default;
+        const BindingFlags binding=BindingFlags.Instance|BindingFlags.NonPublic;
+        var type=typeof(MarqueeTitle);
+        var running=(bool)(type.GetField("_running",binding)?.GetValue(marquee)??
+            throw new InvalidOperationException("Missing native marquee running state."));
+        var field=type.GetField("_state",binding)??throw new InvalidOperationException("Missing native marquee composition state.");
+        if(field.GetValue(marquee) is not CompositionPropertySet state)return (running,0,0);
+        state.TryGetScalar("Progress",out var progress);
+        state.TryGetScalar("Follow",out var follow);
+        return (running,progress,follow);
+    }
+
+    private static double Luma(int red,int green,int blue)=>.2126*red+.7152*green+.0722*blue;
+
+    private static double? SungBrightness(InspectionText[] rows)
+    {
+        var ink=rows.FirstOrDefault(row=>row.Tag=="capsule-original")?.SungInk;
+        if(ink==null||ink.Length!=9)return null;
+        return Luma(Convert.ToInt32(ink.Substring(3,2),16),Convert.ToInt32(ink.Substring(5,2),16),
+            Convert.ToInt32(ink.Substring(7,2),16));
+    }
+
+    private static MarqueeTitle? FindMarquee(DependencyObject node)
+    {
+        for(var ancestor=VisualTreeHelper.GetParent(node);ancestor!=null;ancestor=VisualTreeHelper.GetParent(ancestor))
+            if(ancestor is MarqueeTitle marquee)return marquee;
+        return null;
+    }
+
+    private static IEnumerable<FrameworkElement> VisibleTree(DependencyObject root)
+    {
+        var seen=new HashSet<DependencyObject>();
+        return Visit(root);
+
+        IEnumerable<FrameworkElement> Visit(DependencyObject node)
+        {
+            if(!seen.Add(node)||node is FrameworkElement {Visibility:Visibility.Collapsed})yield break;
+            if(node is FrameworkElement element)yield return element;
+            if(node is Panel panel)
+                foreach(var child in panel.Children)
+                    foreach(var item in Visit(child))yield return item;
+            if(node is Border {Child:{} borderChild})
+                foreach(var item in Visit(borderChild))yield return item;
+            if(node is ContentControl {Content:DependencyObject content})
+                foreach(var item in Visit(content))yield return item;
+            for(var i=0;i<VisualTreeHelper.GetChildrenCount(node);i++)
+                foreach(var item in Visit(VisualTreeHelper.GetChild(node,i)))yield return item;
+        }
+    }
+}

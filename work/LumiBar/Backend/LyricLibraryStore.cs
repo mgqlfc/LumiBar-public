@@ -1,0 +1,216 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace LumiBar;
+
+internal sealed record LyricLibraryEntry(string Key,string Title,string Artist,string Album,string Player,double Duration,
+    DateTimeOffset Updated,string? Source=null,LyricLine[]? Lines=null,bool Locked=false,bool Instrumental=false,bool Deleted=false,
+    bool ManualSource=false,int AutomaticMatchRevision=0,bool ConfirmedBrowserMusic=false,long MatchEpoch=0,
+    bool AutomaticMatchingRestored=false,bool TimelineVerified=false)
+{
+    internal bool ExplicitlyManaged=>Instrumental||IsAdjusted(0);
+    internal bool VisibleInLibrary=>!Deleted&&CanList;
+    internal bool CanList=>ExplicitlyManaged||
+        !MediaRules.BrowserLyricsBlocked(Player,PlaybackKind.Unknown,false,
+            ConfirmedBrowserMusic?BrowserMediaSite.Music:BrowserMediaSites.FromMetadata(null,Artist,Album));
+    internal bool HasLyrics=>Lines is {Length:>0};
+    internal bool HasWords=>Lines?.Any(LyricMatchScore.HasWordTiming)==true;
+    internal bool HasTranslation=>Lines?.Any(line=>!string.IsNullOrWhiteSpace(line.Translation))==true;
+    internal bool IsAdjusted(double offset)=>!Instrumental&&(Locked||ManualSource||offset!=0||
+        !AutomaticMatchingRestored&&Source is ("手动编辑" or "本地 LRC 歌词" or "本地 TTML 歌词" or "本地文本歌词"));
+}
+
+internal sealed class LyricLibraryConflictException():InvalidOperationException("这首歌的歌词有新改动，请重新打开后再保存。");
+internal sealed class LyricLibraryCorruptException(string message,Exception? inner=null):IOException(message,inner);
+
+internal sealed class LyricLibraryStore(string folder)
+{
+    private static readonly JsonSerializerOptions Json=new(){NumberHandling=JsonNumberHandling.AllowNamedFloatingPointLiterals};
+    private readonly object _gate=new();
+    private readonly object[] _writers=Enumerable.Range(0,64).Select(_=>new object()).ToArray();
+    private readonly Dictionary<string,LyricLibraryEntry> _entries=new(StringComparer.Ordinal);
+    private bool _listed;
+
+    internal static string FileToken(string key)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)));
+    internal static string CacheFile(string dataPath,string key,bool imported=false,string extension=".lrc")=>
+        Path.Combine(dataPath,imported?"lyrics-imported":"lyrics",FileToken(key)+extension);
+    private string FilePath(string key)=>Path.Combine(folder,FileToken(key)+".json");
+    private object WriterFor(string key)=>_writers[StringComparer.Ordinal.GetHashCode(key)&(_writers.Length-1)];
+
+    internal LyricLibraryEntry Observe(string key,string title,string artist,string album,string player,double duration,
+        bool confirmedBrowserMusic=false,bool timelineVerified=false)
+    {
+        lock(WriterFor(key))
+        {
+            var existing=FindForWrite(key);
+            if(existing!=null)
+            {
+                if(existing.Deleted)return existing;
+                var confirmed=confirmedBrowserMusic||existing.ConfirmedBrowserMusic;
+                var verified=timelineVerified||existing.TimelineVerified;
+                if(existing.ConfirmedBrowserMusic==confirmed&&existing.TimelineVerified==verified)return existing;
+                var updated=existing with{ConfirmedBrowserMusic=confirmed,TimelineVerified=verified};
+                Write(updated);
+                return updated;
+            }
+            var entry=new LyricLibraryEntry(key,title,artist,album,player,duration,DateTimeOffset.UtcNow,
+                ConfirmedBrowserMusic:confirmedBrowserMusic,TimelineVerified:timelineVerified);
+            try{Write(entry,createOnly:true);}
+            catch(IOException) when(File.Exists(FilePath(key)))
+            {
+                return FindForWrite(key)??throw new IOException("歌词记录在初始化时改变，请重试。");
+            }
+            return entry;
+        }
+    }
+
+    internal LyricLibraryEntry? Find(string key)
+    {
+        lock(_gate)
+            if(_entries.TryGetValue(key,out var existing))return existing;
+        lock(WriterFor(key))
+        {
+            try{return FindForWrite(key);}
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){return null;}
+        }
+    }
+    // Caller holds the per-key writer. Only a missing file is safe to initialize.
+    private LyricLibraryEntry? FindForWrite(string key)
+    {
+        lock(_gate)
+            if(_entries.TryGetValue(key,out var cached))return cached;
+        if(Load(FilePath(key)) is not {} entry)return null;
+        if(entry.Key!=key)throw new LyricLibraryCorruptException("歌词记录的曲目标识不符。");
+        lock(_gate)_entries.Add(key,entry);
+        return entry;
+    }
+    internal LyricLibraryEntry[] List(bool includeDeleted=false)
+    {
+        lock(_gate)
+        {
+            if(_listed)return ListedEntries(includeDeleted);
+        }
+        var loaded=new List<LyricLibraryEntry>();
+        var complete=true;
+        try
+        {
+            foreach(var path in Directory.EnumerateFiles(folder,"*.json"))
+            {
+                try
+                {
+                    if(Load(path) is {} entry&&StringComparer.OrdinalIgnoreCase.Equals(Path.GetFileName(path),FileToken(entry.Key)+".json"))
+                        loaded.Add(entry);
+                }
+                // Keep original bytes intact so a damaged file can still be recovered.
+                catch(LyricLibraryCorruptException){}
+                catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){complete=false;}
+            }
+        }
+        catch(DirectoryNotFoundException){}
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){complete=false;}
+        foreach(var entry in loaded)
+            lock(WriterFor(entry.Key))
+                lock(_gate)_entries.TryAdd(entry.Key,entry);
+        lock(_gate)
+        {
+            _listed|=complete;
+            return ListedEntries(includeDeleted);
+        }
+    }
+
+    private LyricLibraryEntry[] ListedEntries(bool includeDeleted)=>_entries.Values
+        .Where(entry=>includeDeleted?entry.CanList:entry.VisibleInLibrary).ToArray();
+
+    internal LyricLibraryEntry Replace(LyricLibraryEntry expected,LyricLibraryEntry replacement)
+    {
+        if(!StringComparer.Ordinal.Equals(expected.Key,replacement.Key))throw new ArgumentException("歌词曲目已改变。");
+        lock(WriterFor(expected.Key))
+        {
+            if(!ReferenceEquals(FindForWrite(expected.Key),expected))throw new LyricLibraryConflictException();
+            var committed=replacement with{Updated=DateTimeOffset.UtcNow};
+            Write(committed);
+            return committed;
+        }
+    }
+
+    internal bool TryArchiveStalePlaceholder(LyricLibraryEntry expected,IReadOnlySet<string> protectedKeys,Func<bool> canArchive)
+    {
+        lock(WriterFor(expected.Key))
+        {
+            if(!ReferenceEquals(FindForWrite(expected.Key),expected))return false;
+            lock(_gate)
+            {
+                // Keep the evidence and the optimistic identity valid through the write.
+                // Any later automatic lyric writer sees the tombstone and changed epoch.
+                if(!LyricLibraryDisplay.IsStalePlaceholder(expected,_entries.Values,protectedKeys))return false;
+                var onDisk=Load(FilePath(expected.Key));
+                if(onDisk==null||onDisk.HasLyrics||(onDisk with{Lines=expected.Lines})!=expected||!canArchive())return false;
+                Write(expected with{Deleted=true,MatchEpoch=expected.MatchEpoch+1,Updated=DateTimeOffset.UtcNow});
+                return true;
+            }
+        }
+    }
+
+    internal LyricLibraryEntry Delete(LyricLibraryEntry expected,Action removeCaches)=>Reset(expected,removeCaches,deleted:true);
+
+    internal LyricLibraryEntry ClearForRescan(LyricLibraryEntry expected,Action removeCaches)=>
+        Reset(expected,removeCaches,deleted:false);
+
+    internal LyricLibraryEntry Recover(LyricLibraryEntry expected)=>
+        Replace(expected,expected with{Deleted=false,MatchEpoch=expected.MatchEpoch+1});
+
+    internal LyricLibraryEntry RestoreAutomaticMatching(LyricLibraryEntry expected)=>
+        Replace(expected,expected with{Locked=false,ManualSource=false,Instrumental=false,AutomaticMatchingRestored=true,
+            AutomaticMatchRevision=0,MatchEpoch=expected.MatchEpoch+1});
+
+    private LyricLibraryEntry Reset(LyricLibraryEntry expected,Action removeCaches,bool deleted)
+    {
+        lock(WriterFor(expected.Key))
+        {
+            var saved=Replace(expected,expected with{Lines=null,Source=null,Instrumental=false,Locked=false,
+                Deleted=deleted,ManualSource=false,AutomaticMatchRevision=0,MatchEpoch=expected.MatchEpoch+1,
+                AutomaticMatchingRestored=false});
+            // Keep same-recording writes out until its old caches have been removed.
+            removeCaches();
+            return saved;
+        }
+    }
+
+    internal static void RemoveCaches(Action<Exception>? onError,params string[] paths)
+    {
+        foreach(var path in paths)
+        {
+            try{File.Delete(path);}
+            catch(DirectoryNotFoundException){}
+            catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){onError?.Invoke(ex);}
+        }
+    }
+
+    private static LyricLibraryEntry? Load(string path)
+    {
+        try
+        {
+            using var stream=File.OpenRead(path);
+            if(stream.Length>4*1024*1024)throw new LyricLibraryCorruptException("歌词记录超过读取上限。");
+            var entry=JsonSerializer.Deserialize<LyricLibraryEntry>(stream,Json);
+            if(entry==null||string.IsNullOrWhiteSpace(entry.Key)||entry.Key.Length>256||entry.Title==null||
+                entry.Artist==null||entry.Album==null||entry.Player==null||entry.Lines?.Length>2000||
+                entry.Lines?.Any(line=>line?.Text==null||line.Words?.Any(word=>word?.Text==null)==true)==true)
+                throw new LyricLibraryCorruptException("歌词记录格式有误。");
+            return entry;
+        }
+        catch(FileNotFoundException){return null;}
+        catch(DirectoryNotFoundException){return null;}
+        catch(JsonException ex){throw new LyricLibraryCorruptException("歌词记录格式有误。",ex);}
+    }
+
+    private void Write(LyricLibraryEntry entry,bool createOnly=false)
+    {
+        var text=JsonSerializer.Serialize(entry,Json);
+        if(Encoding.UTF8.GetByteCount(text)>4*1024*1024)throw new InvalidDataException("歌词内容过大，无法保存。");
+        AtomicStore.Write(FilePath(entry.Key),text,createOnly:createOnly);
+        lock(_gate)_entries[entry.Key]=entry;
+    }
+}

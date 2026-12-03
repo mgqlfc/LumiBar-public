@@ -41,7 +41,7 @@ internal sealed class FadingLyricsHost:Grid
     {
         if(_surface==null||_brush==null)return _scroll.ChangeView(null,target,null,true);
         var current=_followTarget.HasValue?DisplayOffset():_scroll.VerticalOffset;
-        animate&=new Windows.UI.ViewManagement.UISettings().AnimationsEnabled&&Math.Abs(target-current)<ActualHeight*2;
+        animate&=Ui.SystemAnimationsEnabled&&Math.Abs(target-current)<ActualHeight*2;
         _followTarget=target;_from=current;_to=target;_started=Environment.TickCount64;_duration=animate?680:0;
         var captureStart=animate?Math.Min(current,target):target;
         _surface.SourceOffset=new(0,(float)captureStart);

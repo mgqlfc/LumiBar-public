@@ -18,6 +18,8 @@
       <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#A8F9F9FB" />
       <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#C0F0F0F3" />
       <SolidColorBrush x:Key="ControlStrokeColorDefaultBrush" Color="#50D9D9E0" />
+      <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#28919AB4" />
+      <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#3D919AB4" />
       <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#008B8B" />
       <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#0797A0" />
       <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />
@@ -41,6 +43,8 @@
       <SolidColorBrush x:Key="ControlFillColorDefaultBrush" Color="#8030343A" />
       <SolidColorBrush x:Key="ControlFillColorSecondaryBrush" Color="#A0363A3F" />
       <SolidColorBrush x:Key="ControlStrokeColorDefaultBrush" Color="#40474B52" />
+      <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#2B9FA9CB" />
+      <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#409FA9CB" />
       <SolidColorBrush x:Key="AccentFillColorDefaultBrush" Color="#5DD3CE" />
       <SolidColorBrush x:Key="AccentFillColorSecondaryBrush" Color="#73DDD6" />
       <SolidColorBrush x:Key="NavigationViewContentBackground" Color="Transparent" />

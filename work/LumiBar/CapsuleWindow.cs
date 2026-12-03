@@ -3,8 +3,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
-using Windows.Storage.Streams;
 namespace LumiBar;
 // Shared by the actual preview capsule and Appearance > effect preview.
 internal sealed class MusicCapsuleContent:Grid
@@ -15,12 +13,33 @@ internal sealed class MusicCapsuleContent:Grid
     private readonly Border _controlRail=new(){Width=84,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,4,0),CornerRadius=new CornerRadius(13),Opacity=0,IsHitTestVisible=false};
     private readonly Button _previous,_play,_next;
     private readonly Border _coverFrame;
-    private Microsoft.UI.Composition.InsetClip? _artistClip;private bool _hoverControls;
-    private readonly AlbumAtmosphere _album=new(true);private readonly SpectrumBackdrop _spectrum=new();private readonly Image _cover;private readonly TextBlock _title,_artist;private readonly MarqueeTitle _marquee;private readonly StackPanel _names=Ui.Stack(0);private readonly Button _open;private readonly Grid _row=new(){ColumnSpacing=NameColumnSpacing};private bool _lite;private string? _key;private byte[]? _coverBytes;private int _artworkRevision;private readonly bool _large;
+    private bool _hoverControls;
+    private readonly AlbumAtmosphere _album=new(true);private readonly SpectrumBackdrop _spectrum=new();private readonly Image _cover;private readonly TextBlock _title,_artist;private readonly MarqueeTitle _marquee,_artistMarquee;private readonly Grid _names=new();private readonly StackPanel _metadata=Ui.Stack(0);private readonly Button _open;private readonly Grid _row=new(){ColumnSpacing=NameColumnSpacing};private bool _lite;private string? _key;private byte[]? _coverBytes;private int _artworkRevision;private readonly bool _large;
+    private readonly CapsuleLyricContent? _lyrics;
+    private List<LyricLine>? _lyricSource;
+    private CapsuleLyricTimeline? _timeline;
+    private bool _active=true,_showLyrics,_detailVisible;
+    private long _modeRevision;
     internal MusicCapsuleContent(bool large=false)
     {
-        _large=large;var size=large?40:28;_cover=new(){Width=size,Height=size,Stretch=Stretch.UniformToFill};_title=Ui.Text("",large?15:13);_artist=Ui.Text("",large?11:10,.85);_title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;foreach(var t in new[]{_title,_artist}){t.TextWrapping=TextWrapping.NoWrap;t.TextTrimming=TextTrimming.CharacterEllipsis;}_artist.Margin=new Thickness(8,0,0,0);_marquee=new(_title);_names.Children.Add(_marquee);_names.Children.Add(_artist);
-        Children.Add(_album);_spectrum.Margin=new Thickness(size+20,large?8:4,6,2);_spectrum.Opacity=.32;Children.Add(_spectrum);_row.ColumnDefinitions.Add(new(){Width=new GridLength(size)});_row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var art=_coverFrame=new Border{Child=_cover,CornerRadius=new CornerRadius(large?9:7),Width=size,Height=size};Ui.ClipRounded(art,large?9:7);art.RenderTransform=new TranslateTransform{X=2};_row.Children.Add(art);Grid.SetColumn(_names,1);_row.Children.Add(_names);
+        _large=large;var size=large?40:28;_cover=new(){Width=size,Height=size,Stretch=Stretch.UniformToFill};
+        _title=Ui.Text("",large?15:13);_artist=Ui.Text("",large?11:10,.85);
+        _title.Tag="capsule-title";_artist.Tag="capsule-artist";
+        _title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        foreach(var t in new[]{_title,_artist})t.TextWrapping=TextWrapping.NoWrap;
+        _marquee=new(_title);_artistMarquee=new(_artist);
+        _metadata.Children.Add(_marquee);_metadata.Children.Add(_artistMarquee);
+        _names.Children.Add(_metadata);
+        if(!large)
+        {
+            _lyrics=new(_title.FontSize,_artist.FontSize){Visibility=Visibility.Collapsed,IsHitTestVisible=false};
+            _lyrics.SetActive(false);_names.Children.Add(_lyrics);
+        }
+        Children.Add(_album);
+        _spectrum.Margin=new Thickness(size+20,large?8:4,6,2);
+        _spectrum.Opacity=ActualTheme==ElementTheme.Dark?.28:.32;
+        Children.Add(_spectrum);
+        _row.ColumnDefinitions.Add(new(){Width=new GridLength(size)});_row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var art=_coverFrame=new Border{Child=_cover,CornerRadius=new CornerRadius(large?9:7),Width=size,Height=size};Ui.ClipRounded(art,large?9:7);art.RenderTransform=new TranslateTransform{X=2};_row.Children.Add(art);Grid.SetColumn(_names,1);_row.Children.Add(_names);
         _open=new(){Content=_row,Padding=new Thickness(large?5:9,0,8,0),Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Center,CornerRadius=new CornerRadius(17)};PopupToggle.Bind(_open,()=>App.Instance.MusicWindow,()=>App.Instance.OpenMusic());Children.Add(_open);
         var buttons=Ui.Row(2);buttons.HorizontalAlignment=HorizontalAlignment.Right;
         _previous=Ui.IconButton("\uE892","上一首",async(_,_)=>await App.Instance.PreviousTrack());
@@ -29,7 +48,13 @@ internal sealed class MusicCapsuleContent:Grid
         foreach(var b in new[]{_previous,_play,_next}){b.Width=25;b.Height=26;b.MinWidth=b.MinHeight=0;b.CornerRadius=new CornerRadius(13);if(b.Content is FontIcon glyph)glyph.FontSize=12;ToolTipService.SetToolTip(b,null);buttons.Children.Add(b);}
         _controlRail.Child=buttons;Children.Add(_controlRail);
         PointerEntered+=(_,_)=>SetControls(true);PointerExited+=(_,_)=>SetControls(false);
-        ActualThemeChanged+=(_,_)=>StyleControls();Loaded+=(_,_)=>{StyleControls();_controlRail.Opacity=1;Ui.Fade(_controlRail,_hoverControls?1:0,false);};
+        ActualThemeChanged+=(_,_)=>
+        {
+            StyleControls();
+            _spectrum.Opacity=ActualTheme==ElementTheme.Dark?.28:.32;
+            UpdateLyrics();
+        };
+        Loaded+=(_,_)=>{StyleControls();_controlRail.Opacity=1;Ui.Fade(_controlRail,_hoverControls?1:0,false);UpdateLyrics();};
         SizeChanged+=(_,_)=>UpdateRowWidth();Ui.ClipRounded(this,17);Refresh();
     }
     private void StyleControls(){_controlRail.Background=Ui.Brush(Colors.Transparent);foreach(var button in new[]{_previous,_play,_next})Ui.CoverButtonHover(button);_play.Background=Ui.CoverBrush(14,ActualTheme);}
@@ -37,16 +62,120 @@ internal sealed class MusicCapsuleContent:Grid
     {
         var show=hover&&!_lite&&App.Instance.Track!=null;if(show==_hoverControls)return;_hoverControls=show;
         _controlRail.IsHitTestVisible=show;Ui.Fade(_controlRail,show?1:0,App.Instance.Prefs.Animations,.18);
-        _marquee.SetReserved(show?84:0,App.Instance.Prefs.Animations);
-        var visual=Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(_artist);
-        if(_artistClip==null){_artistClip=visual.Compositor.CreateInsetClip();visual.Clip=_artistClip;}
-        if(!App.Instance.Prefs.Animations){_artistClip.StopAnimation("RightInset");_artistClip.RightInset=show?84:0;}
-        else{var clip=visual.Compositor.CreateScalarKeyFrameAnimation();clip.InsertKeyFrame(1,show?84:0);clip.Duration=TimeSpan.FromMilliseconds(260);_artistClip.StartAnimation("RightInset",clip);}
+        var reserved=show?84:0;
+        var animate=App.Instance.Prefs.Animations;
+        _marquee.SetReserved(reserved,animate);_artistMarquee.SetReserved(reserved,animate);
+        _lyrics?.SetReserved(reserved,animate);
     }
     private void UpdateRowWidth(){if(ActualWidth>0)_row.Width=Math.Max(0,ActualWidth-_open.Padding.Left-_open.Padding.Right);}
-    internal void SetLite(bool lite){if(lite)SetControls(false);_lite=lite;if(_coverFrame.RenderTransform is TranslateTransform shift)shift.X=lite?0:2;_row.ColumnSpacing=lite?0:NameColumnSpacing;_row.ColumnDefinitions[1].Width=lite?new GridLength(0):new GridLength(1,GridUnitType.Star);_names.Visibility=lite?Visibility.Collapsed:Visibility.Visible;_open.Padding=new Thickness(lite?10:_large?5:9,0,lite?10:8,0);UpdateRowWidth();_marquee.SetEnabled(!lite);}
-    internal async void Refresh(){var a=App.Instance;var t=a.Track;StyleControls();_previous.IsEnabled=t?.Controls?.Previous==true;_play.IsEnabled=t?.Controls?.Toggle==true;_next.IsEnabled=t?.Controls?.Next==true;if(_play.Content is FontIcon playIcon)playIcon.Glyph=t?.Playing==true?"\uE769":"\uE768";if(t==null)SetControls(false);_title.Text=t?.Title??"暂无音乐";_artist.Text=t?.Artist??"打开播放器开始播放";_marquee.SetEnabled(!_lite);Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_open,t==null?"暂无音乐":$"{t.Title} · {t.Artist}");_album.Refresh();_spectrum.Visibility=a.Prefs.Spectrum&&!_lite?Visibility.Visible:Visibility.Collapsed;if(_key==t?.Key&&ReferenceEquals(_coverBytes,t?.Cover))return;_key=t?.Key;_coverBytes=t?.Cover;var revision=++_artworkRevision;_cover.Source=null;if(t?.Cover is {} bytes){using var stream=new InMemoryRandomAccessStream();using(var writer=new DataWriter(stream)){writer.WriteBytes(bytes);await writer.StoreAsync();writer.DetachStream();}stream.Seek(0);var bitmap=new BitmapImage{DecodePixelWidth=_large?80:56};await bitmap.SetSourceAsync(stream);if(revision==_artworkRevision&&_key==t.Key)_cover.Source=bitmap;}}
-    internal void SetActive(bool active){_marquee.SetActive(active);_album.SetActive(active);}
+    internal void SetLite(bool lite)
+    {
+        if(lite==_lite)return;
+        if(lite)SetControls(false);
+        _lite=lite;
+        if(_coverFrame.RenderTransform is TranslateTransform shift)shift.X=lite?0:2;
+        _row.ColumnSpacing=lite?0:NameColumnSpacing;
+        _row.ColumnDefinitions[1].Width=lite?new GridLength(0):new GridLength(1,GridUnitType.Star);
+        _names.Visibility=lite?Visibility.Collapsed:Visibility.Visible;
+        _open.Padding=new Thickness(lite?10:_large?5:9,0,lite?10:8,0);
+        UpdateRowWidth();
+        if(lite)
+        {
+            ShowLyrics(false,animate:false);
+            _marquee.SetActive(false);_artistMarquee.SetActive(false);
+        }
+        else
+        {
+            _marquee.SetActive(_active);_artistMarquee.SetActive(_active);
+            UpdateLyrics();
+        }
+    }
+    internal async void Refresh(){var a=App.Instance;var t=a.Track;StyleControls();_previous.IsEnabled=t?.Controls?.Previous==true;_play.IsEnabled=t?.Controls?.Toggle==true;_next.IsEnabled=t?.Controls?.Next==true;if(_play.Content is FontIcon playIcon)playIcon.Glyph=t?.Playing==true?"\uE769":"\uE768";if(t==null)SetControls(false);_title.Text=t?.Title??"暂无音乐";_artist.Text=t?.Artist??"打开播放器开始播放";_marquee.SetEnabled(!_lite);_artistMarquee.SetEnabled(!_lite);_lyrics?.RefreshLayout();Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_open,t==null?"暂无音乐":$"{t.Title} · {t.Artist}");_album.Refresh();_spectrum.Visibility=a.Prefs.Spectrum&&!_lite?Visibility.Visible:Visibility.Collapsed;UpdateLyrics();if(_key==t?.Key&&ReferenceEquals(_coverBytes,t?.Cover))return;_key=t?.Key;_coverBytes=t?.Cover;var revision=++_artworkRevision;_cover.Source=null;if(t?.Cover is {} bytes)
+        {
+            var bitmap=await AlbumArtwork.Load(bytes,_large?80:56);
+            if(revision==_artworkRevision&&_key==t.Key)_cover.Source=bitmap;
+        }}
+    internal void SetActive(bool active)
+    {
+        _album.SetActive(active);
+        if(_active==active)return;
+        _active=active;
+        _marquee.SetActive(active&&!_lite&&!_showLyrics);_artistMarquee.SetActive(active&&!_lite&&!_showLyrics);
+        _lyrics?.SetActive(active&&!_lite&&_showLyrics);
+        if(active)UpdateLyrics();
+        else ShowLyrics(false,animate:false);
+    }
+    internal void SetDetailVisible(bool visible)
+    {
+        if(visible==_detailVisible)return;
+        _detailVisible=visible;
+        UpdateLyrics();
+    }
+
+    internal void UpdateLyrics()
+    {
+        if(_lyrics==null||!IsLoaded)return;
+        var app=App.Instance;
+        var animate=_active&&!_lite&&app.Prefs.Animations&&Ui.SystemAnimationsEnabled;
+        if(!_active||_lite||_detailVisible||!app.Prefs.CompactLyrics||app.Track is not {Playing:true} track||app.Lines.Count==0)
+        {
+            ShowLyrics(false,animate);
+            return;
+        }
+        if(!ReferenceEquals(_lyricSource,app.Lines))
+        {
+            _lyricSource=app.Lines;
+            _timeline=new(app.Lines);
+        }
+        if(_timeline?.Read(track.LivePosition,app.CurrentLyricsOffset,track.Duration) is not {} frame)
+        {
+            ShowLyrics(false,animate);return;
+        }
+        _lyrics.Render(frame,track,animate&&_showLyrics);
+        ShowLyrics(true,animate);
+    }
+    private void ShowLyrics(bool show,bool animate)
+    {
+        if(_lyrics==null||show==_showLyrics)return;
+        _showLyrics=show;
+        var revision=++_modeRevision;
+        FrameworkElement incoming=show?_lyrics:_metadata;
+        FrameworkElement outgoing=show?_metadata:_lyrics;
+        animate&=IsLoaded&&_active&&!_lite;
+        if(incoming.Visibility==Visibility.Collapsed)
+        {
+            if(animate)Ui.Fade(incoming,0,false);
+            incoming.Visibility=Visibility.Visible;
+        }
+        if(show)_lyrics.SetActive(true);
+        else
+        {
+            _marquee.SetActive(_active&&!_lite);_artistMarquee.SetActive(_active&&!_lite);
+        }
+        if(animate)
+        {
+            Ui.Fade(outgoing,0,true,.14);
+            Ui.Fade(incoming,1,true,.19);
+            _=FinishModeAfterFade(revision,outgoing);
+        }
+        else
+        {
+            Ui.Fade(incoming,1,false);
+            FinishMode(revision,outgoing);
+        }
+    }
+    private async Task FinishModeAfterFade(long revision,FrameworkElement outgoing)
+    {
+        await Task.Delay(200);
+        FinishMode(revision,outgoing);
+    }
+    private void FinishMode(long revision,FrameworkElement outgoing)
+    {
+        if(revision!=_modeRevision)return;
+        outgoing.Visibility=Visibility.Collapsed;Ui.Fade(outgoing,0,false);
+        if(_showLyrics){_marquee.SetActive(false);_artistMarquee.SetActive(false);}
+        else _lyrics?.SetActive(false);
+    }
     internal void UpdateSpectrum(){if(App.Instance.Prefs.Spectrum&&!_lite)_spectrum.Update(App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,ActualTheme==ElementTheme.Dark?ColorHelper.FromArgb(255,240,221,236):App.Instance.Track?.Accent??Ui.Teal);}
 }
 internal sealed class CapsuleWindow:SurfaceWindow
@@ -69,7 +198,32 @@ internal sealed class CapsuleWindow:SurfaceWindow
         return Math.Max(lite?64:104,Math.Ceiling(width));
     }    internal void ApplyGlow(){if(_music)_musicContent?.Refresh();else Refresh();}
     internal void UpdateSpectrum(){if(IsOpen)_musicContent?.UpdateSpectrum();}
-    internal async void SetPresent(bool visible){_musicContent?.SetActive(visible);if(_present==visible)return;_present=visible;Fading=!visible;Ui.Fade(Root,visible?1:0,App.Instance.Prefs.Animations);if(!visible){await Task.Delay(320);if(!_present)HideSurface();Fading=false;}}
+    internal void UpdateLyrics(){if(IsOpen)_musicContent?.UpdateLyrics();}
+    internal void SetMusicDetailVisible(bool visible)=>_musicContent?.SetDetailVisible(visible);
+    private long _presentRevision;
+    internal async void SetPresent(bool visible)
+    {
+        try{_musicContent?.SetActive(visible);}
+        catch(Exception ex){App.Log("capsule-motion",ex);}
+        if(_present==visible)return;
+        _present=visible;
+        var revision=++_presentRevision;
+        Fading=!visible;
+        try
+        {
+            Ui.Fade(Root,visible?1:0,App.Instance.Prefs.Animations);
+            if(!visible)await Task.Delay(320);
+        }
+        catch(Exception ex){App.Log("capsule-fade",ex);}
+        finally
+        {
+            if(!visible&&revision==_presentRevision)
+            {
+                Fading=false;
+                HideSurface();
+            }
+        }
+    }
 }
 
 

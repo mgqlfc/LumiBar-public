@@ -3,8 +3,17 @@ using System.Security.Cryptography;
 
 namespace LumiBar;
 
+internal enum PlaybackKind { Unknown,Music,Video }
+
 internal static class MediaRules
 {
+    public static bool IsBrowser(string source) =>
+        BrowserApplicationIds.NameLooksLikeBrowser(source)||BrowserApplicationIds.IsRegisteredBrowser(source);
+
+    public static PlaybackKind Classify(string? reported) => reported switch
+    {
+        "Music"=>PlaybackKind.Music,"Video" or "Image"=>PlaybackKind.Video,_=>PlaybackKind.Unknown
+    };
     public static int Select(IReadOnlyList<(bool Playing, bool Current, bool Previous)> candidates)
     {
         if (candidates.Count == 0) return -1;
@@ -23,6 +32,27 @@ internal static class MediaRules
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(fields.Select(f => $"{f.Length}:{f}")))));
     }
 
+    internal static double RetainDuration(double reported,double previous)=>
+        double.IsFinite(reported)&&reported>0?reported:double.IsFinite(previous)&&previous>0?previous:0;
+
+    internal static bool SeekConfirmed(double delta,DateTimeOffset updated,DateTimeOffset issued,bool playing,double? rate)
+    {
+        if(!double.IsFinite(delta))return false;
+        var speed=rate is {} value&&double.IsFinite(value)?Math.Clamp(value,.1,4):1;
+        var advanced=playing?Math.Max(0,(updated-issued).TotalSeconds)*speed:0;
+        return delta>=-1.5&&delta<=advanced+1.5;
+    }
+
+    internal static bool BrowserLyricsBlocked(string source,PlaybackKind kind,bool strict,BrowserMediaSite site=BrowserMediaSite.Unknown)=>
+        IsBrowser(source)&&(kind==PlaybackKind.Video||!(site==BrowserMediaSite.Music||
+            !strict&&site==BrowserMediaSite.MusicServiceLabel));
+
+    internal static bool CanObserveLyrics(double duration,PlaybackKind kind,bool browserBlocked)=>
+        double.IsFinite(duration)&&duration>0&&kind!=PlaybackKind.Video&&!browserBlocked;
+
+    internal static bool ArtworkMatchesPreviousAlbum(byte[]? previous,byte[] incoming)=>
+        previous!=null&&previous.AsSpan().SequenceEqual(incoming);
+
     public static double Position(double position, double duration, bool playing, double rate, DateTimeOffset updated, DateTimeOffset now)
     {
         if (!double.IsFinite(position) || !double.IsFinite(duration) || duration <= 0) return 0;
@@ -34,8 +64,8 @@ internal static class MediaRules
 
     public static bool LyricsMatch(string title, string artist, double duration, string foundTitle, string foundArtist, double foundDuration)
     {
-        static string Normalize(string s) => new(s.Normalize(NormalizationForm.FormKC).Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
         return duration > 0 && double.IsFinite(foundDuration) && Math.Abs(foundDuration - duration) <= 3
-            && Normalize(title) == Normalize(foundTitle) && Normalize(artist) == Normalize(foundArtist);
+            && Identity(title) == Identity(foundTitle) && Identity(artist) == Identity(foundArtist);
     }
+    public static string Identity(string value)=>LyricMatchScore.Identity(value);
 }

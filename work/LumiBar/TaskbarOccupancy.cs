@@ -18,9 +18,15 @@ internal sealed class TaskbarOccupancy : IDisposable
         if(s==null||s.Handle!=handle||s.Bar.Left!=bar.Left||s.Bar.Right!=bar.Right||s.Bar.Height!=bar.Height||Stopwatch.GetElapsedTime(s.At).TotalMilliseconds>=800)return false;
         space=s.Space;measuredAt=s.MeasuredAt;return true;
     }
-    internal void Invalidate(){if(Interlocked.Exchange(ref _snapshot,null)!=null)Changed?.Invoke();}
+    internal void Invalidate(){if(Interlocked.Exchange(ref _snapshot,null)!=null)SignalChanged();}
+    private void SignalChanged()
+    {
+        try{Changed?.Invoke();}
+        catch(Exception ex){App.Log("taskbar-occupancy-notify",ex);}
+    }
     private void Run()
     {
+        long logAfter=0;
         while(!_stop)
         {
             try
@@ -34,25 +40,40 @@ internal sealed class TaskbarOccupancy : IDisposable
                     var cache=new CacheRequest();cache.Add(AutomationElement.BoundingRectangleProperty);cache.Add(AutomationElement.IsOffscreenProperty);cache.Add(AutomationElement.ClassNameProperty);
                     AutomationElementCollection items;
                     using(cache.Activate())items=root.FindAll(TreeScope.Descendants,new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem),new PropertyCondition(AutomationElement.ClassNameProperty,"Taskbar.TaskbarFrameAutomationPeer")));
-                    var frame=false;var visible=new List<TaskbarItem>();
+                    var frame=false;var usable=true;var visible=new List<TaskbarItem>();
                     foreach(AutomationElement item in items)
                     {
                         var current=item.Cached;var r=current.BoundingRectangle;
+                        var className=current.ClassName??"";
                         if(current.IsOffscreen||r.IsEmpty||r.Width<=0||r.Height<=0)continue;
-                        if(current.ClassName=="Taskbar.TaskbarFrameAutomationPeer"){frame=true;continue;}
-                        if(current.ClassName.StartsWith("Taskbar.TaskListButton",StringComparison.Ordinal))frame=true;
-                        visible.Add(new(new((int)Math.Floor(r.Left),(int)Math.Floor(r.Top),(int)Math.Ceiling(r.Right),(int)Math.Ceiling(r.Bottom)),current.ClassName.StartsWith("SystemTray.",StringComparison.Ordinal)));
+                        if(className=="Taskbar.TaskbarFrameAutomationPeer"){frame=true;continue;}
+                        if(!TaskbarSpace.TryRoundBounds(r.Left,r.Top,r.Right,r.Bottom,out var itemBounds))
+                        {
+                            usable=false;
+                            break;
+                        }
+                        if(className.StartsWith("Taskbar.TaskListButton",StringComparison.Ordinal))frame=true;
+                        visible.Add(new(itemBounds,className.StartsWith("SystemTray.",StringComparison.Ordinal)));
                     }
-                    var measured=TaskbarSpace.Measure(new(bounds.Left,bounds.Top,bounds.Right,bounds.Bottom),visible,frame);
+                    var measured=usable?TaskbarSpace.Measure(new(bounds.Left,bounds.Top,bounds.Right,bounds.Bottom),visible,frame):null;
                     if(!_stop&&measured is {} space&&Native.GetWindowRect(taskbar,out var after)&&after.Equals(bounds)){
                         var previous=Volatile.Read(ref _snapshot);Volatile.Write(ref _snapshot,new(taskbar,bounds,space,Stopwatch.GetTimestamp(),DateTimeOffset.UtcNow));
-                        if(previous==null||previous.Handle!=taskbar||!previous.Bar.Equals(bounds)||previous.Space!=space)Changed?.Invoke();
+                        if(previous==null||previous.Handle!=taskbar||!previous.Bar.Equals(bounds)||previous.Space!=space)SignalChanged();
                     }
                     else Invalidate();
                 }
                 else Invalidate();
             }
-            catch(Exception ex) when(ex is System.Runtime.InteropServices.COMException or ElementNotAvailableException or InvalidOperationException or UnauthorizedAccessException or ArgumentException){Invalidate();}
+            catch(Exception ex)
+            {
+                Invalidate();
+                var now=Environment.TickCount64;
+                if(!_stop&&now>=logAfter)
+                {
+                    App.Log("taskbar-occupancy",ex);
+                    logAfter=now+5000;
+                }
+            }
             Thread.Sleep(200);
         }
     }

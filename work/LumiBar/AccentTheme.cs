@@ -9,12 +9,13 @@ namespace LumiBar;
 // services never participate in an accent change.
 internal static class AccentTheme
 {
-    private sealed class Binding(Brush brush,byte[] alpha,bool? darkInk=null){internal readonly WeakReference<Brush> Brush=new(brush);internal byte[] Alpha=alpha;internal bool Active=true;internal bool? DarkInk=darkInk;}
+    private sealed class Binding(Brush brush){internal readonly WeakReference<Brush> Brush=new(brush);internal bool Active=true;}
     private static readonly List<Binding> Bindings=[];
     private static readonly ConditionalWeakTable<Brush,Binding> Lookup=new();
     private static readonly DependencyProperty RoleProperty=DependencyProperty.RegisterAttached("AccentRole",typeof(string),typeof(AccentTheme),new PropertyMetadata(null));
     private static readonly DependencyProperty GenerationProperty=DependencyProperty.RegisterAttached("AccentGeneration",typeof(int),typeof(AccentTheme),new PropertyMetadata(0));
     private static int _generation;
+    private static int _cleanupWatermark=512;
     private static readonly List<ResourceDictionary> ResourceScopes=[];
     private static Storyboard? _transition;
     private static bool _initialized;
@@ -31,16 +32,20 @@ internal static class AccentTheme
     {
         var values=brush.GradientStops.Select(s=>alpha??s.Color.A).ToArray();
         brush.SetValue(RoleProperty,"g:"+string.Join(",",values));
-        if(Lookup.TryGetValue(brush,out var old)){old.Alpha=values;old.Active=true;return;}
-        var binding=new Binding(brush,values);Lookup.Add(brush,binding);Bindings.Add(binding);
-        if(Bindings.Count>512)Bindings.RemoveAll(b=>!b.Brush.TryGetTarget(out _));
+        if(Lookup.TryGetValue(brush,out var old)){old.Active=true;return;}
+        var binding=new Binding(brush);Lookup.Add(brush,binding);Bindings.Add(binding);
+        if(Bindings.Count>=_cleanupWatermark)
+        {
+            Bindings.RemoveAll(b=>!b.Brush.TryGetTarget(out _));
+            _cleanupWatermark=Bindings.Count+Math.Max(256,Bindings.Count/2);
+        }
     }
     internal static void Untrack(LinearGradientBrush brush){brush.ClearValue(RoleProperty);if(Lookup.TryGetValue(brush,out var binding))binding.Active=false;}
     private static void Ink(ResourceDictionary dictionary,string key,bool dark)
     {
         var brush=new SolidColorBrush(Color(dark?Current.DarkInk:Current.LightInk));dictionary[key]=brush;
         brush.SetValue(RoleProperty,dark?"dark":"light");
-        var binding=new Binding(brush,[255],dark);Lookup.Add(brush,binding);Bindings.Add(binding);
+        var binding=new Binding(brush);Lookup.Add(brush,binding);Bindings.Add(binding);
     }
     internal static void Initialize(string id)
     {
@@ -62,10 +67,9 @@ internal static class AccentTheme
         void Recover(Brush? brush){
             if(brush==null||brush.GetValue(RoleProperty) is not string role)return;
             if(Lookup.TryGetValue(brush,out var known)){known.Active=true;return;}
-            Binding binding;
-            if(brush is LinearGradientBrush&&role.StartsWith("g:")){binding=new(brush,role[2..].Split(',').Select(byte.Parse).ToArray());}
-            else if(brush is SolidColorBrush&&role is "light" or "dark")binding=new(brush,[255],role=="dark");
-            else return;
+            if(!(brush is LinearGradientBrush&&role.StartsWith("g:",StringComparison.Ordinal))&&
+                !(brush is SolidColorBrush&&role is "light" or "dark"))return;
+            var binding=new Binding(brush);
             Lookup.Add(brush,binding);Bindings.Add(binding);
         }
         void Resources(ResourceDictionary dictionary){foreach(var pair in dictionary)if(pair.Value is Brush brush)Recover(brush);}
@@ -83,7 +87,8 @@ internal static class AccentTheme
             for(var i=0;i<Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(node);i++)Walk(Microsoft.UI.Xaml.Media.VisualTreeHelper.GetChild(node,i));
         }
         var app=App.Instance;
-        foreach(var window in new SurfaceWindow?[]{app.SettingsWindow,app.WeatherWindow,app.MusicWindow,app.WeatherCapsule,app.MusicCapsule,app.WeatherHover,app.MusicHover})if(window!=null)Walk(window.Root);
+        foreach(var window in app.AllSurfaceWindows())Walk(window.Root);
+        if(app.LyricLibraryRoot is {} library)Walk(library);
     }
     internal static bool Apply(string id,bool animate)
     {
@@ -100,8 +105,8 @@ internal static class AccentTheme
         Bindings.RemoveAll(b=>!b.Brush.TryGetTarget(out _));
         foreach(var binding in Bindings.Where(b=>b.Active)){
             if(!binding.Brush.TryGetTarget(out var brush)||brush.GetValue(RoleProperty) is not string role)continue;
-            if(brush is LinearGradientBrush gradient){var alpha=role[2..].Split(',').Select(byte.Parse).ToArray();for(var i=0;i<gradient.GradientStops.Count;i++){var stop=gradient.GradientStops[i];Add(stop,stop.Color,Color(palette.Sample(stop.Offset),alpha[Math.Min(i,alpha.Length-1)]));}}
-            else if(brush is SolidColorBrush solid)Add(solid,solid.Color,Color(role=="dark"?palette.DarkInk:palette.LightInk));
+            if(brush is LinearGradientBrush gradient&&role.StartsWith("g:",StringComparison.Ordinal)&&role.Length>2){var alpha=role[2..].Split(',').Select(byte.Parse).ToArray();for(var i=0;i<gradient.GradientStops.Count;i++){var stop=gradient.GradientStops[i];Add(stop,stop.Color,Color(palette.Sample(stop.Offset),alpha[Math.Min(i,alpha.Length-1)]));}}
+            else if(brush is SolidColorBrush solid&&role is "light" or "dark")Add(solid,solid.Color,Color(role=="dark"?palette.DarkInk:palette.LightInk));
         }
         _transition?.Stop();_transition=null;
         var storyboard=animate?new Storyboard():null;

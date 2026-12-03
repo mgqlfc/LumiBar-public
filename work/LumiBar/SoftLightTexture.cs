@@ -1,4 +1,6 @@
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Composition;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
@@ -12,15 +14,48 @@ internal readonly record struct LightSpot(Color Color,double X,double Y,double R
 // Rebuild only for colour/geometry/DPI changes; transitions and drift stay on the compositor.
 internal sealed class SoftLightTexture:Grid
 {
-    private float _driftX=3,_driftY=-2;private double _seconds=15;private string? _motionKey;private LightSpot[] _spots=[];private Image? _front;private string _signature="";private int _version;private bool _active=true,_animate=true;
+    private float _driftX=3,_driftY=-2;private double _seconds=15;private string? _motionKey;private LightSpot[] _spots=[];private Image? _front;private string _signature="";private int _version;private bool _active,_animate=true;
     private CancellationTokenSource? _rasterCancellation;
     private readonly Canvas _stage=new();
     private readonly Grid _moving=new();
     private readonly double _edgeFeather;
     private int _padding=8;
+    private bool _paused;
+    private DispatcherQueueTimer? _pauseRamp;
+    internal void SetPaused(bool paused)
+    {
+        if(_paused==paused)return;
+        _paused=paused;
+        ApplyPause(ease:paused);
+    }
+    private void ApplyPause(bool ease=false)
+    {
+        _pauseRamp?.Stop();
+        var controller=ElementCompositionPreview.GetElementVisual(_moving).TryGetAnimationController("Translation");
+        if(controller==null)return;
+        if(!_paused){controller.PlaybackRate=1;controller.Resume();return;}
+        if(!ease||!_active||!_animate){controller.Pause();return;}
+        var ramp=DispatcherQueue.CreateTimer();
+        ramp.Interval=TimeSpan.FromMilliseconds(16);
+        var start=System.Diagnostics.Stopwatch.GetTimestamp();
+        ramp.Tick+=(_,_)=>
+        {
+            var progress=System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds/260;
+            if(progress>=1)
+            {
+                ramp.Stop();
+                controller.Pause();
+                return;
+            }
+            var remaining=1-progress;
+            controller.PlaybackRate=(float)Math.Max(AnimationController.MinPlaybackRate,remaining*remaining);
+        };
+        _pauseRamp=ramp;
+        ramp.Start();
+    }
     // Drift moves the texture, never the clipping silhouette. Overscan follows
     // each surface's travel plus filter support; ordinary capsules keep 8 DIP.
-    internal SoftLightTexture(double edgeFeather=0){_edgeFeather=edgeFeather;IsHitTestVisible=false;Children.Add(_stage);_stage.Children.Add(_moving);Canvas.SetLeft(_moving,-8);Canvas.SetTop(_moving,-8);Loaded+=(_,_)=>{Viewport();Render();};SizeChanged+=(_,_)=>{Viewport();Render();};Unloaded+=(_,_)=>{++_version;_signature="";_rasterCancellation?.Cancel();_rasterCancellation=null;SetActive(false);};}
+    internal SoftLightTexture(double edgeFeather=0){_edgeFeather=edgeFeather;IsHitTestVisible=false;Children.Add(_stage);_stage.Children.Add(_moving);Canvas.SetLeft(_moving,-8);Canvas.SetTop(_moving,-8);Loaded+=(_,_)=>{Viewport();Render();Motion();};SizeChanged+=(_,_)=>{Viewport();Render();};Unloaded+=(_,_)=>{++_version;_signature="";_rasterCancellation?.Cancel();_rasterCancellation=null;Motion(loaded:false);};}
     private void Viewport()
     {
         Clip=new RectangleGeometry{Rect=new Windows.Foundation.Rect(0,0,ActualWidth,ActualHeight)};
@@ -28,7 +63,7 @@ internal sealed class SoftLightTexture:Grid
         _moving.Width=ActualWidth+_padding*2;_moving.Height=ActualHeight+_padding*2;
         foreach(var child in _moving.Children.OfType<Image>()){child.Width=_moving.Width;child.Height=_moving.Height;}
     }
-    internal void Update(LightSpot[] spots,bool animate,float driftX=3,float driftY=-2,double seconds=15){_driftX=driftX;_driftY=driftY;_seconds=seconds;_spots=spots;_animate=animate&&new Windows.UI.ViewManagement.UISettings().AnimationsEnabled;var padding=LightFieldGeometry.Overscan(driftX,driftY);if(padding!=_padding){_padding=padding;Viewport();}Render();Motion();}
+    internal void Update(LightSpot[] spots,bool animate,float driftX=3,float driftY=-2,double seconds=15){_driftX=driftX;_driftY=driftY;_seconds=seconds;_spots=spots;_animate=animate&&Ui.SystemAnimationsEnabled;var padding=LightFieldGeometry.Overscan(driftX,driftY);if(padding!=_padding){_padding=padding;Viewport();}Render();Motion();}
     internal void SetActive(bool active){_active=active;Motion();}
     private async void Render()
     {
@@ -68,5 +103,24 @@ internal sealed class SoftLightTexture:Grid
         }
         return data;
     }
-    private void Motion(){var key=$"{_animate}/{_active}/{_driftX}/{_driftY}/{_seconds}";if(key==_motionKey)return;_motionKey=key;var visual=ElementCompositionPreview.GetElementVisual(_moving);ElementCompositionPreview.SetIsTranslationEnabled(_moving,true);visual.StopAnimation("Translation");if(!_animate||!_active){visual.Properties.InsertVector3("Translation",Vector3.Zero);return;}var animation=visual.Compositor.CreateVector3KeyFrameAnimation();var ease=visual.Compositor.CreateCubicBezierEasingFunction(new(.42f,0),new(.58f,1));animation.InsertKeyFrame(0,Vector3.Zero);animation.InsertKeyFrame(.5f,new(_driftX,_driftY,0),ease);animation.InsertKeyFrame(1,Vector3.Zero,ease);animation.Duration=TimeSpan.FromSeconds(_seconds);animation.IterationBehavior=Microsoft.UI.Composition.AnimationIterationBehavior.Forever;visual.StartAnimation("Translation",animation);}
+    private void Motion(bool? loaded=null)
+    {
+        var running=(loaded??IsLoaded)&&_animate&&_active;
+        var key=running?$"{_driftX}/{_driftY}/{_seconds}":"off";
+        if(key==_motionKey)return;
+        _motionKey=key;_pauseRamp?.Stop();
+        var visual=ElementCompositionPreview.GetElementVisual(_moving);
+        ElementCompositionPreview.SetIsTranslationEnabled(_moving,true);
+        visual.StopAnimation("Translation");
+        if(!running){visual.Properties.InsertVector3("Translation",Vector3.Zero);return;}
+        var animation=visual.Compositor.CreateVector3KeyFrameAnimation();
+        var ease=visual.Compositor.CreateCubicBezierEasingFunction(new(.42f,0),new(.58f,1));
+        animation.InsertKeyFrame(0,Vector3.Zero);
+        animation.InsertKeyFrame(.5f,new(_driftX,_driftY,0),ease);
+        animation.InsertKeyFrame(1,Vector3.Zero,ease);
+        animation.Duration=TimeSpan.FromSeconds(_seconds);
+        animation.IterationBehavior=Microsoft.UI.Composition.AnimationIterationBehavior.Forever;
+        visual.StartAnimation("Translation",animation);
+        ApplyPause();
+    }
 }

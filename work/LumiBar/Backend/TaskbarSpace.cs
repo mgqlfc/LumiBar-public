@@ -5,6 +5,15 @@ internal readonly record struct TaskbarItem(ScreenRect Bounds,bool Tray);
 internal readonly record struct TaskbarSpaceResult(int Left,int Right);
 internal static class TaskbarSpace
 {
+    internal static bool TryRoundBounds(double left,double top,double right,double bottom,out ScreenRect bounds)
+    {
+        bounds=default;
+        if(!double.IsFinite(left)||!double.IsFinite(top)||!double.IsFinite(right)||!double.IsFinite(bottom)||
+           left<int.MinValue||top<int.MinValue||right>int.MaxValue||bottom>int.MaxValue||right<=left||bottom<=top)return false;
+        bounds=new((int)Math.Floor(left),(int)Math.Floor(top),(int)Math.Ceiling(right),(int)Math.Ceiling(bottom));
+        return true;
+    }
+
     internal static TaskbarSpaceResult? Measure(ScreenRect bar,IReadOnlyList<TaskbarItem> items,bool recognizedFrame)
     {
         if(!recognizedFrame||bar.Right<=bar.Left||bar.Bottom<=bar.Top)return null;

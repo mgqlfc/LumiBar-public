@@ -66,11 +66,42 @@ internal sealed class SpectrumAnalyzer
 
 internal sealed class AudioCaptureState
 {
-    private readonly object _gate=new();private long _sequence,_active,_at;private float[] _levels=new float[20];private string _status="等待音频";
-    internal string Status{get{lock(_gate)return _status;}}
-    internal long Begin(){lock(_gate){_active=++_sequence;_levels=new float[20];_at=0;_status="系统输出音频";return _active;}}
-    internal bool Publish(long session,float[] levels,long monotonicMs){lock(_gate){if(session==0||session!=_active||levels.Length!=20)return false;_levels=levels.Select(x=>float.IsFinite(x)?Math.Clamp(x,0,1):0).ToArray();_at=monotonicMs;return true;}}
-    internal bool End(long session,string status){lock(_gate){if(session==0||session!=_active)return false;_active=0;_levels=new float[20];_at=0;_status=status;return true;}}
-    internal void Reset(string status){lock(_gate){_active=0;_levels=new float[20];_at=0;_status=status;}}
-    internal float[] Read(long monotonicMs){lock(_gate)return _active==0||monotonicMs-_at>300?new float[20]:(float[])_levels.Clone();}
+    private sealed record Frame(long Session,long At,float[] Levels,string Status);
+    private readonly object _gate=new();
+    private long _sequence;
+    private Frame _frame=new(0,0,new float[20],"等待音频");
+    internal string Status=>Volatile.Read(ref _frame).Status;
+    internal long Begin()
+    {
+        lock(_gate)
+        {
+            var session=++_sequence;
+            Volatile.Write(ref _frame,new(session,0,new float[20],"系统输出音频"));
+            return session;
+        }
+    }
+    internal bool Publish(long session,float[] levels,long monotonicMs)
+    {
+        lock(_gate)
+        {
+            if(session==0||session!=_frame.Session||levels.Length!=20)return false;
+            Volatile.Write(ref _frame,_frame with{At=monotonicMs,Levels=levels.Select(x=>float.IsFinite(x)?Math.Clamp(x,0,1):0).ToArray()});
+            return true;
+        }
+    }
+    internal bool End(long session,string status)
+    {
+        lock(_gate)
+        {
+            if(session==0||session!=_frame.Session)return false;
+            Volatile.Write(ref _frame,new(0,0,new float[20],status));
+            return true;
+        }
+    }
+    internal void Reset(string status){lock(_gate)Volatile.Write(ref _frame,new(0,0,new float[20],status));}
+    internal float[] Read(long monotonicMs)
+    {
+        var frame=Volatile.Read(ref _frame);
+        return frame.Session==0||monotonicMs-frame.At>300?new float[20]:(float[])frame.Levels.Clone();
+    }
 }

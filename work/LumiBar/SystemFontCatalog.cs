@@ -3,7 +3,11 @@ using System.Text;
 
 namespace LumiBar;
 
-internal sealed record InstalledFont(string Family,string DisplayName,string[] Aliases);
+internal sealed record InstalledFont(string Family,string DisplayName,string[] Aliases)
+{
+    internal bool Matches(string query)=>DisplayName.Contains(query,StringComparison.OrdinalIgnoreCase)||
+        Family.Contains(query,StringComparison.OrdinalIgnoreCase)||Aliases.Any(alias=>alias.Contains(query,StringComparison.OrdinalIgnoreCase));
+}
 internal sealed class SystemFontCatalog
 {
     private readonly SemaphoreSlim _gate=new(1,1);private InstalledFont[]? _cache;
@@ -16,7 +20,8 @@ internal sealed class SystemFontCatalog
     internal async Task<string?> Resolve(string requested,CancellationToken ct=default)
     {
         if (FontDefaults.IsChinese(requested)) return FontDefaults.Chinese;
-        static InstalledFont? Find(InstalledFont[] fonts,string name)=>fonts.FirstOrDefault(x=>x.Family.Equals(name,StringComparison.OrdinalIgnoreCase)||x.Aliases.Contains(name,StringComparer.OrdinalIgnoreCase));
+        static InstalledFont? Find(InstalledFont[] fonts,string name)=>fonts.FirstOrDefault(x=>x.Family.Equals(name,StringComparison.OrdinalIgnoreCase)||
+            x.DisplayName.Equals(name,StringComparison.OrdinalIgnoreCase)||x.Aliases.Contains(name,StringComparer.OrdinalIgnoreCase));
         var font=Find(await Get(ct:ct),requested.Trim());font??=Find(await Get(true,ct),requested.Trim());return font?.Family;
     }
     private static InstalledFont[] Enumerate()

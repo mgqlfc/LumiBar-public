@@ -9,6 +9,8 @@ internal sealed partial class SettingsWindow
 {
     internal void InspectSettingsPage(string page)=>Render(page);
     internal Dictionary<string,double> InspectSettingsRanges()=>InspectSettingsRangeControls().ToDictionary(s=>AutomationProperties.GetName(s),s=>s.Value);
+    internal (bool Compact,int Colors,int ColorRows,double ViewportWidth) InspectAppearanceWidth()=>
+        (_compactNavigation,_accentOptions.Count,_accentOptions.Select(Grid.GetRow).Distinct().Count(),_pageScroll.ViewportWidth);
     internal List<Slider> InspectSettingsRangeControls()
     {
         var values=new List<Slider>();var seen=new HashSet<DependencyObject>();
@@ -59,6 +61,18 @@ public partial class App
             Record("A live current-page edit still previews and persists",Math.Abs(Prefs.GlassOpacity-.69)<1e-8&&Math.Abs(saved.GlassOpacity-.69)<1e-8,new{actual=Prefs.GlassOpacity,saved=saved.GlassOpacity});
             SettingsWindow.HideImmediately();currentDensity.Value=.35;await Task.Delay(350);saved=Preferences.Load();
             Record("A hidden current-page callback cannot overwrite settings",Math.Abs(Prefs.GlassOpacity-.69)<1e-8&&Math.Abs(saved.GlassOpacity-.69)<1e-8,new{actual=Prefs.GlassOpacity,saved=saved.GlassOpacity});
+
+            OpenSettings();await Task.Delay(250);
+            var wide=SettingsWindow.InspectAppearanceWidth();
+            var windowSize=SettingsWindow.AppWindow.Size;
+            var scale=Math.Max(1,Native.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(SettingsWindow))/96d);
+            SettingsWindow.AppWindow.Resize(new Windows.Graphics.SizeInt32((int)Math.Round(390*scale),windowSize.Height));
+            await Task.Delay(300);
+            var narrow=SettingsWindow.InspectAppearanceWidth();
+            Record("Appearance preserves all nine accents at a narrow actual window width",
+                narrow.Compact&&narrow.Colors==9&&narrow.ColorRows>1&&narrow.ViewportWidth>200,
+                new{wide.Compact,wide.Colors,wide.ColorRows,narrowCompact=narrow.Compact,narrowColors=narrow.Colors,
+                    narrowRows=narrow.ColorRows,narrowViewport=narrow.ViewportWidth});
         }catch(Exception ex){Record("Inspection completes",false,new{error=ex.ToString()});}
         finally{
             File.WriteAllText(Path.Combine(Preferences.DataPath,"settings-sync-result.json"),JsonSerializer.Serialize(new{pass=passed,results},new JsonSerializerOptions{WriteIndented=true}));

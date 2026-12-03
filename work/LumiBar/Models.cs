@@ -23,6 +23,13 @@ internal sealed class Preferences
     public bool Spectrum {get;set;}=PreferenceDefaults.Get(nameof(Spectrum),true);
     public bool HideInFullscreen {get;set;}=PreferenceDefaults.Get(nameof(HideInFullscreen),true);
     public bool AutoLyrics {get;set;}=PreferenceDefaults.Get(nameof(AutoLyrics),true);
+    public bool StrictBrowserLyrics {get;set;}
+    public bool AutoWordLyrics {get;set;}=PreferenceDefaults.Get(nameof(AutoWordLyrics),true);
+    public bool CompactLyrics {get;set;} // Keep the established disk and IPC key for the capsule toggle.
+    // Retained for older settings clients. The built-in capsule owns pause, type and color behavior.
+    public bool HideCompactWhenPaused {get;set;}
+    public int CompactTranslationSize {get;set;}=12;
+    public bool CompactTranslationAccent {get;set;}
     public bool AutoStart {get;set;}=PreferenceDefaults.Get(nameof(AutoStart),false);
     public bool CloseToTray {get;set;}=PreferenceDefaults.Get(nameof(CloseToTray),true);
     public int WeatherRefreshMinutes {get;set;}=PreferenceDefaults.Get(nameof(WeatherRefreshMinutes),20);
@@ -30,6 +37,7 @@ internal sealed class Preferences
     public string WeatherProxyUrl {get;set;}=PreferenceDefaults.Get(nameof(WeatherProxyUrl),WeatherProxyAddress.Default);
     public bool Fahrenheit {get;set;}=PreferenceDefaults.Get(nameof(Fahrenheit),false);
     public bool WindMetersPerSecond {get;set;}=PreferenceDefaults.Get(nameof(WindMetersPerSecond),false);
+    public bool WindBeaufort {get;set;}
     public int Gap {get;set;}=PreferenceDefaults.Get(nameof(Gap),8);
     public int MusicWidth {get;set;}=PreferenceDefaults.Get(nameof(MusicWidth),238);
     public int LyricsFontSize {get;set;}=PreferenceDefaults.Get(nameof(LyricsFontSize),25);
@@ -42,7 +50,7 @@ internal sealed class Preferences
         var path=Path.Combine(DataPath,"settings.json");
         foreach(var candidate in new[]{path,path+".bak"})
         {
-            using var document=AtomicStore.Read<JsonDocument>(candidate);
+            using var document=AtomicStore.Read<JsonDocument>(candidate,includeBackup:false);
             if(document==null)continue;
             try
             {
@@ -76,24 +84,32 @@ internal sealed class Preferences
         if(FontDefaults.IsLegacyChinese(ChineseFontFamily))ChineseFontFamily=null;
         if(FontDefaults.IsLegacyChinese(WesternFontFamily))WesternFontFamily=null;
         Glow=Clamp(Glow,.08,.55,PreferenceDefaults.Get(nameof(Glow),.28));CoverSaturation=Clamp(CoverSaturation,0,1,PreferenceDefaults.Get(nameof(CoverSaturation),.35));GlassOpacity=Clamp(GlassOpacity,.35,.95,PreferenceDefaults.Get(nameof(GlassOpacity),.62));Sensitivity=Clamp(Sensitivity,.5,2.5,PreferenceDefaults.Get(nameof(Sensitivity),1d));LyricsOffsets=TrackLyricTiming.Normalize(LyricsOffsets);
-        Gap=Math.Clamp(Gap,4,24);MusicWidth=Math.Clamp(MusicWidth,180,340);LyricsFontSize=Math.Clamp(LyricsFontSize,18,36);
+        Gap=Math.Clamp(Gap,4,24);MusicWidth=Math.Clamp(MusicWidth,180,340);LyricsFontSize=Math.Clamp(LyricsFontSize,18,36);CompactTranslationSize=Math.Clamp(CompactTranslationSize,10,18);
         if(WeatherRefreshMinutes is not (10 or 20 or 30 or 60))WeatherRefreshMinutes=PreferenceDefaults.Get(nameof(WeatherRefreshMinutes),20);
         if(WeatherProvider is not ("Auto" or "Public"))WeatherProvider=PreferenceDefaults.Get(nameof(WeatherProvider),"Auto");
         WeatherProxyUrl=WeatherProxyAddress.Normalize(WeatherProxyUrl)??PreferenceDefaults.Get(nameof(WeatherProxyUrl),WeatherProxyAddress.Default);
     }
 }
-internal record HourForecast(DateTime Time,double Temperature,int Code,double Rain,bool? IsDay=null);
-internal record DayForecast(DateTime Date,double Min,double Max,int Code,double Rain);
-internal record Forecast(double Temperature,double FeelsLike,int Code,double Humidity,double Wind,double WindDirection,double? Rain,List<HourForecast> Hours,List<DayForecast> Days,DateTime Updated,double? Aqi,double? Pm25,double? Pm10,string? AirError,string Source="Open-Meteo",bool EstimatedFeelsLike=false,string TimeZoneLabel="城市当地时间",PrecipitationSeries? ShortTermPrecipitation=null,DateTime? Sunrise=null,DateTime? Sunset=null,bool? IsDay=null,double? PressureHpa=null,double? UvIndex=null,List<WeatherAlert>? Alerts=null,string AqiStandard="US AQI",string? AqiCategory=null,string? ConditionText=null,List<string>? Attributions=null,List<string>? ProviderNote=null);
-internal record LyricLine(double Seconds,string Text);
+internal record HourForecast(DateTime Time,double Temperature,int Code,double? Rain,bool? IsDay=null,
+    double? FeelsLike=null,double? Humidity=null,double? PressureHpa=null,double? WindKmh=null,double? WindGustKmh=null,
+    double? VisibilityKm=null,double? DewPointC=null,double? UvIndex=null,double? PrecipitationProbability=null,
+    double? PrecipitationMm=null,DateTimeOffset? ForecastTime=null,bool IsObservation=false,double? WindDirection=null,
+    double? CloudCover=null);
+internal record DayForecast(DateTime Date,double Min,double Max,int Code,double? Rain,
+    double? UvIndexMax=null,double? WindGustMaxKmh=null,WeatherPeriod? Daytime=null,WeatherPeriod? Nighttime=null,WeatherAstro? Astro=null);
+internal record WeatherPeriod(string? Text,double? Min,double? Max,double? Humidity,double? WindKmh,double? WindDirection,double? PrecipitationProbability);
+internal record WeatherAstro(string? Sunrise,string? Sunset,string? Moonrise,string? Moonset,string? MoonPhaseLabel);
+internal record Forecast(double Temperature,double FeelsLike,int Code,double Humidity,double Wind,double WindDirection,double? Rain,List<HourForecast> Hours,List<DayForecast> Days,DateTime Updated,double? Aqi,double? Pm25,double? Pm10,string? AirError,string Source="Open-Meteo",bool EstimatedFeelsLike=false,string TimeZoneLabel="城市当地时间",PrecipitationSeries? ShortTermPrecipitation=null,DateTime? Sunrise=null,DateTime? Sunset=null,bool? IsDay=null,double? PressureHpa=null,double? UvIndex=null,List<WeatherAlert>? Alerts=null,string AqiStandard="US AQI",string? AqiCategory=null,string? ConditionText=null,List<string>? Attributions=null,List<string>? ProviderNote=null,string? HourlyTimeZone=null,DateTimeOffset? ObservedAt=null,double? DewPointC=null,double? VisibilityKm=null,double? WindGustKmh=null,double? PrecipitationMm=null,double? CloudCover=null);
+internal record LyricWord(double Start,double End,string Text);
+internal record LyricLine(double Seconds,string Text,IReadOnlyList<LyricWord>? Words=null,double? VocalEnd=null,string? Translation=null,string? TranslationSource=null,double? ParagraphEnd=null);
 internal static class Lrc
 {
-    private static readonly Regex Tags=new(@"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]",RegexOptions.Compiled);
+    private static readonly Regex Tags=new(@"\[([0-9]{1,3}):([0-9]{2})(?:[.:]([0-9]{1,3}))?\]",RegexOptions.Compiled);
     public static List<LyricLine> Parse(string text)
     {
         if(text.Length>1024*1024)throw new InvalidDataException("歌词内容超过 1 MB。");
         var result=new List<LyricLine>();
-        var offsetMatch=Regex.Match(text,@"\[offset:([+-]?\d+)\]",RegexOptions.IgnoreCase);
+        var offsetMatch=Regex.Match(text,@"\[offset:([+-]?[0-9]+)\]",RegexOptions.IgnoreCase);
         var offset=offsetMatch.Success&&double.TryParse(offsetMatch.Groups[1].Value,System.Globalization.NumberStyles.Integer,System.Globalization.CultureInfo.InvariantCulture,out var parsed)&&double.IsFinite(parsed)?Math.Clamp(parsed/1000,-3600,3600):0;
         foreach(var line in text.Split('\n'))
         {
@@ -119,5 +135,4 @@ internal static class WeatherNames
     // Local concept conditions, not WMO provider codes.
     internal const int Haze=-1,DustStorm=-2;
     public static string Describe(int c)=>c switch{Haze=>"雾霾",DustStorm=>"沙尘暴",0=>"晴",1=>"晴间多云",2=>"多云",3=>"阴",45 or 48=>"雾",>=51 and <=57=>"毛毛雨",>=61 and <=67=>"雨",>=71 and <=77=>"雪",>=80 and <=82=>"阵雨",>=85 and <=86=>"阵雪",>=95=>"雷雨",_=>"天气"};
-    public static string Glyph(int c)=>c switch{0=>"\uE706",1 or 2=>"\uE9C0",3=>"\uE753",45 or 48=>"\uE9BE",>=71 and <=77=>"\uE9C5",>=85 and <=86=>"\uE9C5",>=95=>"\uE9C6",_=>"\uE9C4"};
 }

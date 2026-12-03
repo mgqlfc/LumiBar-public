@@ -37,7 +37,6 @@ internal static partial class Native
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd,out uint processId);
     [DllImport("user32.dll")]private static extern nint GetAncestor(nint hwnd,uint flags);
     internal static bool ForegroundWithin(Window window){var h=WinRT.Interop.WindowNative.GetWindowHandle(window);var foreground=GetForegroundWindow();return foreground==h||GetAncestor(foreground,3)==h;}
-    internal static bool OwnForeground(){GetWindowThreadProcessId(GetForegroundWindow(),out var p);return p==Environment.ProcessId;}
     [DllImport("user32.dll")] private static extern nint MonitorFromWindow(nint h,uint flags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(nint monitor,ref MonitorInfo info);
     [StructLayout(LayoutKind.Sequential)]private struct MonitorInfo{public int Size;public Rect Monitor,Work;public uint Flags;}
@@ -54,7 +53,6 @@ internal static partial class Native
     [DllImport("user32.dll")] private static extern int TrackPopupMenu(nint menu,uint flags,int x,int y,int reserved,nint h,nint rect);
     [StructLayout(LayoutKind.Sequential)] private struct Point{public int X,Y;}
     [DllImport("dwmapi.dll")] internal static extern int DwmSetWindowAttribute(nint h,int attr,ref int value,int size);
-    [DllImport("gdi32.dll")] private static extern nint CreateRoundRectRgn(int left,int top,int right,int bottom,int ellipseWidth,int ellipseHeight);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint obj);
     [DllImport("user32.dll")] private static extern int SetWindowRgn(nint h,nint region,bool redraw);
     [DllImport("gdi32.dll")] private static extern nint CreateRectRgn(int left,int top,int right,int bottom);
@@ -88,6 +86,13 @@ internal static partial class Native
         var border=unchecked((int)0xFFFFFFFE);DwmSetWindowAttribute(h,34,ref border,4);
         if(capsule){var excludeFromPeek=1;var result=DwmSetWindowAttribute(h,12,ref excludeFromPeek,4);App.Trace("capsule-peek",$"excluded=True; result=0x{result:x8}");}
     }
+    internal static void PreventActivation(Window window)
+    {
+        const int extendedStyle=-20;
+        const long noActivate=0x08000000L;
+        var handle=WinRT.Interop.WindowNative.GetWindowHandle(window);
+        SetWindowLong(handle,extendedStyle,(nint)((long)GetWindowLong(handle,extendedStyle)|noActivate));
+    }
     internal static void RefreshChrome(Window window)
     {
         GlassDiagnostics.Chrome();
@@ -120,20 +125,28 @@ internal static partial class Native
         // Respect existing WidBar previews instead of covering them during evaluation.
         foreach(var item in occupied.OrderByDescending(x=>x.right)) if(item.right<=right+4) right=Math.Min(right,item.left);
         var monitor=new MonitorInfo{Size=Marshal.SizeOf<MonitorInfo>()};var onScreen=true;var autoHide=ReadAutoHide();var screenBottom=bar.Bottom;
+        ScreenRect? workArea=null;
         if(GetMonitorInfo(MonitorFromWindow(h,2),ref monitor)){
             screenBottom=monitor.Monitor.Bottom;
+            workArea=new(monitor.Work.Left,monitor.Work.Top,monitor.Work.Right,monitor.Work.Bottom);
             if(bar.Bottom>screenBottom+1)autoHide=true;
             var overlap=Math.Min(bar.Bottom,screenBottom)-Math.Max(bar.Top,monitor.Monitor.Top);
             onScreen=autoHide?overlap>2:overlap>bar.Height*.6;
         }
         GetWindowThreadProcessId(h,out var explorerPid);
-        return new(bar,left,right,scale,IsWindowVisible(h)&&bar.Height>8&&onScreen,measured&&trayFound,measured&&trayFound?"measured":"unavailable",measuredAt,trayWidth,autoHide,screenBottom,explorerPid);
+        return new(bar,left,right,scale,IsWindowVisible(h)&&bar.Height>8&&onScreen,measured&&trayFound,measured&&trayFound?"measured":"unavailable",measuredAt,trayWidth,autoHide,screenBottom,explorerPid,workArea);
     }
 
     internal static void Place(Window window,int x,int y,int width,int height)
     {
         SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(window),(nint)(-1),x,y,width,height,0x10|0x40);
     }
+    internal static void DropTopmost(Window window)
+    {
+        const uint noSizeNoMoveNoActivate=0x0001|0x0002|0x0010;
+        SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(window),(nint)(-2),0,0,0,0,noSizeNoMoveNoActivate);
+    }
+
     internal static void Hide(Window w)=>ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(w),0);
     internal static void Show(Window w)=>ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(w),8);
     internal static bool RestoreAboveTaskbar(Window window)=>RestoreAboveTaskbar(WinRT.Interop.WindowNative.GetWindowHandle(window));
@@ -170,18 +183,4 @@ internal static partial class Native
         return FullscreenPolicy.Covers(new(r.Left,r.Top,r.Right,r.Bottom),new(area.Bar.Left,area.Bar.Top,area.Bar.Right,Math.Min(area.Bar.Bottom,area.ScreenBottom)),name.ToString(),shellPid!=0&&foregroundPid==shellPid);
     }
 }
-internal record TaskbarArea(Native.Rect Bar,int Left,int Right,double Scale,bool Visible,bool GeometryVerified=false,string GeometryStatus="unmeasured",DateTimeOffset? MeasuredAt=null,int? TrayWidthPx=null,bool AutoHide=false,int ScreenBottom=int.MaxValue,uint ExplorerPid=0);
-
-internal static class Placement
-{
-    internal static (int weatherX,int musicX,int musicWidth,bool fits) Calculate(int left,int right,int weatherWidth,int musicWidth,int gap)
-    {
-        var available=right-left-gap*2;
-        if(available<weatherWidth) return (right-weatherWidth-gap,0,0,false);
-        var actualMusic=Math.Min(musicWidth,Math.Max(0,available-weatherWidth-gap));
-        if(actualMusic<100) actualMusic=0;
-        return(right-weatherWidth-gap,right-weatherWidth-gap*2-actualMusic,actualMusic,true);
-    }
-}
-
-
+internal record TaskbarArea(Native.Rect Bar,int Left,int Right,double Scale,bool Visible,bool GeometryVerified=false,string GeometryStatus="unmeasured",DateTimeOffset? MeasuredAt=null,int? TrayWidthPx=null,bool AutoHide=false,int ScreenBottom=int.MaxValue,uint ExplorerPid=0,ScreenRect? WorkArea=null);

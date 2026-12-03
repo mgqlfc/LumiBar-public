@@ -6,15 +6,15 @@ namespace AntigravityFrontend.Sdk;
 
 public sealed class PluginConfig
 {
-    public string EndpointPath { get; set; } = @"C:\Users\ROG\Documents\Codex\2026-11-14\ban\work\frontend-dev-data\frontend-endpoint.json";
+    public string EndpointPath { get; set; } = "";
     public bool UseMockMode { get; set; } = false;
     public bool EnableTaskbarTakeover { get; set; } = true;
     public string PopupTrigger { get; set; } = "Click"; // Click | Hover
     public string PopupDirection { get; set; } = "Up";  // Up | Down
     public int HoverDelayMs { get; set; } = 220;
     public int ConfigVersion { get; set; } = 0;
-    public double LyricsFlyoutWidth { get; set; } = 512;
-    public double LyricsFlyoutHeight { get; set; } = 384;
+    public double LyricsFlyoutWidth { get; set; } = 533;
+    public double LyricsFlyoutHeight { get; set; } = 420;
     public double WeatherFlyoutWidth { get; set; } = 436;
     public double WeatherFlyoutHeight { get; set; } = 900;
     public bool PinLyricsFlyout { get; set; } = false;
@@ -28,8 +28,27 @@ public sealed class PluginConfig
         "LumiBar",
         "frontend-endpoint.json");
 
-    public static string PreviewEndpointPath =>
-        @"C:\Users\ROG\Documents\Codex\2026-11-14\ban\work\frontend-dev-data\frontend-endpoint.json";
+    public static string PreviewEndpointPath
+    {
+        get
+        {
+            var env = Environment.GetEnvironmentVariable("LUMIBAR_PREVIEW_ENDPOINT")?.Trim();
+            if (!string.IsNullOrWhiteSpace(env))
+                return env;
+
+            var dir = AppContext.BaseDirectory;
+            for (int i = 0; i < 9 && !string.IsNullOrEmpty(dir); i++)
+            {
+                var candidate = Path.Combine(dir, "work", "frontend-dev-data", "frontend-endpoint.json");
+                if (File.Exists(candidate) || Directory.Exists(Path.GetDirectoryName(candidate)))
+                    return candidate;
+                var parent = Directory.GetParent(dir);
+                if (parent == null) break;
+                dir = parent.FullName;
+            }
+            return OfficialEndpointPath;
+        }
+    }
 
     public static string? EnvEndpointOverride =>
         Environment.GetEnvironmentVariable("LUMIBAR_ENDPOINT_FILE")?.Trim();
@@ -51,25 +70,40 @@ public sealed class PluginConfig
     private static string ConfigFilePath =>
         Path.Combine(AppContext.BaseDirectory, "antigravity-plugin.config.json");
 
+    private static string UserDataConfigFilePath =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LumiBar",
+            "antigravity-plugin.config.json");
+
     public static PluginConfig Load()
     {
         try
         {
-            if (File.Exists(ConfigFilePath))
+            bool hasLocal = File.Exists(ConfigFilePath);
+            bool hasUserData = File.Exists(UserDataConfigFilePath);
+            string? pathToRead = hasLocal && hasUserData
+                ? (File.GetLastWriteTimeUtc(UserDataConfigFilePath) > File.GetLastWriteTimeUtc(ConfigFilePath)
+                    ? UserDataConfigFilePath
+                    : ConfigFilePath)
+                : (hasLocal ? ConfigFilePath : (hasUserData ? UserDataConfigFilePath : null));
+            if (pathToRead != null)
             {
-                var json = File.ReadAllText(ConfigFilePath);
+                var json = File.ReadAllText(pathToRead);
                 var parsed = JsonSerializer.Deserialize<PluginConfig>(json);
                 if (parsed != null)
                 {
-                    if (parsed.ConfigVersion < 7)
+                    if (string.IsNullOrWhiteSpace(parsed.EndpointPath))
+                        parsed.EndpointPath = OfficialEndpointPath;
+                    if (parsed.ConfigVersion < 8)
                     {
                         if (parsed.WeatherFlyoutHeight < 860)
                             parsed.WeatherFlyoutHeight = 900;
                         if (parsed.WeatherFlyoutWidth < 432)
                             parsed.WeatherFlyoutWidth = 436;
-                        parsed.LyricsFlyoutWidth = 512;
-                        parsed.LyricsFlyoutHeight = 384;
-                        parsed.ConfigVersion = 7;
+                        parsed.LyricsFlyoutWidth = 533;
+                        parsed.LyricsFlyoutHeight = 420;
+                        parsed.ConfigVersion = 8;
                         parsed.Save();
                     }
                     return ApplyLaunchOverrides(parsed);
@@ -77,11 +111,13 @@ public sealed class PluginConfig
             }
         }
         catch { }
-        return ApplyLaunchOverrides(new PluginConfig { ConfigVersion = 7 });
+        return ApplyLaunchOverrides(new PluginConfig { ConfigVersion = 8, EndpointPath = OfficialEndpointPath });
     }
 
     private static PluginConfig ApplyLaunchOverrides(PluginConfig config)
     {
+        if (string.IsNullOrWhiteSpace(config.EndpointPath))
+            config.EndpointPath = OfficialEndpointPath;
         if (IsTaskbarLaunchMode || !string.IsNullOrWhiteSpace(EnvEndpointOverride))
         {
             config.UseMockMode = false;
@@ -95,7 +131,17 @@ public sealed class PluginConfig
         try
         {
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(ConfigFilePath, json);
+            try
+            {
+                File.WriteAllText(ConfigFilePath, json);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                var dir = Path.GetDirectoryName(UserDataConfigFilePath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+                File.WriteAllText(UserDataConfigFilePath, json);
+            }
         }
         catch { }
     }

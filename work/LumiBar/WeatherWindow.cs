@@ -1,7 +1,11 @@
+using System.Numerics;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 
@@ -9,106 +13,811 @@ namespace LumiBar;
 internal sealed class WeatherWindow : SurfaceWindow
 {
     private readonly Grid _weatherLight=new(){Width=334,Height=244,HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top,IsHitTestVisible=false};
-    private readonly WeatherAtmosphere _atmosphere;private FrameworkElement? _currentWeather;private AnimatedReveal? _dailyReveal;
-    private readonly AnimatedReveal _searchReveal;private bool _renderPending,_rendering;private TextBlock? _status;private Button? _refresh;
+    private readonly WeatherAtmosphere _atmosphere;private FrameworkElement? _currentWeather;
+    private readonly StackPanel _header=Ui.Stack(5);
+    private const double CenterToggleWidth=48,CenterToggleHeight=46,CenterToggleBottom=2;
+    private readonly Grid _pageStage=new();
+    private readonly RectangleGeometry _pageStageClip=new();
+    private readonly ScrollViewer _normalPage;
+    private readonly Grid _overview=new();
+    private readonly Border _overviewReadings=new(){Visibility=Visibility.Collapsed,Margin=new Thickness(0,8,0,0)};
+    private readonly WeatherCenterView _center;
+    private long _pageSlideRevision;
+    private bool _pageSliding;
+    private CompositionScopedBatch? _pageBatch;
+    private readonly Button _centerToggle;
+    private readonly Border _centerTogglePlate;
+    private readonly StackPanel _dataToggleFace,_backToggleFace;
+    private readonly FontIcon _dataToggleIcon,_backToggleIcon;
+    private readonly TextBlock _dataToggleText,_backToggleText;
+    private bool _toggleFaceShownCenter;
+    private readonly Brush _entryInk=Ui.AccentBrush(),_entryFill=Ui.AccentBrush(30),_entryHover=Ui.AccentBrush(48),
+        _entryBorder=Ui.AccentBrush(64),_entryHoverBorder=Ui.AccentBrush(96);
+    private bool _centerToggleHovered;
+    private double _lastOrdinaryHeight,_overviewPlacementHeight;
+    private double? _sharedPageHeight;
+    private CancellationTokenSource? _citySearchRequest;
+    private bool _showCenter;
+    private FlyoutBase? _activeInfoFlyout;
+    private Button? _addCityButton,_tenDayEntry;
+    private int _entrySection;
+    private double _overviewOffset;
+    private double _cityScrollOffset;
+    private WeatherRequestIdentity? _visibleIdentity;
+    private CancellationTokenSource? _detailRequest;
+    private (WeatherRequestIdentity Identity,DateTimeOffset Loaded,WeatherDetails Data)? _detailCache;
+    private string? _detailError;
+    private DateTime? _detailErrorWeather;
+    internal int PreferredWidth=>488;
+    private readonly AnimatedReveal _searchReveal;private bool _renderPending,_renderQueued,_rendering;private TextBlock? _status;private Button? _refresh;
     private readonly StackPanel _content=Ui.Stack(8);private readonly StackPanel _searchArea=Ui.Stack(10);private readonly TextBox _search=new(){PlaceholderText="搜索城市，例如：天津 / Tianjin"};private readonly StackPanel _results=Ui.Stack(6);private readonly TextBlock _searchStatus=Ui.Text("",12,.7);private int _searchVersion;
     internal WeatherWindow():base("LumiBar · 天气")
     {
         // Atmospheric colour belongs to the glass surface, never to icon pixels.
         LightHost.Children.Add(_weatherLight);_atmosphere=new WeatherAtmosphere(_weatherLight,expanded:true);
-        SurfaceVisibilityChanged+=open=>_atmosphere.SetActive(open);
-        _searchReveal=new AnimatedReveal(_searchArea);_searchReveal.LayoutFrame+=ResizeContent;
-        var scroll=new ScrollViewer{Content=_content,Padding=new Thickness(22,16,22,16),HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};scroll.BringIntoViewOnFocusChange=false;scroll.ViewChanged+=(_,_)=>PositionLight();Body.Children.Add(scroll);
+        _searchReveal=new AnimatedReveal(_searchArea,PreferredWidth-44);_searchReveal.LayoutFrame+=ResizeContent;_searchReveal.Completed+=ScheduleRender;
+        SurfaceVisibilityChanged+=open=>
+        {
+            if(open&&_pageSliding)ResetPageStage();
+            _atmosphere.SetActive(open&&!_showCenter);
+            if(open&&_showCenter)_=LoadDetails();
+            if(!open)
+            {
+                _centerToggleHovered=false;
+                UpdateCenterToggle();
+                _activeInfoFlyout?.Hide();
+                _searchReveal.Finish();
+                CancelCitySearch();
+                _center?.StopAnimations();
+                if(_showCenter)SetCenter(false);
+                ResetPageStage();
+                _overviewPlacementHeight=0;
+                _sharedPageHeight=null;
+            }
+        };
+
+        Body.Padding=new Thickness(22,16,22,16);
+        Body.RowDefinitions.Add(new(){Height=GridLength.Auto});
+        Body.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
+        Body.Children.Add(_header);
+        _pageStage.Clip=_pageStageClip;
+        _pageStage.SizeChanged+=(_,_)=>_pageStageClip.Rect=new Rect(0,0,Math.Max(0,_pageStage.ActualWidth),Math.Max(0,_pageStage.ActualHeight));
+        _normalPage=new ScrollViewer{Content=_content,Padding=new Thickness(0,5,0,0),HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
+        _normalPage.BringIntoViewOnFocusChange=false;_normalPage.ViewChanged+=(_,_)=>PositionLight();
+        _overview.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
+        _overview.RowDefinitions.Add(new(){Height=GridLength.Auto});
+        _overview.Children.Add(_normalPage);
+        Grid.SetRow(_overviewReadings,1);_overview.Children.Add(_overviewReadings);
+        _pageStage.Children.Add(_overview);
+        Grid.SetRow(_pageStage,1);Body.Children.Add(_pageStage);
+
+        static (StackPanel Face,FontIcon Icon,TextBlock Label) BuildToggleFace(string glyph,string text)
+        {
+            var stack=Ui.Stack(2);
+            stack.HorizontalAlignment=HorizontalAlignment.Center;
+            stack.VerticalAlignment=VerticalAlignment.Center;
+            var icon=Ui.Icon(glyph,14);
+            icon.HorizontalAlignment=HorizontalAlignment.Center;
+            var label=Ui.Text(text,10);
+            label.FontWeight=Microsoft.UI.Text.FontWeights.Medium;
+            label.HorizontalAlignment=HorizontalAlignment.Center;
+            label.TextWrapping=TextWrapping.NoWrap;
+            stack.Children.Add(icon);
+            stack.Children.Add(label);
+            return (stack,icon,label);
+        }
+        (_dataToggleFace,_dataToggleIcon,_dataToggleText)=BuildToggleFace("\uE9D2","数据");
+        (_backToggleFace,_backToggleIcon,_backToggleText)=BuildToggleFace("\uE72B","返回");
+        _dataToggleFace.IsHitTestVisible=_backToggleFace.IsHitTestVisible=false;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(_dataToggleFace,Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(_backToggleFace,Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        var toggleStage=new Grid();
+        toggleStage.Children.Add(_dataToggleFace);
+        toggleStage.Children.Add(_backToggleFace);
+        _centerTogglePlate=new Border{Child=toggleStage,CornerRadius=new CornerRadius(12),BorderThickness=new Thickness(1)};
+        Ui.ClipRounded(_centerTogglePlate,12);
+        _centerToggle=new Button{
+            Content=_centerTogglePlate,Width=CenterToggleWidth,Height=CenterToggleHeight,Padding=new Thickness(0),
+            CornerRadius=new CornerRadius(12),Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),
+            HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch,
+            HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Bottom,
+            Margin=new Thickness(0,0,0,CenterToggleBottom),Visibility=Visibility.Collapsed
+        };
+        _centerToggle.Resources["ButtonBackgroundPointerOver"]=Ui.Brush(Colors.Transparent);
+        _centerToggle.Resources["ButtonBackgroundPressed"]=Ui.Brush(Colors.Transparent);
+        _centerToggle.PointerEntered+=(_,_)=>{_centerToggleHovered=true;UpdateCenterToggle();};
+        _centerToggle.PointerExited+=(_,_)=>{_centerToggleHovered=false;UpdateCenterToggle();};
+        _centerToggle.Click+=(_,_)=>SetCenter(!_showCenter);
+        Ui.PressFeedback(_centerToggle);
+        Root.ActualThemeChanged+=(_,_)=>UpdateCenterToggle();
+        UpdateCenterToggle(animateFace:false,forceSyncFace:true);
+
+        _center=new WeatherCenterView(_centerToggle,()=>_=LoadDetails(force:true)){Visibility=Visibility.Collapsed,Margin=new Thickness(0,5,0,0)};
+        _pageStage.Children.Add(_center);
+        Grid.SetRow(_centerToggle,1);Body.Children.Add(_centerToggle);
         var searchRow=new Grid{ColumnSpacing=8};searchRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});searchRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});searchRow.Children.Add(_search);
         var go=new Button{Content="搜索"};go.Click+=async(_,_)=>await Search();Grid.SetColumn(go,1);searchRow.Children.Add(go);_search.KeyDown+=async(_,e)=>{if(e.Key==Windows.System.VirtualKey.Enter)await Search();};
         _searchArea.Children.Add(searchRow);_searchArea.Children.Add(_searchStatus);_searchArea.Children.Add(new ScrollViewer{Content=_results,MaxHeight=210,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
+        _search.TextChanged+=(_,_)=>
+        {
+            CancelCitySearch();
+            ShowSavedMatches(_search.Text.Trim());
+            if(_searchReveal.Expanded)_searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);
+        };
     }
-    private async Task Search(){var version=++_searchVersion;var query=_search.Text.Trim();if(query.Length<2){_results.Children.Clear();_searchStatus.Text="请输入至少两个字符";_searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);return;}_searchStatus.Text="正在查找城市…";_results.Children.Clear();_searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);try{var cities=await App.Instance.Weather.Search(query);if(version!=_searchVersion)return;_searchStatus.Text=cities.Count==0?"没有找到城市，试试完整名称或拼音":"请选择城市";foreach(var city in cities){var b=new Button{Content=$"添加 · {city.Name}  {city.Region}",HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left};b.Click+=(_,_)=>{ConfirmCity(city);};_results.Children.Add(b);}_searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);}catch(Exception ex){if(version!=_searchVersion)return;_searchStatus.Text="城市搜索失败，请检查网络后重试";App.Log("city search",ex);_searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);}}
+    protected override bool ShouldDismissOnEscape()
+    {
+        if(_activeInfoFlyout is {} flyout){flyout.Hide();return false;}
+        if(_searchReveal.Expanded)
+        {
+            ToggleSearch();
+            FocusAfterLayout(_addCityButton);
+            return false;
+        }
+        if(_showCenter){SetCenter(false);return false;}
+        return true;
+    }
+    private void FocusAfterLayout(Button? target)
+    {
+        if(target==null)return;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+        {
+            if(IsOpen&&target.IsLoaded&&target.IsEnabled)target.Focus(FocusState.Programmatic);
+        });
+    }
+    private void TrackInfoFlyout(FlyoutBase flyout)
+    {
+        if(ReferenceEquals(_activeInfoFlyout,flyout))return;
+        _activeInfoFlyout?.Hide();
+        _activeInfoFlyout=flyout;
+        flyout.Closed-=InfoFlyoutClosed;
+        flyout.Closed+=InfoFlyoutClosed;
+    }
+    private void InfoFlyoutClosed(object? sender,object args)
+    {
+        if(sender is not FlyoutBase flyout)return;
+        flyout.Closed-=InfoFlyoutClosed;
+        if(ReferenceEquals(_activeInfoFlyout,flyout))_activeInfoFlyout=null;
+    }
+
+    private void CancelCitySearch()
+    {
+        ++_searchVersion;
+        _citySearchRequest?.Cancel();
+    }
+
+    private List<City> ShowSavedMatches(string query)
+    {
+        var saved=App.Instance.Prefs.Favorites.Where(city=>query.Length>0&&
+            $"{city.Name} {city.Region}".Contains(query,StringComparison.CurrentCultureIgnoreCase)).ToList();
+        _results.Children.Clear();
+        _searchStatus.Text=saved.Count>0?"已保存城市":"";
+        foreach(var entry in saved)AddCityResult(entry,true);
+        return saved;
+    }
+
+    private void AddCityResult(City city,bool saved)
+    {
+        var button=new Button{Content=$"{(saved?"已保存":"添加")} · {city.Name}  {city.Region}",
+            HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left};
+        button.Click+=(_,_)=>ConfirmCity(city);
+        _results.Children.Add(button);
+    }
+
+    private async Task Search()
+    {
+        CancelCitySearch();
+        var version=_searchVersion;
+        var query=_search.Text.Trim();
+        var saved=ShowSavedMatches(query);
+        _searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);
+        if(query.Length<2){_searchStatus.Text=saved.Count>0?"已保存城市":"请输入至少两个字符";return;}
+        using var request=new CancellationTokenSource();
+        _citySearchRequest=request;
+        _searchStatus.Text="正在查找城市…";
+        try
+        {
+            var cities=await App.Instance.Weather.Search(query,request.Token);
+            if(version!=_searchVersion||request.IsCancellationRequested)return;
+            foreach(var city in cities.Where(city=>!saved.Any(item=>SavedCities.Same(item,city))))AddCityResult(city,false);
+            _searchStatus.Text=_results.Children.Count>0?"请选择城市":"没有找到城市，试试完整名称或拼音";
+            _searchReveal.SetExpanded(true,App.Instance.Prefs.Animations);
+        }
+        catch(OperationCanceledException) when(request.IsCancellationRequested){}
+        catch(Exception ex)
+        {
+            if(version!=_searchVersion)return;
+            _searchStatus.Text="城市搜索失败，请检查网络后重试";
+            App.Log("city search",ex);
+        }
+        finally{if(ReferenceEquals(_citySearchRequest,request))_citySearchRequest=null;}
+    }
     internal void Render()
     {
-        if(_renderPending)return;_renderPending=true;
-        DispatcherQueue.TryEnqueue(()=>{if(!_renderPending||IsRevealing)return;_renderPending=false;RenderCore();});
+        _renderPending=true;
+        ScheduleRender();
+    }
+    private void ScheduleRender()
+    {
+        if(!_renderPending||_renderQueued||_rendering||IsRevealing)return;
+        _renderQueued=DispatcherQueue.TryEnqueue(()=>
+        {
+            _renderQueued=false;
+            FlushRender(resize:true);
+        });
+    }
+    private void FlushRender(bool resize)
+    {
+        if(!_renderPending||_rendering||IsRevealing)return;
+        _renderPending=false;
+        RenderCore(resize);
     }
     internal void UpdateStatus()
     {
         if(_status==null){Render();return;}
-        _status.Text=WeatherHeaderText.Status(App.Instance.WeatherStatus);
-        if(_refresh!=null)_refresh.IsEnabled=App.Instance.Prefs.City!=null&&!App.Instance.WeatherStatus.Contains("正在更新");
+        var app=App.Instance;
+        _status.Text=WeatherHeaderText.Status(app.WeatherStatus);
+        ToolTipService.SetToolTip(_status,app.WeatherStatus);
+        if(_refresh!=null)_refresh.IsEnabled=app.Prefs.City!=null&&!app.WeatherStatus.Contains("正在更新");
+        if(app.Forecast==null||_content.Children.FirstOrDefault() is InfoBar)Render();
     }
-    private void RenderCore()
+    private void RenderCore(bool resize=true)
     {
+        if(_rendering){Render();return;}
         var started=System.Diagnostics.Stopwatch.GetTimestamp();
-        _rendering=true;var expanded=_dailyReveal?.Expanded??false;_dailyReveal?.Finish();
-        try{BuildContent(expanded);}finally{_rendering=false;}
-        ResizeContent();
-        if(IsOpen&&_content.IsLoaded&&App.Instance.Prefs.Animations){var visual=Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(_content);visual.StopAnimation("Opacity");visual.Opacity=.72f;Ui.Fade(_content,1,true,.18);}
+        _rendering=true;
+        try
+        {
+            BuildContent();
+            if(resize&&IsOpen)App.Instance.PositionFlyout(this,PreferredWidth,PreferredHeight());
+        }
+        finally
+        {
+            _rendering=false;
+            ScheduleRender();
+        }
         App.Trace("weather-ui",$"render {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}ms");
     }
-    private void BuildContent(bool expanded)
+    private void BuildContent()
     {
-        var app=App.Instance;var f=app.Forecast;_currentWeather=null;_dailyReveal=null;_weatherLight.Visibility=Visibility.Collapsed;_content.Children.Clear();
-        var header=Ui.Stack(5);
+        var app=App.Instance;
+        var f=app.Forecast;
+        var identity=CenterIdentity();
+        if(_visibleIdentity!=identity)
+        {
+            _activeInfoFlyout?.Hide();
+            _visibleIdentity=identity;
+            _overviewOffset=0;
+        }
+        if(app.Prefs.City==null&&_showCenter)
+        {
+            _detailRequest?.Cancel();
+            _detailError=null;
+            _detailErrorWeather=null;
+            _showCenter=false;
+            _sharedPageHeight=null;
+            _center.StopAnimations();
+            _atmosphere.SetActive(false);
+            ResetPageStage();
+        }
+        _centerToggle.Visibility=_showCenter||(f!=null&&app.Prefs.City!=null)?Visibility.Visible:Visibility.Collapsed;
+        if(_centerToggle.Visibility==Visibility.Collapsed)_centerToggleHovered=false;
+        UpdateCenterToggle();
+        var header=_header;header.Children.Clear();
         var top=new Grid{ColumnSpacing=7};top.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});top.ColumnDefinitions.Add(new(){Width=GridLength.Auto});top.Children.Add(CitySwitcher());
         var tools=Ui.Row(2);
-        var refresh=_refresh=Ui.IconButton("\uE72C","更新天气",async(sender,_)=>{if(sender is Button b)b.IsEnabled=false;await app.RefreshWeather();});if(refresh.Content is FontIcon refreshIcon)refreshIcon.FontSize=15;refresh.IsEnabled=app.Prefs.City!=null&&!app.WeatherStatus.Contains("正在更新");tools.Children.Add(refresh);
+        var refresh=_refresh=Ui.IconButton("\uE72C","更新天气",async(sender,_)=>{if(sender is Button b)b.IsEnabled=false;_detailError=null;_detailErrorWeather=null;await app.RefreshWeather();if(_showCenter)await LoadDetails(force:true);});if(refresh.Content is FontIcon refreshIcon)refreshIcon.FontSize=15;refresh.IsEnabled=app.Prefs.City!=null&&!app.WeatherStatus.Contains("正在更新");tools.Children.Add(refresh);
         tools.Children.Add(Ui.More(("选择城市",(_,_)=>ToggleSearch()),(KeepOpen?"取消固定":"固定浮窗",(_,_)=>{KeepOpen=!KeepOpen;Render();}),("设置",(_,_)=>app.OpenSettings()),("关闭",(_,_)=>HideSurface())));
         foreach(var button in tools.Children.OfType<Button>()){button.Width=button.Height=28;button.MinWidth=button.MinHeight=0;}
         Grid.SetColumn(tools,1);top.Children.Add(tools);header.Children.Add(top);
         var metadata=new Grid{ColumnSpacing=0};metadata.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});for(var i=0;i<3;i++)metadata.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        if(f!=null){var sourceLabel=Ui.Text(f.Source,11,.7);sourceLabel.MaxWidth=140;sourceLabel.TextWrapping=TextWrapping.NoWrap;sourceLabel.TextTrimming=TextTrimming.CharacterEllipsis;
-            var sources=new Button{Content=sourceLabel,Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),Padding=new Thickness(0),MinHeight=18,VerticalAlignment=VerticalAlignment.Center};ToolTipService.SetToolTip(sources,"数据来源 · "+f.Source);Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sources,"数据来源 · "+f.Source);Ui.SoftAccentHover(sources);
-            sources.Click+=(_,_)=>{var details=Ui.Stack(8);details.Children.Add(Ui.Text(f.Source,16));foreach(var note in (f.Attributions??[]).Concat(f.ProviderNote??[]))details.Children.Add(Ui.Text(note,12,.8));new Flyout{Content=new ScrollViewer{Content=details,Width=300,MaxHeight=260,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled}}.ShowAt(sources);};Grid.SetColumn(sources,1);metadata.Children.Add(sources);
-            var separator=Ui.Text("·",11,.7);separator.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(separator,2);metadata.Children.Add(separator);}
-        _status=Ui.Text(WeatherHeaderText.Status(app.WeatherStatus),11,.7);_status.MaxWidth=288;_status.TextWrapping=TextWrapping.NoWrap;_status.TextTrimming=TextTrimming.CharacterEllipsis;_status.VerticalAlignment=VerticalAlignment.Center;ToolTipService.SetToolTip(_status,app.WeatherStatus);Grid.SetColumn(_status,3);metadata.Children.Add(_status);header.Children.Add(metadata);_content.Children.Add(header);
-        if(!string.IsNullOrEmpty(app.LocationStatus))_content.Children.Add(Ui.Text(app.LocationStatus,12,.75));
-        _content.Children.Add(_searchReveal);if(app.Prefs.City==null)_searchReveal.SetExpanded(true,false);
-        if(app.Prefs.City==null){var welcome=Ui.Stack(14);welcome.Margin=new Thickness(8,44,8,44);var icon=Ui.Icon("\uE706",58);icon.Foreground=Ui.Brush(ColorHelper.FromArgb(255,224,169,43));welcome.Children.Add(icon);welcome.Children.Add(Ui.Text("抬眼看天气",28));welcome.Children.Add(Ui.Text("添加常用城市，温度就会留在任务栏。\n点开后查看逐时预报、风速与空气质量。",15,.7));_content.Children.Add(welcome);return;}
-        if(f==null){_content.Children.Add(new ProgressRing{IsActive=app.WeatherStatus.Contains("正在更新"),Width=36,Height=36,Margin=new Thickness(0,36,0,36)});return;}
-        if((DateTime.Now-f.Updated).TotalHours>2)_content.Children.Add(new InfoBar{IsOpen=true,Severity=InfoBarSeverity.Warning,Title="天气数据已过期",Message="当前显示上次保存的天气，请刷新。",IsClosable=false});
+        if(f!=null)
+        {
+            var sourceLabel=Ui.Text(f.Source,11,.7);
+            sourceLabel.MaxWidth=140;sourceLabel.TextWrapping=TextWrapping.NoWrap;sourceLabel.TextTrimming=TextTrimming.CharacterEllipsis;
+            sourceLabel.VerticalAlignment=VerticalAlignment.Center;
+            var notes=(f.Attributions??[]).Concat(f.ProviderNote??[]).Where(note=>!string.IsNullOrWhiteSpace(note)).ToArray();
+            FrameworkElement source=sourceLabel;
+            if(notes.Length>0)
+            {
+                var sources=new Button{Content=sourceLabel,Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),
+                    Padding=new Thickness(0),MinHeight=18,VerticalAlignment=VerticalAlignment.Center};
+                ToolTipService.SetToolTip(sources,"数据来源 · "+f.Source);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(sources,"数据来源 · "+f.Source);
+                Ui.SoftAccentHover(sources);
+                sources.Click+=(_,_)=>{
+                    var details=Ui.Stack(8);details.Children.Add(Ui.Text(f.Source,16));
+                    foreach(var note in notes)details.Children.Add(Ui.Text(note,12,.8));
+                    var flyout=new Flyout{Content=new ScrollViewer{Content=details,Width=300,MaxHeight=260,
+                        HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled}};
+                    TrackInfoFlyout(flyout);
+                    flyout.ShowAt(sources);
+                };
+                source=sources;
+            }
+            Grid.SetColumn(source,1);metadata.Children.Add(source);
+            var separator=Ui.Text("·",11,.7);separator.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(separator,2);metadata.Children.Add(separator);
+        }
+        _status=Ui.Text(WeatherHeaderText.Status(app.WeatherStatus),11,.7);_status.MaxWidth=288;_status.TextWrapping=TextWrapping.NoWrap;_status.TextTrimming=TextTrimming.CharacterEllipsis;_status.VerticalAlignment=VerticalAlignment.Center;ToolTipService.SetToolTip(_status,app.WeatherStatus);Grid.SetColumn(_status,3);metadata.Children.Add(_status);header.Children.Add(metadata);
+        if(!string.IsNullOrEmpty(app.LocationStatus))header.Children.Add(Ui.Text(app.LocationStatus,12,.75));
+        header.Children.Add(_searchReveal);
+        if(app.Prefs.City==null)_searchReveal.SetExpanded(true,false);
+        if(_showCenter)
+        {
+            _weatherLight.Visibility=Visibility.Collapsed;
+            RefreshCenter();_=LoadDetails();
+            return;
+        }
+        _tenDayEntry=null;
+        _overviewReadings.Child=null;
+        _overviewReadings.Visibility=Visibility.Collapsed;
+        _currentWeather=null;_weatherLight.Visibility=Visibility.Collapsed;_content.Children.Clear();
+        if(app.Prefs.City==null)
+        {
+            AddStatus("先选一个城市","搜索城市或点定位，查看当地天气。",loading:false,showRetry:false);
+            return;
+        }
+        if(f==null)
+        {
+            var loading=app.WeatherStatus.Contains("正在更新");
+            AddStatus(loading?"正在更新天气":"暂时无法获取天气",loading?app.Prefs.City.Name:"检查网络后可以手动重试。",loading,!loading);
+            return;
+        }
+        var forecastNow=DateTimeOffset.UtcNow;
+        var zone=WeatherClock.CityZone(f,app.Prefs.City);
+        var days=WeatherClock.UpcomingDays(f,app.Prefs.City,forecastNow,5);
+        var today=WeatherClock.Today(forecastNow,zone);
+        var refreshFailed=app.WeatherStatus.StartsWith("更新失败",StringComparison.Ordinal);
+        var isStale=(forecastNow-(f.ObservedAt??new DateTimeOffset(f.Updated))).TotalHours>2;
+        if(refreshFailed||isStale)
+        {
+            var title=refreshFailed?"暂时无法更新天气":"实况已过期";
+            var banner=new InfoBar{IsOpen=true,Severity=InfoBarSeverity.Warning,Title=title,
+                Message=$"仍在显示 {WeatherClock.Local(f.ObservedAt??new DateTimeOffset(f.Updated),zone):M/d HH:mm} 保存的天气。",IsClosable=false};
+            var action=new Button{Content="重试",IsEnabled=!app.WeatherStatus.Contains("正在更新")};
+            action.Click+=async(_,_)=>await app.RefreshWeather();
+            banner.ActionButton=action;
+            _content.Children.Add(banner);
+        }
         // The compact city header no longer needs the previous double section gap.
-        var current=new Grid{ColumnSpacing=12,Margin=new Thickness(0,-8,0,0)};
+        var current=new Grid{ColumnSpacing=12,Margin=new Thickness(0,-4,0,0)};
         current.ColumnDefinitions.Add(new(){Width=new GridLength(68)});current.ColumnDefinitions.Add(new(){Width=GridLength.Auto});current.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         _currentWeather=current;current.Loaded+=(_,_)=>PositionLight();current.SizeChanged+=(_,_)=>PositionLight();_atmosphere.Update(f.Code,f.IsDay,app.Prefs.Animations);
-        current.Children.Add(new WeatherGlyph(f.Code,f.IsDay,68){VerticalAlignment=VerticalAlignment.Center,RenderTransform=new TranslateTransform{Y=-3}});
-        var temperature=Ui.Text(app.Temperature(f.Temperature)+(app.Prefs.Fahrenheit?"F":"C"),52);temperature.TextWrapping=TextWrapping.NoWrap;Grid.SetColumn(temperature,1);current.Children.Add(temperature);
-        var info=Ui.Stack(6);info.VerticalAlignment=VerticalAlignment.Center;
-        var condition=new Grid{ColumnSpacing=0,HorizontalAlignment=HorizontalAlignment.Left};condition.ColumnDefinitions.Add(new(){Width=GridLength.Auto});var conditionName=Ui.Text(f.ConditionText??WeatherNames.Describe(f.Code),18);conditionName.Margin=new Thickness(0,0,5,0);condition.Children.Add(conditionName);
+        current.Children.Add(new WeatherGlyph(f.Code,f.IsDay,68){VerticalAlignment=VerticalAlignment.Center,RenderTransform=new TranslateTransform{Y=-2}});
+        var temperature=Ui.Tabular(Ui.Text(app.Temperature(f.Temperature)+(app.Prefs.Fahrenheit?"F":"C"),52));temperature.FontWeight=Microsoft.UI.Text.FontWeights.Light;temperature.TextWrapping=TextWrapping.NoWrap;Grid.SetColumn(temperature,1);current.Children.Add(temperature);
+        var info=Ui.Stack(5);info.VerticalAlignment=VerticalAlignment.Center;
         var alerts=WeatherAlerts.Current(f.Alerts,DateTimeOffset.UtcNow);
         if(Environment.GetCommandLineArgs().Contains("--inspect-weather-alerts")){
             var now=DateTimeOffset.UtcNow;alerts=WeatherAlerts.Current(new[]{new WeatherAlert("preview-rain","暴雨","orange","界面测试：暴雨橙色预警","这条数据只用于检查预警浮窗的排布，不是当前城市的实况预警。","测试防御指引区域。","界面测试 · 非实况预警","测试地区",now.AddMinutes(-10),now.AddMinutes(-10),now.AddHours(2)),new WeatherAlert("preview-wind","大风","blue","界面测试：大风蓝色预警","测试多条预警的排序与阅读。","","界面测试 · 非实况预警","测试地区",now.AddMinutes(-5),now.AddMinutes(-5),now.AddHours(1))},now);
         }
-        var visibleAlerts=alerts.Select((a,i)=>(Alert:a,Index:i)).DistinctBy(x=>(x.Alert.Event,x.Alert.Level)).Take(2).ToArray();
-        for(var i=0;i<visibleAlerts.Length;i++){condition.ColumnDefinitions.Add(new(){Width=GridLength.Auto});var badge=WeatherAlertBadge.Create(alerts,visibleAlerts[i].Index,i==visibleAlerts.Length-1?Math.Max(0,alerts.Count-visibleAlerts.Length):0);badge.HorizontalAlignment=HorizontalAlignment.Left;if(i>0)badge.Margin=new Thickness(3,0,0,0);Grid.SetColumn(badge,i+1);condition.Children.Add(badge);}info.Children.Add(condition);
-        if(f.Days.Count>0)info.Children.Add(Ui.Text($"最低 {app.Temperature(f.Days[0].Min)}  最高 {app.Temperature(f.Days[0].Max)} · 体感 {app.Temperature(f.FeelsLike)}",12,.8));
+        var displayAlerts=alerts.DistinctBy(a=>(a.Event,a.Level)).ToArray();
+        var visibleCount=Math.Min(2,displayAlerts.Length);
+        var condition=new Grid{ColumnSpacing=6};
+        condition.ColumnDefinitions.Add(new(){Width=visibleCount==0?new GridLength(1,GridUnitType.Star):GridLength.Auto});
+        condition.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        var conditionName=Ui.Text(f.ConditionText??WeatherNames.Describe(f.Code),17);
+        conditionName.FontWeight=Microsoft.UI.Text.FontWeights.Medium;
+        if(visibleCount>0)conditionName.MaxWidth=96;
+        conditionName.TextWrapping=TextWrapping.NoWrap;
+        conditionName.TextTrimming=TextTrimming.CharacterEllipsis;condition.Children.Add(conditionName);
+        if(visibleCount>0)
+        {
+            var badges=Ui.Row(4);
+            for(var i=0;i<visibleCount;i++)
+            {
+                var badge=WeatherAlertBadge.Create(alerts,displayAlerts[i].Id,i==visibleCount-1?displayAlerts.Length-visibleCount:0,TrackInfoFlyout);
+                badge.HorizontalAlignment=HorizontalAlignment.Left;
+                badges.Children.Add(badge);
+            }
+            Grid.SetColumn(badges,1);
+            condition.Children.Add(badges);
+        }
+        info.Children.Add(condition);
+        if(days.FirstOrDefault(d=>d.Date.Date==today) is {} todayForecast)
+        {
+            var rangeLine=Ui.Tabular(Ui.Text($"最低 {app.Temperature(todayForecast.Min)}  最高 {app.Temperature(todayForecast.Max)} · 体感 {app.Temperature(f.FeelsLike)}",12,.78));
+            rangeLine.TextWrapping=TextWrapping.NoWrap;rangeLine.TextTrimming=TextTrimming.CharacterEllipsis;
+            info.Children.Add(rangeLine);
+        }
         Grid.SetColumn(info,2);current.Children.Add(info);_content.Children.Add(current);
         _content.Children.Add(new RainPreview(Precipitation.NextHour(f.ShortTermPrecipitation,DateTimeOffset.UtcNow)));
-        var hourly=Ui.Stack(5);var ht=Ui.Text("未来 24 小时",16);ht.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;hourly.Children.Add(ht);hourly.Children.Add(new HourlyForecastView(f.Hours));_content.Children.Add(Section(hourly));
-        var daily=Ui.Stack(4);var dt=Ui.Text($"{f.Days.Count} 天天气预报",16);dt.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var dayHeader=new Grid();dayHeader.Children.Add(dt);daily.Children.Add(dayHeader);var extraDays=Ui.Stack(6);var reveal=_dailyReveal=new AnimatedReveal(extraDays);reveal.LayoutFrame+=ResizeContent;
-        var min=f.Days.Count>0?f.Days.Min(d=>d.Min):0;var max=f.Days.Count>0?f.Days.Max(d=>d.Max):1;
-        foreach(var d in f.Days){var row=new Grid{ColumnSpacing=10,MinHeight=28};foreach(var width in new[]{112d,32d,58d,1d,36d})row.ColumnDefinitions.Add(new(){Width=width==1?new GridLength(1,GridUnitType.Star):new GridLength(width)});
-            var date=Ui.Row(0);var day=Ui.Text(d.Date==f.Days[0].Date?"今天":d.Date==f.Days[0].Date.AddDays(1)?"明天":d.Date.ToString("ddd",new System.Globalization.CultureInfo("zh-CN")),14);day.TextWrapping=TextWrapping.NoWrap;date.Children.Add(day);var calendar=Ui.Text(" "+d.Date.ToString("M/d",System.Globalization.CultureInfo.InvariantCulture),11,.65);calendar.TextWrapping=TextWrapping.NoWrap;date.Children.Add(calendar);row.Children.Add(date);var ic=new WeatherGlyph(d.Code,true,24){HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(ic,1);row.Children.Add(ic);var lo=Ui.Text(app.Temperature(d.Min),14,.65);lo.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(lo,2);row.Children.Add(lo);
-            var range=new Grid{Height=5,VerticalAlignment=VerticalAlignment.Center,Background=Ui.Brush(ColorHelper.FromArgb(28,125,125,125)),CornerRadius=new CornerRadius(3)};var span=Math.Max(1,max-min);range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,d.Min-min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.1,d.Max-d.Min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,max-d.Max),GridUnitType.Star)});var fill=new Border{CornerRadius=new CornerRadius(3),Background=TemperaturePalette.Range((d.Min-min)/span,(d.Max-min)/span)};Grid.SetColumn(fill,1);range.Children.Add(fill);Grid.SetColumn(range,3);row.Children.Add(range);var hi=Ui.Text(app.Temperature(d.Max),14);Grid.SetColumn(hi,4);row.Children.Add(hi);if(daily.Children.Count<=4)daily.Children.Add(row);else extraDays.Children.Add(row);}
-        if(extraDays.Children.Count>0){var expand=new Button{Content=expanded?"收起":"展开",FontSize=12,Padding=new Thickness(8,2,8,2),MinHeight=24,Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),HorizontalAlignment=HorizontalAlignment.Right};expand.Click+=(_,_)=>{var show=!reveal.Expanded;reveal.SetExpanded(show,app.Prefs.Animations);expand.Content=show?"收起":"展开";};dayHeader.Children.Add(expand);daily.Children.Add(reveal);reveal.SetExpanded(expanded,false);}
+        var hourly=Ui.Stack(5);var ht=Ui.Text("未来 24 小时",15);ht.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;hourly.Children.Add(ht);
+        var future=WeatherClock.FutureHours(f,zone?.Id,forecastNow);
+        var observations=WeatherClock.IsFreshObservation(f,forecastNow)?
+            future.Prepend(new HourForecast(WeatherClock.Local(forecastNow,zone),f.Temperature,f.Code,null,f.IsDay,IsObservation:true)).ToArray():future;
+        hourly.Children.Add(observations.Length==0?Ui.Text("暂时没有未来 24 小时的预报",12,.75):new HourlyForecastView(observations));_content.Children.Add(Section(hourly));
+        var daily=Ui.Stack(4);
+        var dt=Ui.Text(days.Count>0?$"{days.Count} 天天气预报":"逐日预报",15);
+        dt.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;dt.VerticalAlignment=VerticalAlignment.Center;
+        var dayHeader=new Grid{ColumnSpacing=8};
+        dayHeader.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        dayHeader.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        dayHeader.Children.Add(dt);daily.Children.Add(dayHeader);
+        if(days.Count>0)
+        {
+            _tenDayEntry=new Button{Content="十日详报 ›",FontSize=12,Padding=new Thickness(6,2,6,2),MinHeight=24,
+                CornerRadius=new CornerRadius(8),Background=Ui.Brush(Colors.Transparent),BorderThickness=new Thickness(0),
+                HorizontalAlignment=HorizontalAlignment.Right,Opacity=.78};
+            Ui.SoftAccentHover(_tenDayEntry);_tenDayEntry.Click+=(_,_)=>SetCenter(true,2);
+            Grid.SetColumn(_tenDayEntry,1);
+            dayHeader.Children.Add(_tenDayEntry);
+        }
+        else daily.Children.Add(Ui.Text("暂时没有未来日期的预报",12,.75));
+        var min=days.Count>0?days.Min(d=>d.Min):0;var max=days.Count>0?days.Max(d=>d.Max):1;
+        foreach(var d in days){var row=new Grid{ColumnSpacing=8,MinHeight=28};
+            row.ColumnDefinitions.Add(new(){Width=new GridLength(2,GridUnitType.Star),MinWidth=68,MaxWidth=112});
+            row.ColumnDefinitions.Add(new(){Width=new GridLength(30)});
+            row.ColumnDefinitions.Add(new(){Width=new GridLength(36)});
+            row.ColumnDefinitions.Add(new(){Width=new GridLength(3,GridUnitType.Star)});
+            row.ColumnDefinitions.Add(new(){Width=new GridLength(36)});
+            var date=Ui.Row(0);var day=Ui.Text(WeatherClock.DayLabel(d.Date,today),13.5);day.TextWrapping=TextWrapping.NoWrap;date.Children.Add(day);var calendar=Ui.Tabular(Ui.Text(" "+d.Date.ToString("M/d",System.Globalization.CultureInfo.InvariantCulture),11,.65));calendar.TextWrapping=TextWrapping.NoWrap;date.Children.Add(calendar);row.Children.Add(date);var ic=new WeatherGlyph(d.Code,true,24){HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(ic,1);row.Children.Add(ic);var lo=Ui.Tabular(Ui.Text(app.Temperature(d.Min),13.5,.65));lo.TextWrapping=TextWrapping.NoWrap;lo.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(lo,2);row.Children.Add(lo);
+            var range=new Grid{Height=5,VerticalAlignment=VerticalAlignment.Center,Background=Ui.Brush(ColorHelper.FromArgb(28,125,125,125)),CornerRadius=new CornerRadius(3)};var span=Math.Max(1,max-min);range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,d.Min-min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.1,d.Max-d.Min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,max-d.Max),GridUnitType.Star)});var fill=new Border{CornerRadius=new CornerRadius(3),Background=TemperaturePalette.Range((d.Min-min)/span,(d.Max-min)/span)};Grid.SetColumn(fill,1);range.Children.Add(fill);Grid.SetColumn(range,3);row.Children.Add(range);var hi=Ui.Tabular(Ui.Text(app.Temperature(d.Max),13.5));hi.TextWrapping=TextWrapping.NoWrap;hi.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(hi,4);row.Children.Add(hi);daily.Children.Add(row);}
         _content.Children.Add(Section(daily));
-        var summary=new Grid{ColumnSpacing=12,Margin=new Thickness(0,4,0,2)};for(var i=0;i<5;i++)summary.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        var humidity=Summary("湿度 · 相对",$"{f.Humidity:0}%",2);summary.Children.Add(humidity);
-        var wind=Summary($"风速 · {(app.Prefs.WindMetersPerSecond?"m/s":"km/h")}",$"{(app.Prefs.WindMetersPerSecond?f.Wind/3.6:f.Wind):0.#}",0,Direction(f.WindDirection));Grid.SetColumn(wind,1);summary.Children.Add(wind);
-        var air=Summary($"空气 · {f.AqiStandard}",f.Aqi?.ToString("0")??"—",1);Grid.SetColumn(air,2);summary.Children.Add(air);
-        var pressure=Summary("气压 · hPa",f.PressureHpa?.ToString("0")??"—",3);ToolTipService.SetToolTip(pressure,"海平面气压");Grid.SetColumn(pressure,3);summary.Children.Add(pressure);
-        var ultraviolet=Summary("紫外线 · UVI",f.UvIndex?.ToString("0.#")??"—",4);Grid.SetColumn(ultraviolet,4);summary.Children.Add(ultraviolet);_content.Children.Add(Section(summary));
+
+        var humidityNote=f.Humidity switch{<35=>"干燥",<=70=>"适度",_=>"潮湿"};
+        var humidity=Summary("湿度 · 相对",$"{f.Humidity:0}%",2,humidityNote);
+        var windValue=WindUnits.Value(f.Wind,app.Prefs.WindMetersPerSecond,app.Prefs.WindBeaufort);
+        var wind=Summary($"风速 · {WindUnits.Label(app.Prefs.WindMetersPerSecond,app.Prefs.WindBeaufort)}",
+            windValue?.ToString("0.#")??"—",0,windValue.HasValue?WindUnits.Direction(f.WindDirection):null);
+        var airShort=f.AqiCategory is {Length:>0} cat?(cat.Length>2?cat[..2]:cat):null;
+        var air=Summary($"空气 · {f.AqiStandard}",f.Aqi?.ToString("0")??"—",1,airShort);
+        ToolTipService.SetToolTip(air,WeatherAir.Caption(f));
+        var uvNote=f.UvIndex is {} uv&&double.IsFinite(uv)&&uv>=0
+            ?uv switch{<3=>"弱",<6=>"中等",<8=>"强",<11=>"很强",_=>"极强"}
+            :null;
+        var ultraviolet=Summary("紫外线 · UVI",uvNote!=null?f.UvIndex?.ToString("0.#")??"—":"—",4,uvNote);
+        ToolTipService.SetToolTip(ultraviolet,uvNote??"暂无数据");
+
+        // Reserve the last column under the stationary toggle so it does not cover the readings.
+        var bottomBar=new Grid{ColumnSpacing=6,Margin=new Thickness(0,4,0,CenterToggleBottom),MinHeight=CenterToggleHeight};
+        for(var i=0;i<4;i++)bottomBar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        bottomBar.ColumnDefinitions.Add(new(){Width=new GridLength(CenterToggleWidth)});
+        bottomBar.Children.Add(humidity);
+        Grid.SetColumn(wind,1);bottomBar.Children.Add(wind);
+        Grid.SetColumn(air,2);bottomBar.Children.Add(air);
+        Grid.SetColumn(ultraviolet,3);bottomBar.Children.Add(ultraviolet);
+        _overviewReadings.Child=Section(bottomBar);
+        _overviewReadings.Visibility=Visibility.Visible;
+    }
+
+    private void UpdateCenterToggle(bool animateFace=false,bool forceSyncFace=false)
+    {
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_centerToggle,_showCenter?"返回天气总览":"打开气象详情");
+        _dataToggleIcon.Foreground=_dataToggleText.Foreground=_entryInk;
+        var dark=Root.ActualTheme==ElementTheme.Dark;
+        _backToggleIcon.Foreground=_backToggleText.Foreground=Ui.Brush(dark
+            ?ColorHelper.FromArgb(255,244,246,253):ColorHelper.FromArgb(255,28,34,47));
+
+        if(!_showCenter)
+        {
+            _centerTogglePlate.Background=_centerToggleHovered?_entryHover:_entryFill;
+            _centerTogglePlate.BorderBrush=_centerToggleHovered?_entryHoverBorder:_entryBorder;
+        }
+        else
+        {
+            var fill=dark?ColorHelper.FromArgb(140,36,42,56):ColorHelper.FromArgb(145,248,250,254);
+            if(_centerToggleHovered)fill=dark?ColorHelper.FromArgb(242,46,54,72):ColorHelper.FromArgb(246,236,243,254);
+            _centerTogglePlate.Background=Ui.Brush(fill);
+            _centerTogglePlate.BorderBrush=Ui.Brush(dark
+                ?ColorHelper.FromArgb(_centerToggleHovered?(byte)88:(byte)54,255,255,255)
+                :ColorHelper.FromArgb(_centerToggleHovered?(byte)56:(byte)36,0,0,0));
+        }
+
+        var stateChanged=_toggleFaceShownCenter!=_showCenter;
+        _toggleFaceShownCenter=_showCenter;
+        if(!stateChanged&&!forceSyncFace)return;
+        var doAnimate=animateFace&&stateChanged&&IsOpen&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled;
+        AnimateToggleFace(_dataToggleFace,visible:!_showCenter,slideOutLeft:_showCenter,animate:doAnimate);
+        AnimateToggleFace(_backToggleFace,visible:_showCenter,slideOutLeft:_showCenter,animate:doAnimate);
+    }
+
+    private static void AnimateToggleFace(FrameworkElement face,bool visible,bool slideOutLeft,bool animate)
+    {
+        ElementCompositionPreview.SetIsTranslationEnabled(face,true);
+        var visual=ElementCompositionPreview.GetElementVisual(face);
+        var center=new Vector3((float)(face.ActualWidth>0?face.ActualWidth/2:CenterToggleWidth/2),
+            (float)(face.ActualHeight>0?face.ActualHeight/2:CenterToggleHeight/2),0);
+        visual.CenterPoint=center;
+        if(!animate)
+        {
+            visual.StopAnimation("Opacity");
+            visual.StopAnimation("Scale");
+            visual.StopAnimation("Translation");
+            visual.Opacity=visible?1f:0f;
+            visual.Scale=visible?Vector3.One:new Vector3(.82f,.82f,1f);
+            visual.Properties.InsertVector3("Translation",Vector3.Zero);
+            return;
+        }
+        var compositor=visual.Compositor;
+        var ease=compositor.CreateCubicBezierEasingFunction(new Vector2(.22f,1f),new Vector2(.36f,1f));
+        var duration=TimeSpan.FromMilliseconds(visible?240:200);
+        var shiftOut=slideOutLeft?-7f:7f;
+        var shiftIn=slideOutLeft?7f:-7f;
+
+        var fade=compositor.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(1,visible?1f:0f,ease);
+        fade.Duration=duration;
+        visual.StartAnimation("Opacity",fade);
+
+        var scale=compositor.CreateVector3KeyFrameAnimation();
+        if(visible)scale.InsertKeyFrame(0,new Vector3(.80f,.80f,1f));
+        scale.InsertKeyFrame(1,visible?Vector3.One:new Vector3(.80f,.80f,1f),ease);
+        scale.Duration=duration;
+        visual.StartAnimation("Scale",scale);
+
+        var shift=compositor.CreateVector3KeyFrameAnimation();
+        if(visible)shift.InsertKeyFrame(0,new Vector3(shiftIn,0,0));
+        shift.InsertKeyFrame(1,visible?Vector3.Zero:new Vector3(shiftOut,0,0),ease);
+        shift.Duration=duration;
+        visual.StartAnimation("Translation",shift);
+    }
+
+    private void AddStatus(string title,string message,bool loading,bool showRetry)
+    {
+        var panel=Ui.Stack(8);
+        panel.Margin=new Thickness(12,27,12,40);
+        var heading=Ui.Text(title,20);
+        heading.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        panel.Children.Add(heading);
+        panel.Children.Add(Ui.Text(message,13,.8));
+        if(loading)
+            panel.Children.Add(new ProgressRing{IsActive=true,Width=26,Height=26,HorizontalAlignment=HorizontalAlignment.Left});
+        if(showRetry)
+        {
+            var retry=new Button{Content="重试",Margin=new Thickness(0,4,0,0)};
+            Ui.SoftAccentHover(retry);
+            retry.Click+=async(_,_)=>await App.Instance.RefreshWeather();
+            panel.Children.Add(retry);
+        }
+        _content.Children.Add(panel);
     }
     internal double PreferredHeight()
     {
-        if(_renderPending&&!IsRevealing){_renderPending=false;RenderCore();}
-        _content.Measure(new Size(436,double.PositiveInfinity));
-        return _content.DesiredSize.Height+34;
+        FlushRender(resize:false);
+        // Keep the anchored window at its overview size while inside center view unless search expands.
+        if(_showCenter&&!_searchReveal.Expanded&&!_searchReveal.Animating&&_sharedPageHeight is {} sharedHeight)return sharedHeight;
+        var width=PreferredWidth-44;
+        _header.Measure(new Size(width,double.PositiveInfinity));
+        _content.Measure(new Size(width,double.PositiveInfinity));
+        _overviewReadings.Measure(new Size(width,double.PositiveInfinity));
+        var height=_header.DesiredSize.Height+_content.DesiredSize.Height+_overviewReadings.DesiredSize.Height+37;
+        var app=App.Instance;
+        if(app.Prefs.City!=null&&app.Forecast==null&&app.WeatherStatus.Contains("正在更新"))
+            height=Math.Max(height,_lastOrdinaryHeight);
+        if(!_showCenter&&!_searchReveal.Expanded&&!_searchReveal.Animating)
+        {
+            if(app.Forecast!=null)_lastOrdinaryHeight=height;
+            _overviewPlacementHeight=height;
+        }
+        return height;
     }
-    internal bool IsRevealing=>_dailyReveal?.Animating==true||_searchReveal.Animating;
+    internal bool IsRevealing=>_searchReveal.Animating;
     private void ResizeContent()
     {
         if(_rendering)return;
-        if(IsOpen)App.Instance.PositionFlyout(this,480,PreferredHeight());
+        if(IsOpen)App.Instance.PositionFlyout(this,PreferredWidth,PreferredHeight());
     }
+    private void ResetPageStage()
+    {
+        ++_pageSlideRevision;
+        _pageBatch?.Dispose();_pageBatch=null;
+        _pageSliding=false;
+        static void ClearVisual(UIElement el)
+        {
+            ElementCompositionPreview.SetIsTranslationEnabled(el,true);
+            var v=ElementCompositionPreview.GetElementVisual(el);
+            v.StopAnimation("Translation");
+            v.StopAnimation("Opacity");
+            v.Properties.InsertVector3("Translation",Vector3.Zero);
+            v.Opacity=1;
+            el.IsHitTestVisible=true;
+        }
+        ClearVisual(_overview);
+        ClearVisual(_center);
+        _overview.Visibility=_showCenter?Visibility.Collapsed:Visibility.Visible;
+        _center.Visibility=_showCenter?Visibility.Visible:Visibility.Collapsed;
+        UpdateCenterToggle(animateFace:false,forceSyncFace:true);
+    }
+
+    private void SetCenter(bool show,int section=0)
+    {
+        try{SetCenterCore(show,section);}
+        catch(Exception ex){App.Log("weather-page",ex);ResetPageStage();}
+    }
+
+    private void SetCenterCore(bool show,int section)
+    {
+        if(_showCenter==show)return;
+        if(show&&App.Instance.Prefs.City==null)return;
+        if(show)
+        {
+            _sharedPageHeight??=_overviewPlacementHeight>0?_overviewPlacementHeight:PreferredHeight();
+            _overviewOffset=_normalPage.VerticalOffset;
+            _entrySection=section;
+        }
+        else
+        {
+            _detailRequest?.Cancel();
+            _detailError=null;
+            _detailErrorWeather=null;
+            _sharedPageHeight=null;
+            _center.StopAnimations();
+        }
+        _showCenter=show;
+        var revision=VisibilityRevision;
+        var animate=IsOpen&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled;
+        var wasSliding=_pageSliding;
+        var slideRevision=++_pageSlideRevision;
+        _pageBatch?.Dispose();_pageBatch=null;
+
+        _atmosphere.SetActive(IsOpen&&!show);
+        _renderPending=false;
+        UpdateCenterToggle(animateFace:animate);
+
+        if(!animate)
+        {
+            _pageSliding=false;
+            _center.Visibility=show?Visibility.Visible:Visibility.Collapsed;
+            _overview.Visibility=show?Visibility.Collapsed:Visibility.Visible;
+            ResetPageStage();
+            RenderCore(resize:false);
+            if(show)_center.Jump(section);
+            if(!IsOpen)return;
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+            {
+                if(VisibilityRevision!=revision||!IsOpen||_showCenter!=show)return;
+                if(show)_center.FocusSection(section);
+                else
+                {
+                    _normalPage.ChangeView(null,Math.Min(_overviewOffset,_normalPage.ScrollableHeight),null,true);
+                    (_entrySection==2?_tenDayEntry:_centerToggle)?.Focus(FocusState.Programmatic);
+                }
+            });
+            return;
+        }
+
+        // Keep both pages visible during the horizontal pull so neither flashes blank.
+        var outgoing=show?(UIElement)_overview:_center;
+        var incoming=show?(UIElement)_center:_overview;
+        _overview.Visibility=Visibility.Visible;
+        _center.Visibility=Visibility.Visible;
+        outgoing.IsHitTestVisible=false;
+        incoming.IsHitTestVisible=true;
+
+        RenderCore(resize:false);
+        if(_showCenter!=show)return;
+        if(show)_center.Jump(section,instant:true);
+        else _normalPage.ChangeView(null,Math.Min(_overviewOffset,_normalPage.ScrollableHeight),null,true);
+
+        var distance=(float)Math.Max(220,_pageStage.ActualWidth>1?_pageStage.ActualWidth:PreferredWidth-44);
+        var outEnd=show?-distance:distance;
+        var inStart=show?distance:-distance;
+
+        ElementCompositionPreview.SetIsTranslationEnabled(outgoing,true);
+        ElementCompositionPreview.SetIsTranslationEnabled(incoming,true);
+        var outVisual=ElementCompositionPreview.GetElementVisual(outgoing);
+        var inVisual=ElementCompositionPreview.GetElementVisual(incoming);
+        var compositor=inVisual.Compositor;
+        var ease=compositor.CreateCubicBezierEasingFunction(new Vector2(.22f,1f),new Vector2(.36f,1f));
+        var duration=TimeSpan.FromMilliseconds(270);
+
+        if(!wasSliding)
+        {
+            outVisual.StopAnimation("Translation");
+            outVisual.StopAnimation("Opacity");
+            outVisual.Properties.InsertVector3("Translation",Vector3.Zero);
+            outVisual.Opacity=1f;
+
+            inVisual.StopAnimation("Translation");
+            inVisual.StopAnimation("Opacity");
+            inVisual.Properties.InsertVector3("Translation",new Vector3(inStart,0,0));
+            inVisual.Opacity=.38f;
+        }
+
+        _pageSliding=true;
+        var batch=_pageBatch=compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+
+        var outSlide=compositor.CreateVector3KeyFrameAnimation();
+        outSlide.InsertKeyFrame(1,new Vector3(outEnd,0,0),ease);
+        outSlide.Duration=duration;
+        outVisual.StartAnimation("Translation",outSlide);
+
+        var outFade=compositor.CreateScalarKeyFrameAnimation();
+        outFade.InsertKeyFrame(1,.22f,ease);
+        outFade.Duration=duration;
+        outVisual.StartAnimation("Opacity",outFade);
+
+        var inSlide=compositor.CreateVector3KeyFrameAnimation();
+        inSlide.InsertKeyFrame(1,Vector3.Zero,ease);
+        inSlide.Duration=duration;
+        inVisual.StartAnimation("Translation",inSlide);
+
+        var inFade=compositor.CreateScalarKeyFrameAnimation();
+        inFade.InsertKeyFrame(1,1f,ease);
+        inFade.Duration=duration;
+        inVisual.StartAnimation("Opacity",inFade);
+
+        batch.Completed+=(_,_)=>
+        {
+            if(slideRevision==_pageSlideRevision)ResetPageStage();
+        };
+        batch.End();
+        _=FinishPageSlideAfterDeadline(slideRevision);
+
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+        {
+            if(VisibilityRevision!=revision||!IsOpen||_showCenter!=show)return;
+            if(show)_center.FocusSection(section);
+            else
+            {
+                _normalPage.ChangeView(null,Math.Min(_overviewOffset,_normalPage.ScrollableHeight),null,true);
+                (_entrySection==2?_tenDayEntry:_centerToggle)?.Focus(FocusState.Programmatic);
+            }
+        });
+    }
+    private async Task FinishPageSlideAfterDeadline(long revision)
+    {
+        await Task.Delay(670);
+        if(revision==_pageSlideRevision&&_pageSliding)ResetPageStage();
+    }
+    private WeatherRequestIdentity? CenterIdentity()
+    {
+        var app=App.Instance;
+        return app.Prefs.City is {} city?app.WeatherIdentity(city):null;
+    }
+    private void RefreshCenter()
+    {
+        var app=App.Instance;
+        var identity=CenterIdentity();
+        if(_detailRequestIdentity!=identity)_detailRequest?.Cancel();
+        if(_detailRequestIdentity!=identity||_detailErrorWeather!=app.Forecast?.Updated)
+        {
+            _detailError=null;_detailErrorWeather=null;
+        }
+        var details=app.Forecast?.Source=="和风天气"&&_detailCache is {} cached&&cached.Identity==identity?cached.Data:null;
+        var status=_detailRequestIdentity==identity?_detailError:null;
+        if(status==null&&app.Forecast==null&&app.WeatherStatus.Contains("正在更新"))status="正在加载天气数据…";
+        if(status==null&&_detailRequest is {IsCancellationRequested:false})status="正在加载空气预报与生活指数…";
+        if(status==null&&app.Forecast!=null&&(identity?.ProxyUrl==null||app.Forecast.Source!="和风天气"))status="当前天气来源不提供生活指数与空气预报。";
+        _center.Refresh(app.Prefs.City,app.Forecast,details,status,status!=null&&status==_detailError);
+    }
+    private async Task LoadDetails(bool force=false)
+    {
+        var app=App.Instance;
+        if(!_showCenter||!IsOpen||app.Exiting||app.Prefs.City is not {} city||app.Forecast?.Source!="和风天气"||
+            CenterIdentity() is not {} identity||identity.ProxyUrl is not {} proxy)return;
+        var now=DateTimeOffset.UtcNow;
+        if(!force&&_detailCache is {} cached&&cached.Identity==identity&&now-cached.Loaded<TimeSpan.FromMinutes(30))return;
+        if(_detailRequestIdentity==identity&&_detailRequest is {IsCancellationRequested:false})return;
+        if(!force&&_detailRequestIdentity==identity&&_detailError!=null)return;
+        _detailRequest?.Cancel();
+        using var request=new CancellationTokenSource();
+        _detailRequest=request;_detailRequestIdentity=identity;_detailError=null;_detailErrorWeather=null;
+        bool IsCurrent()=>!request.IsCancellationRequested&&!app.Exiting&&_showCenter&&CenterIdentity()==identity&&app.Forecast?.Source=="和风天气";
+        try
+        {
+            RefreshCenter();
+            var data=await WeatherProxyClient.Details(city,proxy,request.Token);
+            if(!IsCurrent())return;
+            if(data.Forecast.Source!="和风天气")throw new InvalidDataException("气象详情来源已改变。");
+            _detailCache=(identity,DateTimeOffset.UtcNow,data);
+        }
+        catch(OperationCanceledException) when(request.IsCancellationRequested){}
+        catch(Exception ex) when(ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidDataException or InvalidOperationException)
+        {
+            if(IsCurrent()){_detailError="空气预报与生活指数暂时无法更新。";_detailErrorWeather=app.Forecast?.Updated;}
+            App.Log("weather details",ex);
+        }
+        finally
+        {
+            if(ReferenceEquals(_detailRequest,request))
+            {
+                _detailRequest=null;
+                if(IsCurrent()){RefreshCenter();ResizeContent();}
+            }
+        }
+    }
+    private WeatherRequestIdentity _detailRequestIdentity;
     private FrameworkElement CitySwitcher()
     {
         var app=App.Instance;var prefs=app.Prefs;
@@ -128,12 +837,115 @@ internal sealed class WeatherWindow : SurfaceWindow
             if(selected){button.Resources["ButtonBackgroundPointerOver"]=Ui.AccentBrush(65);button.Resources["ButtonBackgroundPressed"]=Ui.AccentBrush(78);}
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"切换城市：{city.Name}");
             button.Click+=(_,_)=>{ConfirmCity(city);};
-            if(prefs.Favorites.Any(c=>SavedCities.Same(c,city))){var menu=new MenuFlyout();var remove=new MenuFlyoutItem{Text="移除已保存城市"};remove.Click+=(_,_)=>app.RemoveSavedCity(city);menu.Items.Add(remove);button.ContextFlyout=menu;}
+            if(prefs.Favorites.Any(c=>SavedCities.Same(c,city)))
+            {
+                var menu=new MenuFlyout();
+                var remove=new MenuFlyoutItem{Text="移除已保存城市"};
+                remove.Click+=(_,_)=>app.RemoveSavedCity(city);
+                menu.Items.Add(remove);
+                menu.Opening+=(_,_)=>TrackInfoFlyout(menu);
+                button.ContextFlyout=menu;
+            }
             cities.Children.Add(button);
         }
-        var add=Ui.IconButton("\uE710","添加城市",(_,_)=>ToggleSearch());add.Width=add.Height=28;if(add.Content is FontIcon addIcon)addIcon.FontSize=15;cities.Children.Add(add);
-        return new ScrollViewer{Content=cities,Height=28,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Auto,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        var add=_addCityButton=Ui.IconButton("\uE710","添加城市",(_,_)=>ToggleSearch());add.Width=add.Height=28;if(add.Content is FontIcon addIcon)addIcon.FontSize=15;
+        var bar=new Grid{ColumnSpacing=6,HorizontalAlignment=HorizontalAlignment.Left};
+        bar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        var scroll=new ScrollViewer{Content=cities,Height=28,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Disabled,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        var viewport=new Grid{Height=28};
+        viewport.Children.Add(scroll);
+        bar.Children.Add(viewport);
+        Grid.SetColumn(add,1);bar.Children.Add(add);
+        MaskCityOverflow(viewport,scroll,cities);
+        return bar;
     }
+    private void MaskCityOverflow(Grid viewport,ScrollViewer scroll,StackPanel cities)
+    {
+        CompositionVisualSurface? surface=null;
+        CompositionSurfaceBrush? sampler=null;
+        var stops=new List<CompositionColorGradientStop>(4);
+        CompositionLinearGradientBrush? fade=null;
+        CompositionMaskBrush? mask=null;
+        SpriteVisual? output=null;
+        bool restoring=false;
+        void ReleaseMask()
+        {
+            if(output!=null)
+            {
+                ElementCompositionPreview.SetElementChildVisual(viewport,null);
+                ElementCompositionPreview.GetElementVisual(scroll).Opacity=1;
+                output.Brush=null;
+            }
+            if(mask!=null){mask.Source=null;mask.Mask=null;}
+            if(surface!=null)surface.SourceVisual=null;
+            fade?.ColorStops.Clear();
+            foreach(var stop in stops)stop.Dispose();
+            stops.Clear();
+            output?.Dispose();mask?.Dispose();fade?.Dispose();sampler?.Dispose();surface?.Dispose();
+            output=null;mask=null;fade=null;sampler=null;surface=null;
+        }
+        void Update()
+        {
+            if(!viewport.IsLoaded)return;
+            var width=viewport.ActualWidth;
+            var height=viewport.ActualHeight;
+            if(width<1||height<1||cities.ActualWidth<1)return;
+            if(cities.ActualWidth<=width+1){ReleaseMask();return;}
+            if(surface==null)
+            {
+                var compositor=ElementCompositionPreview.GetElementVisual(viewport).Compositor;
+                surface=compositor.CreateVisualSurface();
+                surface.SourceVisual=ElementCompositionPreview.GetElementVisual(cities);
+                sampler=compositor.CreateSurfaceBrush(surface);
+                sampler.Stretch=CompositionStretch.None;
+                sampler.HorizontalAlignmentRatio=sampler.VerticalAlignmentRatio=0;
+                fade=compositor.CreateLinearGradientBrush();
+                fade.StartPoint=new(0,0);fade.EndPoint=new(1,0);
+                foreach(var offset in new[]{0f,.04f,.96f,1f})
+                {
+                    var stop=compositor.CreateColorGradientStop(offset,Colors.White);
+                    stops.Add(stop);
+                    fade.ColorStops.Add(stop);
+                }
+                mask=compositor.CreateMaskBrush();
+                mask.Source=sampler;mask.Mask=fade;
+                output=compositor.CreateSpriteVisual();
+                output.Brush=mask;
+                ElementCompositionPreview.SetElementChildVisual(viewport,output);
+                ElementCompositionPreview.GetElementVisual(scroll).Opacity=0;
+            }
+            var size=new System.Numerics.Vector2((float)width,(float)height);
+            surface.SourceOffset=new((float)scroll.HorizontalOffset,0);
+            surface.SourceSize=size;
+            output!.Size=size;
+            var edge=(float)Math.Min(.14,13/width);
+            fade!.ColorStops[1].Offset=edge;
+            fade.ColorStops[2].Offset=1-edge;
+            fade.ColorStops[0].Color=scroll.HorizontalOffset>1?Colors.Transparent:Colors.White;
+            fade.ColorStops[3].Color=scroll.HorizontalOffset<scroll.ScrollableWidth-1?Colors.Transparent:Colors.White;
+        }
+        viewport.Loaded+=(_,_)=>
+        {
+            restoring=true;
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+            {
+                if(!viewport.IsLoaded)return;
+                scroll.ChangeView(Math.Min(_cityScrollOffset,scroll.ScrollableWidth),null,null,true);
+                restoring=false;
+                Update();
+            });
+        };
+        viewport.Unloaded+=(_,_)=>{restoring=false;ReleaseMask();};
+        viewport.SizeChanged+=(_,_)=>Update();
+        cities.SizeChanged+=(_,_)=>Update();
+        scroll.ViewChanged+=(_,_)=>
+        {
+            if(!restoring&&scroll.IsLoaded)_cityScrollOffset=scroll.HorizontalOffset;
+            Update();
+        };
+    }
+
     internal void ApplyEffects(){if(App.Instance.Forecast is {} f)_atmosphere.Update(f.Code,f.IsDay,App.Instance.Prefs.Animations);}
     private void PositionLight()
     {
@@ -143,32 +955,72 @@ internal sealed class WeatherWindow : SurfaceWindow
     }
     private static Grid Summary(string label,string value,int kind,string? direction=null)
     {
-        var block=new Grid{RowSpacing=4};block.RowDefinitions.Add(new(){Height=new GridLength(20)});block.RowDefinitions.Add(new(){Height=new GridLength(28)});
-        var head=Ui.Row(4);head.HorizontalAlignment=HorizontalAlignment.Center;var geometry=kind switch{
-            1=>"M3,15 C2,7 8,3 20,2 C20,13 15,20 7,18 M4,20 L16,7",
-            2=>"M12,2 C9,7 4,12 4,16 A8,8 0 0 0 20,16 C20,12 15,7 12,2 Z",
-            3=>"M4,19 A10,10 0 1 1 20,19 M6,17 L8,15 M5,10 L8,11 M12,4 L12,7 M19,10 L16,11 M12,16 L17,7 M10,16 A2,2 0 1 1 14,16 A2,2 0 1 1 10,16",
-            4=>"M7,12 A5,5 0 1 1 17,12 A5,5 0 1 1 7,12 M12,1 L12,4 M12,20 L12,23 M1,12 L4,12 M20,12 L23,12 M4,4 L6,6 M18,18 L20,20 M4,20 L6,18 M18,6 L20,4",
-            _=>"M2,7 L14,7 C22,7 21,1 17,2 M2,12 L19,12 C25,12 25,19 20,19 M2,17 L12,17"};
-        var path=(Microsoft.UI.Xaml.Shapes.Path)Microsoft.UI.Xaml.Markup.XamlReader.Load($"<Path xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Data='{geometry}' StrokeThickness='1.5' StrokeStartLineCap='Round' StrokeEndLineCap='Round'/>");path.Stroke=Ui.AccentBrush();head.Children.Add(new Viewbox{Child=path,Width=14,Height=14});var caption=Ui.Text(label,10,.8);caption.TextWrapping=TextWrapping.NoWrap;head.Children.Add(caption);block.Children.Add(new Viewbox{Child=head,Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly});
-        var number=Ui.Text(value,16);number.TextAlignment=TextAlignment.Center;number.TextWrapping=TextWrapping.NoWrap;number.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;number.VerticalAlignment=VerticalAlignment.Center;var values=Ui.Row(4);values.HorizontalAlignment=HorizontalAlignment.Center;values.Children.Add(number);if(direction!=null){var note=Ui.Text(direction,10,.8);note.Margin=new Thickness(0,2,0,0);note.TextWrapping=TextWrapping.NoWrap;values.Children.Add(note);}var valueHost=new Viewbox{Child=values,Stretch=Stretch.Uniform,StretchDirection=StretchDirection.DownOnly};Grid.SetRow(valueHost,1);block.Children.Add(valueHost);Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(block,$"{label}：{value} {direction}".TrimEnd());return block;
+        var block=new Grid{RowSpacing=4,VerticalAlignment=VerticalAlignment.Center};
+        block.RowDefinitions.Add(new(){Height=new GridLength(18)});
+        block.RowDefinitions.Add(new(){Height=new GridLength(24)});
+
+        // Center the label text itself directly above the value+note pair; hang the icon on the left without shifting center.
+        var head=new Grid{HorizontalAlignment=HorizontalAlignment.Stretch,VerticalAlignment=VerticalAlignment.Center};
+        head.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star),MinWidth=16});
+        head.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        head.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        // Uniform 24x24 optical bounds centered on (12,12) so every icon aligns identically with its caption.
+        var geometry=kind switch{
+            1=>"M4,15.5 C3.5,9 8.5,4.5 19.5,4 C19.5,13.5 15,20 7.5,18.5 M5,20 L15.5,8.5",
+            2=>"M12,2.5 C8.5,7.5 5,11 5,14.5 A7,7 0 0 0 19,14.5 C19,11 15.5,7.5 12,2.5 Z",
+            4=>"M7.5,12 A4.5,4.5 0 1 1 16.5,12 A4.5,4.5 0 1 1 7.5,12 M12,2.5 L12,5 M12,19 L12,21.5 M2.5,12 L5,12 M19,12 L21.5,12 M5.3,5.3 L7,7 M17,17 L18.7,18.7 M5.3,18.7 L7,17 M17,7 L18.7,5.3",
+            _=>"M3,8.5 L13.5,8.5 C19.5,8.5 19.5,4.5 16,5 M3,13 L17.5,13 C22,13 22,18.5 18,18.5 M3,17.5 L11.5,17.5"};
+        var path=Ui.SymbolPath(geometry);
+        path.StrokeThickness=1.65;
+        path.StrokeStartLineCap=path.StrokeEndLineCap=PenLineCap.Round;
+        path.StrokeLineJoin=PenLineJoin.Round;
+        path.Stroke=Ui.AccentBrush();
+        var iconCanvas=new Canvas{Width=24,Height=24,IsHitTestVisible=false};
+        iconCanvas.Children.Add(path);
+        head.Children.Add(new Viewbox{Child=iconCanvas,Width=12.5,Height=12.5,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,3.5,0)});
+        var caption=Ui.Text(label,10.5,.72);
+        caption.LineHeight=14;caption.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;
+        caption.HorizontalAlignment=HorizontalAlignment.Center;caption.VerticalAlignment=VerticalAlignment.Center;
+        caption.MaxWidth=76;
+        caption.TextWrapping=TextWrapping.NoWrap;caption.TextTrimming=TextTrimming.CharacterEllipsis;
+        Grid.SetColumn(caption,1);head.Children.Add(caption);
+        block.Children.Add(head);
+
+        var number=Ui.Tabular(Ui.Text(value,15.5));
+        number.LineHeight=20;number.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;
+        number.TextAlignment=TextAlignment.Center;number.TextWrapping=TextWrapping.NoWrap;
+        number.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;number.VerticalAlignment=VerticalAlignment.Bottom;
+        var values=Ui.Row(4);values.HorizontalAlignment=HorizontalAlignment.Center;values.VerticalAlignment=VerticalAlignment.Center;
+        values.Children.Add(number);
+        if(!string.IsNullOrWhiteSpace(direction))
+        {
+            var note=Ui.Text(direction,10.5,.70);
+            note.LineHeight=14;note.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;
+            note.VerticalAlignment=VerticalAlignment.Bottom;
+            note.Margin=new Thickness(0,0,0,1.5);
+            note.TextWrapping=TextWrapping.NoWrap;
+            values.Children.Add(note);
+        }
+        var fittedValues=new Viewbox{Child=values,StretchDirection=StretchDirection.DownOnly,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};
+        Grid.SetRow(fittedValues,1);block.Children.Add(fittedValues);
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(block,$"{label}：{value} {direction}".TrimEnd());
+        return block;
     }
     private void ConfirmCity(City city)
     {
-        ++_searchVersion;
+        CancelCitySearch();
         _searchReveal.SetExpanded(false,App.Instance.Prefs.Animations);
         App.Instance.SelectCity(city);
     }
     private void ToggleSearch()
     {
-        var show=!_searchReveal.Expanded;if(!show)++_searchVersion;
+        var show=!_searchReveal.Expanded;if(!show)CancelCitySearch();
         _searchReveal.SetExpanded(show,App.Instance.Prefs.Animations);
         if(show)_search.Focus(FocusState.Programmatic);
     }
 
     static Border Section(UIElement content)=>new(){Child=content,Padding=new Thickness(0,5,0,0),BorderThickness=new Thickness(0,1,0,0),BorderBrush=Ui.Brush(ColorHelper.FromArgb(20,128,128,128))};
-    static Grid Detail(string name,string value){var g=new Grid();g.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});g.ColumnDefinitions.Add(new(){Width=GridLength.Auto});g.Children.Add(Ui.Text(name,13,.7));var v=Ui.Text(value,14);Grid.SetColumn(v,1);g.Children.Add(v);return g;}
-    static string Direction(double degrees)=>new[]{"北风","东北风","东风","东南风","南风","西南风","西风","西北风"}[(int)Math.Round(degrees/45)%8];
+
 }
 
 

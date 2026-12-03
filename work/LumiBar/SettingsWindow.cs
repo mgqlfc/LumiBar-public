@@ -13,30 +13,104 @@ internal sealed partial class SettingsWindow:SurfaceWindow
     private ScrollViewer _pageScroll=null!;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _rangeSaveTimer;
     private bool _rangeSavePending;
+    private int _rangeSaveRetries;
     private int _pageRevision,_pageSyncDepth;
     private Preferences? _renderedPreferences;
-    private bool _diagnosticBusy;
+    private bool _diagnosticBusy,_compactNavigation,_startupChangeFailed,_weatherHealthInterrupted;
+    private CancellationTokenSource? _weatherHealthRequest;
     private readonly StackPanel _page=Ui.Stack(22),_nav=Ui.Stack(6);private readonly List<Button> _navButtons=[];private WeatherGlyph? _previewWeatherGlyph;private TextBlock? _previewWeatherTemperature;private MusicCapsuleContent? _previewMusic;private string _selected="外观";
     internal SettingsWindow():base("LumiBar · 设置")
     {
         Body.RowDefinitions.Add(new(){Height=new GridLength(54)});Body.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         var header=new Grid{Padding=new Thickness(20,8,12,8),BorderThickness=new Thickness(0,0,0,1),BorderBrush=Ui.Brush(ColorHelper.FromArgb(24,128,128,128))};var brand=Ui.Row(10);var mark=new Border{Width=26,Height=26,CornerRadius=new CornerRadius(8),Background=new LinearGradientBrush{StartPoint=new(0,0),EndPoint=new(1,1),GradientStops={new GradientStop{Color=ColorHelper.FromArgb(255,184,170,255)},new GradientStop{Color=ColorHelper.FromArgb(255,115,110,218),Offset=1}}},Child=new Border{Width=15,Height=11,CornerRadius=new CornerRadius(5),Background=Ui.Brush(ColorHelper.FromArgb(180,255,255,255)),Margin=new Thickness(-3,-3,0,0)}};brand.Children.Add(mark);var name=Ui.Text("LumiBar",21);name.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;brand.Children.Add(name);header.Children.Add(brand);var close=Ui.IconButton("\uE8BB","关闭设置",(_,_)=>{if(App.Instance.Prefs.CloseToTray)HideSurface();else App.Instance.Quit();});close.HorizontalAlignment=HorizontalAlignment.Right;header.Children.Add(close);Body.Children.Add(header);
+        AddSettingsSearch(header);
         var layout=new Grid();layout.ColumnDefinitions.Add(new(){Width=new GridLength(170)});layout.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});Grid.SetRow(layout,1);Body.Children.Add(layout);_nav.Padding=new Thickness(14,24,12,0);layout.Children.Add(_nav);
-        foreach(var (label,icon) in new[]{("常规","\uE713"),("外观","\uE70F"),("任务栏","\uE737"),("天气","\uE706"),("音乐与歌词","\uE8D6"),("插件","\uEA86"),("关于","\uE946")}){var row=Ui.Row(12);row.Children.Add(Ui.Icon(icon,18));row.Children.Add(Ui.Text(label,15));var button=new Button{Content=row,Tag=label,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left,Height=42,Padding=new Thickness(12,0,8,0),CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(0)};button.Click+=(_,_)=>Render(label);_navButtons.Add(button);_nav.Children.Add(button);}
+        foreach(var (label,icon) in new[]{("常规","\uE713"),("外观","\uE70F"),("任务栏","\uE737"),("天气","\uE706"),("音乐与歌词","\uE8D6"),("插件","\uEA86"),("关于","\uE946")})
+        {
+            var button=NavigationButton(label,icon,label);
+            _navButtons.Add(button);_nav.Children.Add(button);
+        }
         layout.Children.Remove(_nav);layout.Children.Add(new ScrollViewer{Content=_nav,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});_nav.Children.Add(_pluginNavigation);
-        var scroll=_pageScroll=new ScrollViewer{Content=_page,Padding=new Thickness(22,24,24,22),HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Grid.SetColumn(scroll,1);layout.Children.Add(scroll);Root.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler(ClearFontFocus),true);Render("外观");SurfaceVisibilityChanged+=open=>{_previewMusic?.SetActive(open);if(open)FocusSelectedNavigation();else FlushPendingSettings();};
+        var scroll=_pageScroll=new ScrollViewer{Content=_page,Padding=new Thickness(22,24,24,22),HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};Grid.SetColumn(scroll,1);layout.Children.Add(scroll);Root.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler(ClearFontFocus),true);Render("外观");
+        SurfaceVisibilityChanged+=open=>
+        {
+            _previewMusic?.SetActive(open);
+            if(open){FocusSelectedNavigation();return;}
+            if(_weatherHealthRequest!=null){_weatherHealthInterrupted=true;_weatherHealthRequest.Cancel();}
+            FlushPendingSettings();
+        };
+        layout.SizeChanged+=(_,e)=>
+        {
+            var compact=e.NewSize.Width<508;
+            if(compact==_compactNavigation)return;
+            _compactNavigation=compact;
+            layout.ColumnDefinitions[0].Width=new GridLength(compact?64:170);
+            _nav.Padding=compact?new Thickness(9,20,9,12):new Thickness(14,24,12,12);
+            scroll.Padding=compact?new Thickness(16,20,16,18):new Thickness(22,24,24,22);
+            foreach(var button in _navButtons)ApplyNavigationWidth(button);
+        };
         Activated+=(_,e)=>{if(e.WindowActivationState==WindowActivationState.Deactivated)FlushPendingSettings();};
+        Root.ActualThemeChanged+=(_,_)=>_syncSamplePreview?.Invoke();
         AppWindow.Closing+=(_,_)=>FlushPendingSettings();
     }
     internal void ShowQuickMenu(){switch(Native.TrayMenu(this)){case 1:App.Instance.OpenWeather();break;case 2:App.Instance.OpenMusic();break;case 3:App.Instance.OpenSettings();break;case 4:App.Instance.Quit();break;}}
-    private void Heading(string title,string description){var group=Ui.Stack(7);var text=Ui.Text(title,28);text.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;group.Children.Add(text);group.Children.Add(Ui.Text(description,13,.8));_page.Children.Add(group);}
+    private Button NavigationButton(string label,string icon,string page)
+    {
+        var row=Ui.Row(10);
+        row.Children.Add(Ui.Icon(icon,18));
+        var title=Ui.Text(label,14);
+        title.TextWrapping=TextWrapping.NoWrap;title.TextTrimming=TextTrimming.CharacterEllipsis;title.MaxWidth=104;
+        row.Children.Add(title);
+        var button=new Button{Content=row,Tag=page,HorizontalAlignment=HorizontalAlignment.Stretch,
+            Height=42,CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(0),UseSystemFocusVisuals=true};
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,label);
+        ToolTipService.SetToolTip(button,label);
+        button.Click+=(_,_)=>Render(page);
+        Ui.PressFeedback(button);
+        ApplyNavigationWidth(button);
+        return button;
+    }
+    private void ApplyNavigationWidth(Button button)
+    {
+        if(button.Content is not StackPanel {Children.Count:2} row||row.Children[1] is not TextBlock title)return;
+        var compactPlugin=_compactNavigation&&button.Tag is string page&&page.StartsWith(PluginPagePrefix,StringComparison.Ordinal);
+        var fullName=Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(button);
+        row.Children[0].Visibility=compactPlugin?Visibility.Collapsed:Visibility.Visible;
+        title.Visibility=_compactNavigation&&!compactPlugin?Visibility.Collapsed:Visibility.Visible;
+        title.Text=fullName;
+        title.MaxWidth=compactPlugin?36:104;
+        title.FontSize=compactPlugin?11:14;
+        button.HorizontalContentAlignment=_compactNavigation?HorizontalAlignment.Center:HorizontalAlignment.Left;
+        button.Padding=_compactNavigation?new Thickness(0):new Thickness(12,0,8,0);
+    }
+    private void Heading(string title,string description)
+    {
+        var group=Ui.Stack(5);
+        var text=Ui.Text(title,24);text.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        group.Children.Add(text);group.Children.Add(Ui.Text(description,13,.82));_page.Children.Add(group);
+    }
+    private void Section(string title)
+    {
+        var text=Ui.Text(title,17);
+        text.Margin=new Thickness(0,5,0,-9);
+        text.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        _page.Children.Add(text);
+    }
     private void Separator()=>_page.Children.Add(new Border{Height=1,Background=Ui.Brush(ColorHelper.FromArgb(25,128,128,128))});
     private bool CanCommitControl(FrameworkElement control,int revision)=>revision==_pageRevision&&_pageSyncDepth==0&&IsOpen&&control.IsLoaded;
     internal void PrepareToShow()
     {
         if(IsOpen)return;
-        if(_renderedPreferences!=null&&!PreferenceChanges.Between(_renderedPreferences,App.Instance.Prefs).Any)return;
-        var scroll=_pageScroll.VerticalOffset;Render(_selected);_pageScroll.ChangeView(null,scroll,null,true);
+        if(_selected is not ("常规" or "任务栏" or "插件" or "关于")&&
+            !(_selected=="天气"&&_weatherHealthInterrupted)&&
+            _renderedPreferences!=null&&!PreferenceChanges.Between(_renderedPreferences,App.Instance.Prefs).Any)return;
+        var scroll=_pageScroll.VerticalOffset;
+        Render(_selected);
+        var page=_pageRevision;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+        {
+            if(IsOpen&&page==_pageRevision)_pageScroll.ChangeView(null,Math.Min(scroll,_pageScroll.ScrollableHeight),null,true);
+        });
     }
     private void Toggle(string title,string detail,bool value,Action<bool> action)
     {
@@ -50,14 +124,15 @@ internal sealed partial class SettingsWindow:SurfaceWindow
     }
     private void QueueRangeSave()
     {
-        _rangeSavePending=true;
+        _rangeSavePending=true;_rangeSaveRetries=0;
         if(_rangeSaveTimer==null){_rangeSaveTimer=DispatcherQueue.CreateTimer();_rangeSaveTimer.Interval=TimeSpan.FromMilliseconds(250);_rangeSaveTimer.IsRepeating=false;_rangeSaveTimer.Tick+=(_,_)=>FlushPendingSettings();}
         _rangeSaveTimer.Stop();_rangeSaveTimer.Start();
     }
     internal void FlushPendingSettings()
     {
         _rangeSaveTimer?.Stop();if(!_rangeSavePending)return;
-        _rangeSavePending=false;App.Instance.PersistSettings();
+        _rangeSavePending=!App.Instance.PersistSettings();
+        if(_rangeSavePending&&_rangeSaveRetries++<3&&!App.Instance.Exiting)_rangeSaveTimer?.Start();
     }
     private void Choice(string title,string[] labels,int selected,Action<int> action){var group=Ui.Stack(9);var name=Ui.Text(title,16);name.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;group.Children.Add(name);var row=new Grid{Padding=new Thickness(3),CornerRadius=new CornerRadius(17),Background=Ui.Brush(ColorHelper.FromArgb(24,145,154,180))};var buttons=new List<Button>();for(int i=0;i<labels.Length;i++){int index=i;row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var button=new Button{Content=Ui.Text(labels[i],13),FontSize=13,Padding=new Thickness(6,4,6,4),MinHeight=28,HorizontalAlignment=HorizontalAlignment.Stretch,BorderThickness=new Thickness(0),CornerRadius=new CornerRadius(14)};Ui.SelectionState(button,i==selected);button.Click+=(_,_)=>{foreach(var b in buttons)Ui.SelectionState(b,b==button);action(index);App.Instance.Save();};buttons.Add(button);Grid.SetColumn(button,i);row.Children.Add(button);}group.Children.Add(row);_page.Children.Add(group);}
     private void Action(string title,System.Action action){var button=new Button{Content=Ui.Text(title),HorizontalAlignment=HorizontalAlignment.Left};button.Click+=(_,_)=>action();_page.Children.Add(button);}
@@ -68,16 +143,50 @@ internal sealed partial class SettingsWindow:SurfaceWindow
     private void Render(string page)
     {
         FlushPendingSettings();
-        ++_pageRevision;++_pageSyncDepth;
+        _weatherHealthInterrupted=false;
+        _weatherHealthRequest?.Cancel();
+        ++_pageRevision;++_pageSyncDepth;_syncSamplePreview=null;
         try{
-        _accentOptions.Clear();_accentName=null;_selected=page;_fontPickers.Clear();_pageScroll.ChangeView(null,0,null,true);_previewWeatherGlyph=null;_previewWeatherTemperature=null;_previewMusic=null;_page.Children.Clear();foreach(var b in _navButtons)NavigationState(b,(string)b.Tag==page);var a=App.Instance;var p=a.Prefs;
+        _accentOptions.Clear();_accentName=null;_selected=page;_fontPickers.Clear();_pageScroll.ChangeView(null,0,null,true);_previewWeatherGlyph=null;_previewWeatherTemperature=null;_previewMusic?.SetActive(false);_previewMusic=null;_page.Children.Clear();foreach(var b in _navButtons)NavigationState(b,(string)b.Tag==page);var a=App.Instance;var p=a.Prefs;
         switch(page){
         case "外观":
-            Heading("外观与光效","让界面通透起来，让音乐染上颜色。");Choice("主题",["跟随系统","浅色","深色"],Array.IndexOf(new[]{"System","Light","Dark"},p.Theme),i=>p.Theme=new[]{"System","Light","Dark"}[i]);AddAccentPicker();Range("玻璃密度",p.GlassOpacity,.35,.95,.01,v=>p.GlassOpacity=v,true,a.PreviewGlass);Separator();Toggle("封面着色","根据当前播放的封面，在界面上融入柔和的色彩",p.CoverGlow,v=>p.CoverGlow=v);Separator();Toggle("动态光效","随着音乐播放呈现轻柔的流动光效",p.Animations,v=>p.Animations=v);AddPreview();Range("着色浓度",p.Glow,.08,.55,.01,v=>p.Glow=v,true);Range("封面饱和度",p.CoverSaturation,0,1,.01,v=>p.CoverSaturation=v,true);AddFontPicker("中文字体",p.ChineseFontFamily,v=>p.ChineseFontFamily=v);AddFontPicker("西文字体",p.WesternFontFamily,v=>p.WesternFontFamily=v);break;
+            Heading("外观与光效","选择主题、颜色和字形。");
+            Choice("主题",["跟随系统","浅色","深色"],Array.IndexOf(new[]{"System","Light","Dark"},p.Theme),i=>p.Theme=new[]{"System","Light","Dark"}[i]);
+            AddAccentPicker();
+            AddPreview();
+            Section("玻璃与光效");
+            Range("玻璃密度",p.GlassOpacity,.35,.95,.01,v=>p.GlassOpacity=v,true,a.PreviewGlass);
+            Toggle("封面着色","让玻璃呈现当前专辑的颜色",p.CoverGlow,v=>p.CoverGlow=v);
+            Toggle("动态光效","在播放时缓慢移动背景柔光",p.Animations,v=>p.Animations=v);
+            Range("着色浓度",p.Glow,.08,.55,.01,v=>p.Glow=v,true);
+            Range("封面饱和度",p.CoverSaturation,0,1,.01,v=>p.CoverSaturation=v,true);
+            Section("字体");
+            AddFontPicker("中文字体",p.ChineseFontFamily,v=>p.ChineseFontFamily=v);
+            AddFontPicker("西文字体",p.WesternFontFamily,v=>p.WesternFontFamily=v);
+            break;
         case "常规":
-            Heading("常规","轻轻留在任务栏，随时从系统托盘找到它。");
-            using(var key=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))p.AutoStart=key?.GetValue("LumiBar")!=null;
-            Toggle("登录后启动","使用当前用户的 Windows 启动项",p.AutoStart,v=>{using var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");if(v)key.SetValue("LumiBar",$"\"{Environment.ProcessPath}\"");else key.DeleteValue("LumiBar",false);p.AutoStart=v;});
+            Heading("常规","启动、托盘和诊断。");
+            if(_startupChangeFailed)_page.Children.Add(Ui.Text("无法修改 Windows 启动项，请稍后重试。",12));
+            try{p.AutoStart=StartupRegistration.IsEnabled();}
+            catch(Exception ex){App.Log("startup read",ex);}
+            Toggle("登录后启动","使用当前用户的 Windows 启动项",p.AutoStart,v=>
+            {
+                try
+                {
+                    StartupRegistration.Apply(v);p.AutoStart=v;
+                    if(_startupChangeFailed)
+                    {
+                        _startupChangeFailed=false;
+                        DispatcherQueue.TryEnqueue(()=>{if(IsOpen&&_selected=="常规")Render("常规");});
+                    }
+                }
+                catch(Exception ex)
+                {
+                    _startupChangeFailed=true;
+                    App.Log("startup change",ex);
+                    DispatcherQueue.TryEnqueue(()=>{if(IsOpen&&_selected=="常规")Render("常规");});
+                }
+            });
             Toggle("关闭设置后留在托盘","详情浮窗关闭后只收起浮窗",p.CloseToTray,v=>p.CloseToTray=v);
             Action("打开数据目录",()=>{Directory.CreateDirectory(Preferences.DataPath);_=Windows.System.Launcher.LaunchFolderPathAsync(Preferences.DataPath);});
             AddDiagnosticExport();
@@ -90,35 +199,41 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             _page.Children.Add(Ui.Text("任务栏拥挤时，自动切换精简样式，保留天气和音乐入口。",12,.75));
             _page.Children.Add(Ui.Text(a.Reservation?.Snapshot.Reserved==true?"任务栏布局已就绪":"正在适配任务栏布局…",12,.75));break;
         case "天气":
-            Heading("天气","预报、空气与一点阳光。");Toggle("自动定位城市","使用 Windows 定位，手动切换城市后暂停自动定位",p.AutoLocateCity,v=>{if(v)_=a.UseSystemLocation();else a.DisableAutoLocation();});
+            Heading("天气","城市、数据来源和预报单位。");Toggle("自动定位城市","使用 Windows 定位，手动切换城市后暂停自动定位",p.AutoLocateCity,v=>{if(v)_=a.UseSystemLocation();else a.DisableAutoLocation();});
+            AddIndependentPreview(true);
             Choice("天气来源",["和风天气","备用来源"],p.WeatherProvider=="Public"?1:0,i=>{p.WeatherProvider=i==1?"Public":"Auto";a.ReloadWeatherProvider();});
             AddWeatherProxySettings();
             Choice("温度单位",["摄氏度 °C","华氏度 °F"],p.Fahrenheit?1:0,i=>{p.Fahrenheit=i==1;a.WeatherWindow.Render();});
             Choice("更新间隔",["10 分钟","20 分钟","30 分钟"],Math.Max(0,Array.IndexOf(new[]{10,20,30},p.WeatherRefreshMinutes)),i=>p.WeatherRefreshMinutes=new[]{10,20,30}[i]);
-            Choice("风速单位",["千米 / 小时","米 / 秒"],p.WindMetersPerSecond?1:0,i=>{p.WindMetersPerSecond=i==1;a.WeatherWindow.Render();});
+            Choice("风速单位",["km/h","m/s","蒲氏风级"],p.WindBeaufort?2:p.WindMetersPerSecond?1:0,
+                i=>{p.WindMetersPerSecond=i==1;p.WindBeaufort=i==2;a.WeatherWindow.Render();});
             Action("立即更新天气",()=>_=a.RefreshWeather());Action("选择城市 / 自动定位",a.OpenWeather);
             foreach(var city in p.Favorites.ToArray())Action($"移除收藏 · {city.Name}",()=>{a.RemoveSavedCity(city);Render(page);});
             _page.Children.Add(Ui.Text("天气更新失败时，自动尝试备用来源。\n自动定位跟随 Windows 定位。",12,.75));break;
         case "音乐与歌词":
-            Heading("音乐与歌词","以歌词为主角，让控制触手可及。");Toggle("背景频谱","随系统输出声音变化，不读取麦克风",p.Spectrum,v=>p.Spectrum=v);
-            Toggle("自动查找歌词","用歌曲信息匹配 LRCLIB 同步歌词",p.AutoLyrics,v=>{p.AutoLyrics=v;_=a.LoadLyrics();});
-            Range("频谱响应",p.Sensitivity,.5,2.5,.1,v=>p.Sensitivity=v);Range("歌词字号",p.LyricsFontSize,18,36,1,v=>{p.LyricsFontSize=(int)v;a.MusicWindow.RenderLyrics();});Action("打开音乐浮窗",a.OpenMusic);
+            Heading("音乐与歌词","胶囊歌词、匹配和频谱。");Toggle("背景频谱","随系统输出声音变化，不读取麦克风",p.Spectrum,v=>p.Spectrum=v);
+            AddIndependentPreview(false);
+            Action("歌词管理",()=>a.OpenLyricLibrary(false));
+            Toggle("自动查找歌词","用歌名、歌手和时长匹配在线歌词",p.AutoLyrics,v=>{p.AutoLyrics=v;_=a.LoadLyrics();});
+            Toggle("浏览器仅信网站地址","开启后，浏览器必须提供可识别的音乐网站地址。关闭时也接受播放器提供的已知音乐服务名称。",p.StrictBrowserLyrics,v=>{p.StrictBrowserLyrics=v;_=a.LoadLyrics();});
+            Toggle("自动补逐字歌词","向 AMLL 查询当前歌曲，并和已匹配的逐行歌词核对时间",p.AutoWordLyrics,v=>{p.AutoWordLyrics=v;_=a.LoadLyrics();});
+            Toggle("胶囊两行歌词","播放时在展开的音乐胶囊显示歌词，暂停时显示歌曲和歌手",p.CompactLyrics,v=>p.CompactLyrics=v);
+            Range("频谱响应",p.Sensitivity,.5,2.5,.1,v=>p.Sensitivity=v);Range("歌词字号",p.LyricsFontSize,18,36,1,v=>{p.LyricsFontSize=(int)v;a.MusicWindow.InvalidateLyrics();});Action("打开音乐浮窗",a.OpenMusic);
             _page.Children.Add(Ui.Text("播放器需开启系统媒体控制；浏览器支持情况取决于播放网站。",12,.75));break;
         case "插件":
-            Heading("插件","让界面拥有更多可能。");_page.Children.Add(Ui.Text("天气与音乐 · 内置组件",18));Separator();
+            Heading("插件","管理可替换的任务栏界面。");_page.Children.Add(Ui.Text("天气与音乐 · 内置组件",18));Separator();
             _page.Children.Add(Ui.Text("查看已安装的扩展，选择喜欢的任务栏界面。",13,.75));
             _page.Children.Add(Ui.Text(a.ExternalRendererActive?$"当前界面 · {a.RendererLeases.Current!.RendererId}":"当前界面 · LumiBar 内置",16));
             Action("恢复内置界面",()=>{a.RestoreBuiltinRenderer();Render("插件");});
             Action("刷新列表",()=>Render("插件"));
-            foreach(var frontend in ExternalFrontendCatalog.Scan())
-            {
-                _page.Children.Add(Ui.Text($"{frontend.Name} · {frontend.Version}",15));
-                if(frontend.Error!=null)_page.Children.Add(Ui.Text(frontend.Error,12,.7));
-                else {var id=frontend.Id;Action("打开界面",()=>{try{ExternalFrontendCatalog.Launch(id,Path.Combine(Preferences.DataPath,"frontend-endpoint.json"));}catch(Exception ex){_page.Children.Add(Ui.Text(ex.Message,12,.8));}});}
-            }
-            var entries=PluginCatalog.Scan();foreach(var (manifest,path,error) in entries)_page.Children.Add(Ui.Text(error??$"{manifest!.Name} · {manifest.Version}",14));
-            if(entries.Count==0)_page.Children.Add(Ui.Text("尚未添加其他插件",16));
-            _page.Children.Add(Ui.Text("目前支持独立界面扩展。",12,.75));Action("打开插件目录",()=>_=Windows.System.Launcher.LaunchFolderPathAsync(PluginCatalog.DirectoryPath));break;
+            var plugins=Ui.Stack(10);plugins.Children.Add(Ui.Text("正在读取插件…",13,.72));_page.Children.Add(plugins);
+            _=ReadPlugins(plugins,_pageRevision);
+            var folderStatus=Ui.Text("",12,.8);
+            folderStatus.Visibility=Visibility.Collapsed;
+            Action("打开前端扩展目录",()=>_=OpenPluginFolder(Path.Combine(Preferences.DataPath,"frontends"),"前端扩展",folderStatus));
+            Action("打开旧版插件目录",()=>_=OpenPluginFolder(PluginCatalog.DirectoryPath,"旧版插件",folderStatus));
+            _page.Children.Add(folderStatus);
+            break;
         case "关于":
             Heading("LumiBar","天气、音乐与歌词，留在任务栏。");
             _page.Children.Add(Ui.Text($"版本 {typeof(App).Assembly.GetName().Version?.ToString(3)}",13,.75));
@@ -126,8 +241,9 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             AboutItem("制作人","Ma Guanqun with Codex");
             AboutItem("前端",a.ExternalRendererActive?$"外部前端 · {a.RendererLeases.Current!.RendererId}":"内置 WinUI 3 · Windows App SDK 1.8");
             AboutItem("后端","C# · .NET 8\nC++ 原生任务栏组件 · 本地命名管道");
+            Action("在 GitHub 查看 LumiBar",()=>_=Windows.System.Launcher.LaunchUriAsync(new Uri("https://github.com/mgqlfc/LumiBar-public")));
             AboutItem("天气与空气","和风天气（云端代理）· Open-Meteo · MET Norway\n空气质量按数据源标注 CN AQI / US AQI · 定位：Windows 系统定位");
-            AboutItem("音乐与歌词","Windows 系统媒体会话 · WASAPI 音频频谱\nLRCLIB 同步歌词 · 本地 LRC");
+            AboutItem("音乐与歌词","Windows 系统媒体会话 · WASAPI 音频频谱\nLRCLIB 同步歌词 · 本地 LRC / TTML");
             AboutItem("默认字体",$"中文：{FontDefaults.ChineseDisplayName} · 西文：{FontDefaults.Western}\n字体随应用提供，也可选用电脑上的字体");break;
         default:if(page.StartsWith(PluginPagePrefix,StringComparison.Ordinal))RenderPluginMenuPage(page);break;
         }
@@ -139,10 +255,58 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             if(!DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>{if(_pageSyncDepth>0)--_pageSyncDepth;}))--_pageSyncDepth;
         }
     }
+    private async Task ReadPlugins(StackPanel host,int revision)
+    {
+        bool Current()=>revision==_pageRevision&&!App.Instance.Exiting;
+        try
+        {
+            var (frontends,plugins)=await Task.Run(()=>(ExternalFrontendCatalog.Scan(),PluginCatalog.Scan()));
+            if(!Current())return;
+            host.Children.Clear();
+            foreach(var frontend in frontends)
+            {
+                host.Children.Add(Ui.Text(string.IsNullOrWhiteSpace(frontend.Version)?frontend.Name:$"{frontend.Name} · {frontend.Version}",15));
+                if(frontend.Error!=null){host.Children.Add(Ui.Text(frontend.Error,12,.7));continue;}
+                var action=new Button{Content=Ui.Text("打开界面"),HorizontalAlignment=HorizontalAlignment.Left};
+                var status=Ui.Text("",12,.8);
+                action.Click+=async(_,_)=>
+                {
+                    if(!Current()||!IsOpen)return;
+                    action.IsEnabled=false;
+                    status.Text="";
+                    try{await Task.Run(()=>ExternalFrontendCatalog.Launch(frontend.Id,Path.Combine(Preferences.DataPath,"frontend-endpoint.json")));}
+                    catch(Exception ex){App.Log("plugin-launch",ex);if(Current())status.Text="暂时无法打开界面，请检查插件安装。";}
+                    finally{if(Current())action.IsEnabled=true;}
+                };
+                host.Children.Add(action);host.Children.Add(status);
+            }
+            foreach(var (manifest,_,error) in plugins)host.Children.Add(Ui.Text(error??$"{manifest!.Name} · {manifest.Version}",14));
+            if(plugins.Count==0&&frontends.Count==0)host.Children.Add(Ui.Text("尚未添加其他插件",16));
+        }
+        catch(Exception ex)
+        {
+            App.Log("plugin-list",ex);
+            if(Current()){host.Children.Clear();host.Children.Add(Ui.Text("暂时无法读取插件，请刷新列表。",12,.8));}
+        }
+    }
+    private static async Task OpenPluginFolder(string target,string label,TextBlock status)
+    {
+        status.Visibility=Visibility.Collapsed;
+        try
+        {
+            await Task.Run(()=>Directory.CreateDirectory(target));
+            if(await Windows.System.Launcher.LaunchFolderPathAsync(target))return;
+        }
+        catch(Exception ex){App.Log("plugin-folder",ex);}
+        if(!status.IsLoaded)return;
+        status.Text=$"暂时无法打开{label}目录，请检查权限后重试。";
+        status.Visibility=Visibility.Visible;
+    }
     private void AboutItem(string title,string value){var group=Ui.Stack(6);var label=Ui.Text(title,12,.7);group.Children.Add(label);var text=Ui.Text(value,14);group.Children.Add(text);_page.Children.Add(group);}
     private void AddDiagnosticExport()
     {
         var group=Ui.Stack(7);var button=new Button{Content="导出诊断",HorizontalAlignment=HorizontalAlignment.Left,IsEnabled=!_diagnosticBusy};
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,"导出诊断");
         var status=Ui.Text("将运行状态和最近日志保存到你选择的位置。",12,.75);group.Children.Add(button);group.Children.Add(status);_page.Children.Add(group);
         button.Click+=async(_,_)=>{
             if(_diagnosticBusy)return;_diagnosticBusy=true;button.IsEnabled=false;
@@ -162,7 +326,31 @@ internal sealed partial class SettingsWindow:SurfaceWindow
         var app=App.Instance;var group=Ui.Stack(7);group.Children.Add(Ui.Text("天气服务地址",14));
         var input=new TextBox{Text=app.Prefs.WeatherProxyUrl,PlaceholderText="https://服务器/lumibar-weather/"};Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input,"天气服务地址");group.Children.Add(input);
         var status=Ui.Text("使用默认天气服务，获取预报与预警。",11,.7);var apply=new Button{Content="保存并连接",HorizontalAlignment=HorizontalAlignment.Left};var reset=new Button{Content="恢复默认",HorizontalAlignment=HorizontalAlignment.Left};
-        async Task Connect(string? url){if(url==null){status.Text="请检查服务地址。";return;}apply.IsEnabled=reset.IsEnabled=false;app.Prefs.WeatherProxyUrl=url;app.Save();status.Text="正在连接…";try{using var response=await WeatherService.Http.GetAsync(url+"healthz");using var doc=System.Text.Json.JsonDocument.Parse(await response.Content.ReadAsStringAsync());status.Text=response.IsSuccessStatusCode&&doc.RootElement.TryGetProperty("configured",out var configured)&&configured.ValueKind==System.Text.Json.JsonValueKind.True?"连接成功 · 和风天气":"已连接，天气暂不可用。";app.ReloadWeatherProvider();}catch{status.Text="暂时无法连接，自动使用备用来源。";}finally{apply.IsEnabled=reset.IsEnabled=true;}}
+        var page=_pageRevision;
+        async Task Connect(string? url)
+        {
+            var previous=_weatherHealthRequest;
+            _weatherHealthRequest=null;
+            previous?.Cancel();
+            if(url==null){status.Text="请检查服务地址。";return;}
+            using var request=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            _weatherHealthRequest=request;
+            var visibility=VisibilityRevision;
+            bool Current()=>ReferenceEquals(_weatherHealthRequest,request)&&page==_pageRevision&&visibility==VisibilityRevision&&IsOpen&&!app.Exiting;
+            try
+            {
+                app.Prefs.WeatherProxyUrl=url;app.Save();app.ReloadWeatherProvider();
+                status.Text="正在连接…";
+                using var response=await WeatherService.Http.GetAsync(url+"healthz",System.Net.Http.HttpCompletionOption.ResponseHeadersRead,request.Token);
+                var ready=await WeatherProxyHealth.IsConfigured(response,request.Token);
+                if(Current()&&!request.IsCancellationRequested)status.Text=ready?"连接成功 · 和风天气":"已连接，天气暂不可用。";
+            }
+            catch(Exception ex)
+            {
+                if(Current()){status.Text="暂时无法连接，自动使用备用来源。";App.Log("weather-health",ex);}
+            }
+            finally{if(ReferenceEquals(_weatherHealthRequest,request))_weatherHealthRequest=null;}
+        }
         apply.Click+=async(_,_)=>await Connect(WeatherProxyAddress.Normalize(input.Text));
         reset.Click+=async(_,_)=>{input.Text=WeatherProxyAddress.Default;await Connect(WeatherProxyAddress.Default);};
         var actions=Ui.Row(8);actions.Children.Add(apply);actions.Children.Add(reset);group.Children.Add(actions);group.Children.Add(status);_page.Children.Add(group);
@@ -171,24 +359,56 @@ internal sealed partial class SettingsWindow:SurfaceWindow
     {
         var group=Ui.Stack(12);var label=Ui.Text("效果预览",16);label.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;group.Children.Add(label);
         var surface=new Grid{Height=82,CornerRadius=new CornerRadius(20),Padding=new Thickness(10,10,10,10),ColumnSpacing=6,Background=Ui.Brush(ColorHelper.FromArgb(18,138,142,185))};Ui.ClipRounded(surface,20);surface.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});surface.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        _previewMusic=new MusicCapsuleContent(true);surface.Children.Add(_previewMusic);var weather=Ui.Row(4);_previewWeatherGlyph=new WeatherGlyph(App.Instance.Forecast?.Code??0,App.Instance.Forecast?.IsDay,26);_previewWeatherTemperature=Ui.Text(App.Instance.Forecast is {} forecast?App.Instance.Temperature(forecast.Temperature):"—",15);weather.Children.Add(_previewWeatherGlyph);weather.Children.Add(_previewWeatherTemperature);var button=new Button{Content=weather,CornerRadius=new CornerRadius(20),BorderThickness=new Thickness(0),Padding=new Thickness(7,4,7,4),Background=Ui.Brush(ColorHelper.FromArgb(30,255,255,255)),VerticalAlignment=VerticalAlignment.Center};button.Click+=(_,_)=>App.Instance.OpenWeather();Grid.SetColumn(button,1);surface.Children.Add(button);group.Children.Add(surface);_page.Children.Add(group);
+        _previewMusic=new MusicCapsuleContent(true);_previewMusic.SetActive(IsOpen);surface.Children.Add(_previewMusic);var weather=Ui.Row(4);_previewWeatherGlyph=new WeatherGlyph(App.Instance.Forecast?.Code??0,App.Instance.Forecast?.IsDay,26);_previewWeatherTemperature=Ui.Text(App.Instance.Forecast is {} forecast?App.Instance.Temperature(forecast.Temperature):"—",15);weather.Children.Add(_previewWeatherGlyph);weather.Children.Add(_previewWeatherTemperature);var button=new Button{Content=weather,CornerRadius=new CornerRadius(20),BorderThickness=new Thickness(0),Padding=new Thickness(7,4,7,4),Background=Ui.Brush(ColorHelper.FromArgb(30,255,255,255)),VerticalAlignment=VerticalAlignment.Center};button.Click+=(_,_)=>App.Instance.OpenWeather();Grid.SetColumn(button,1);surface.Children.Add(button);group.Children.Add(surface);_page.Children.Add(group);
     }
-    internal void ApplyPreview(){_previewMusic?.Refresh();var f=App.Instance.Forecast;_previewWeatherGlyph?.Update(f?.Code??0,f?.IsDay);if(_previewWeatherTemperature!=null)_previewWeatherTemperature.Text=f==null?"—":App.Instance.Temperature(f.Temperature);}
+    internal void ApplyPreview(){_syncSamplePreview?.Invoke();_previewMusic?.Refresh();var f=App.Instance.Forecast;_previewWeatherGlyph?.Update(f?.Code??0,f?.IsDay);if(_previewWeatherTemperature!=null)_previewWeatherTemperature.Text=f==null?"—":App.Instance.Temperature(f.Temperature);}
     internal void UpdatePreview(){if(IsOpen)_previewMusic?.UpdateSpectrum();}
     private void AddFontPicker(string title,string? selected,Action<string?> update)
     {
+        var page=_pageRevision;
+        var attempt=0;
         var defaultName=title=="中文字体"?FontDefaults.ChineseDisplayName:FontDefaults.Western;
-        var group=Ui.Stack(8);group.Children.Add(Ui.Text(title,16));var input=new AutoSuggestBox{PlaceholderText=$"默认：{defaultName}（内置），也可搜索电脑字体",Text=selected??""};Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input,title);InstalledFont[] fonts=[];
-        void Suggest(){var query=input.Text.Trim();var matches=fonts.Where(f=>f.DisplayName.Contains(query,StringComparison.OrdinalIgnoreCase)||f.Family.Contains(query,StringComparison.OrdinalIgnoreCase)).Take(80).Select(f=>f.Family).ToArray();input.ItemsSource=matches;input.IsSuggestionListOpen=query.Length>0&&matches.Length>0;}
-        input.Loaded+=async(_,_)=>{fonts=await App.Instance.Fonts.Get();};
+        var group=Ui.Stack(8);group.Children.Add(Ui.Text(title,16));
+        var input=new AutoSuggestBox{PlaceholderText=$"默认：{defaultName}（内置），也可搜索电脑字体",Text=selected??"",
+            DisplayMemberPath=nameof(InstalledFont.DisplayName),TextMemberPath=nameof(InstalledFont.DisplayName)};
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input,title);InstalledFont[] fonts=[];
+        string Display(string family)=>fonts.FirstOrDefault(f=>f.Family.Equals(family,StringComparison.OrdinalIgnoreCase))?.DisplayName??family;
+        void Suggest()
+        {
+            var query=input.Text.Trim();
+            var matches=fonts.Where(f=>f.Matches(query)).Take(80).ToArray();
+            input.ItemsSource=matches;
+            input.IsSuggestionListOpen=query.Length>0&&matches.Length>0;
+        }
+        input.Loaded+=async(_,_)=>
+        {
+            try
+            {
+                var choices=await App.Instance.Fonts.Get();
+                if(page!=_pageRevision||!input.IsLoaded)return;
+                fonts=choices;
+                if(attempt==0&&input.Text==selected&&selected!=null)input.Text=Display(selected);
+            }
+            catch(Exception ex){App.Log("settings-fonts",ex);}
+        };
         _fontPickers.Add(input);
-        input.TextChanged+=(_,e)=>{if(e.Reason==AutoSuggestionBoxTextChangeReason.UserInput)Suggest();};
+        input.TextChanged+=(_,e)=>{if(e.Reason==AutoSuggestionBoxTextChangeReason.UserInput){++attempt;Suggest();}};
         input.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,_)=>{if(fonts.Length>0)Suggest();}),true);
         input.KeyDown+=(_,e)=>{if(e.Key==Windows.System.VirtualKey.Down)Suggest();if(e.Key==Windows.System.VirtualKey.Escape)input.IsSuggestionListOpen=false;};
-        void Apply(string family){update(family);App.Instance.Save();input.IsSuggestionListOpen=false;}
-        input.SuggestionChosen+=(_,e)=>{if(e.SelectedItem is string family)Apply(family);};
-        input.QuerySubmitted+=async(_,e)=>{if(await App.Instance.Fonts.Resolve(e.QueryText) is {} family)Apply(family);};
-        group.Children.Add(input);var reset=new Button{Content=Ui.Text($"恢复默认：{defaultName}",12),HorizontalAlignment=HorizontalAlignment.Left};reset.Click+=(_,_)=>{update(null);input.Text="";input.IsSuggestionListOpen=false;App.Instance.Save();};group.Children.Add(reset);_page.Children.Add(group);
+        void Apply(string family){if(!CanCommitControl(input,page))return;update(family);input.Text=Display(family);App.Instance.Save();input.IsSuggestionListOpen=false;}
+        input.SuggestionChosen+=(_,e)=>{if(e.SelectedItem is InstalledFont font){++attempt;Apply(font.Family);}};
+        input.QuerySubmitted+=async(_,e)=>
+        {
+            if(!CanCommitControl(input,page))return;
+            var query=++attempt;
+            var visibility=VisibilityRevision;
+            try
+            {
+                if(await App.Instance.Fonts.Resolve(e.QueryText) is {} family&&query==attempt&&visibility==VisibilityRevision)Apply(family);
+            }
+            catch(Exception ex){App.Log("settings-fonts",ex);}
+        };
+        group.Children.Add(input);var reset=new Button{Content=Ui.Text($"恢复默认：{defaultName}",12),HorizontalAlignment=HorizontalAlignment.Left};reset.Click+=(_,_)=>{++attempt;update(null);input.Text="";input.IsSuggestionListOpen=false;App.Instance.Save();};group.Children.Add(reset);_page.Children.Add(group);
     }
     private void ClearFontFocus(object sender,Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {

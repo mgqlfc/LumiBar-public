@@ -5,9 +5,12 @@ namespace LumiBar;
 
 internal static class AtomicStore
 {
-    public static void Write(string path, string text, bool backup = false)
+    private static readonly object[] CommitLocks=Enumerable.Range(0,64).Select(_=>new object()).ToArray();
+
+    public static void Write(string path, string text, bool backup = false, bool createOnly = false)
     {
-        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        path = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(path)!;
         Directory.CreateDirectory(directory);
         var temporary = Path.Combine(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         try
@@ -18,15 +21,38 @@ internal static class AtomicStore
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path)) File.Replace(temporary, path, backup ? path + ".bak" : null, true);
-            else File.Move(temporary, path);
+            lock(CommitLocks[StringComparer.OrdinalIgnoreCase.GetHashCode(path)&(CommitLocks.Length-1)])
+            {
+                if(createOnly)File.Move(temporary,path);
+                else Commit(temporary,path,backup?path+".bak":null);
+            }
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally { RemoveTemporary(temporary); }
     }
 
-    public static T? Read<T>(string path) where T : class
+    private static void Commit(string temporary,string path,string? backup)
     {
-        foreach (var candidate in new[] { path, path + ".bak" })
+        for(var retry=0;;retry++)
+        {
+            if(!File.Exists(path))
+            {
+                try{File.Move(temporary,path);return;}
+                catch(IOException) when(retry<4&&File.Exists(path)){continue;}
+            }
+            try{File.Replace(temporary,path,backup,true);return;}
+            catch(FileNotFoundException) when(retry<4){}
+        }
+    }
+
+    internal static void RemoveTemporary(string temporary)
+    {
+        try{File.Delete(temporary);}
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){}
+    }
+
+    public static T? Read<T>(string path,bool includeBackup=true) where T : class
+    {
+        foreach (var candidate in includeBackup ? new[] { path,path+".bak" } : new[] { path })
         {
             try
             {

@@ -17,6 +17,7 @@ internal sealed class WeatherGlyph : Canvas
     private readonly RectangleGeometry _cellClip=new();
     private readonly double _size;
     private int _cell;
+    private bool _waitingForGeometry;
     internal WeatherGlyph(int code=0,bool? isDay=true,double size=24)
     {
         _size=size;Width=size;Height=size;IsHitTestVisible=false;
@@ -24,8 +25,9 @@ internal sealed class WeatherGlyph : Canvas
         _atlas??=new BitmapImage(new Uri("ms-appx:///Assets/weather-icons-clean.png"));
         _image=new Image{Source=_atlas,Width=size*4,Height=size*4,Stretch=Stretch.Fill};
         _image.Clip=_cellClip;
-        Children.Add(_image);Update(code,isDay);
-        if(_geometry==null){_image.Opacity=0;_=LoadGeometry();}
+        Children.Add(_image);
+        if(_geometry==null)_image.Opacity=0;
+        Update(code,isDay);
     }
     internal void Update(int code,bool? isDay)
     {
@@ -43,6 +45,7 @@ internal sealed class WeatherGlyph : Canvas
             _=>4
         };
         PositionArtwork();
+        if(_geometry==null&&!_waitingForGeometry)_=LoadGeometry();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(this,WeatherNames.Describe(code));
     }
     private void PositionArtwork()
@@ -55,7 +58,12 @@ internal sealed class WeatherGlyph : Canvas
     }
     private async Task LoadGeometry()
     {
-        _geometry=await(_geometryTask??=ReadGeometry());PositionArtwork();_image.Opacity=1;
+        _waitingForGeometry=true;
+        var pending=_geometryTask??=ReadGeometry();
+        var measured=await pending;
+        if(measured!=null)_geometry=measured;
+        else if(ReferenceEquals(_geometryTask,pending))_geometryTask=null;
+        PositionArtwork();_image.Opacity=1;_waitingForGeometry=false;
     }
     private static async Task<AtlasGeometry?> ReadGeometry()
     {
