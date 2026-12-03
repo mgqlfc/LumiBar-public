@@ -8,8 +8,12 @@ internal class SurfaceWindow : Window
 {
     internal Grid Root=new();internal Grid Body=new();internal Grid LightHost=new(){IsHitTestVisible=false};internal bool IsOpen=>_lifetime.IsOpen;internal bool KeepOpen;
     private readonly bool _capsule;private readonly SurfaceLifetime _lifetime=new();private int _activationRevision;
+    private bool _yieldedTopmost;
+    private (string? Chinese,string? Western)? _fontSelection;
     internal long VisibilityRevision=>_lifetime.Revision;
     internal bool CanDismiss(long revision)=>_lifetime.CanDismiss(revision)&&!KeepOpen;
+    internal bool HasLightDismissPopup()=>Root.XamlRoot is {} root&&
+        VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup=>popup.IsOpen&&popup.IsLightDismissEnabled);
     private readonly ContentControl _fontHost=new(){HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
     private Grid _visualRoot=null!;
     internal event Action<bool>? SurfaceVisibilityChanged;
@@ -36,20 +40,55 @@ internal class SurfaceWindow : Window
                 {
                     if(App.Instance.Exiting)return;
                     var activation=++_activationRevision;
-                    if(e.WindowActivationState!=WindowActivationState.Deactivated||!IsOpen)return;
+                    if(e.WindowActivationState!=WindowActivationState.Deactivated)
+                    {
+                        if(IsOpen&&Native.ForegroundWithin(this))RestoreYieldedTopmost();
+                        return;
+                    }
+                    if(!IsOpen||HasLightDismissPopup()||this is SettingsWindow&&App.Instance.TrayIconUnderPointer)return;
                     var revision=VisibilityRevision;
                     await Task.Delay(80);
                     if(App.Instance.Exiting||activation!=_activationRevision||!CanDismiss(revision)||
-                       Native.ForegroundWithin(this)||this is SettingsWindow&&App.Instance.LyricLibraryIsForeground)return;
+                       Native.ForegroundWithin(this)||this is SettingsWindow&&
+                       (App.Instance.LyricLibraryIsForeground||App.Instance.TrayIconUnderPointer))return;
                     App.Trace("surface",$"Deactivate {Title} revision={revision}");
                     HideSurface();
                 }
                 catch(Exception ex){App.Log("surface-activation",ex);}
             };
-            Root.KeyDown+=(_,e)=>{if(e.Key==Windows.System.VirtualKey.Escape&&ShouldDismissOnEscape())HideSurface();};
+            Root.KeyDown+=(_,e)=>
+            {
+                if(e.Key!=Windows.System.VirtualKey.Escape||HasLightDismissPopup()||!ShouldDismissOnEscape())return;
+                e.Handled=true;
+                HideSurface();
+            };
         }
     }
-    internal void ShowSurface(bool activate=true,bool animateEnter=true,bool fromPreview=false){_lifetime.Show();var visual=Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(_visualRoot);visual.StopAnimation("Opacity");visual.Opacity=1;(SystemBackdrop as GlassBackdrop)?.Show();if(activate)Activate();Native.Show(this);Native.RefreshChrome(this);SurfaceVisibilityChanged?.Invoke(true);Ui.Enter(Body,animateEnter&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled,fromPreview);if(!_capsule)App.Trace("surface",$"Show {Title} revision={VisibilityRevision}");}
+    internal void YieldTopmost()
+    {
+        if(!_capsule&&!_yieldedTopmost)_yieldedTopmost=Native.SetTopmost(this,false);
+    }
+    private void RestoreYieldedTopmost()
+    {
+        if(_yieldedTopmost&&Native.SetTopmost(this,true))_yieldedTopmost=false;
+    }
+    internal void ActivateSurface()
+    {
+        Activate();
+        if(Native.ForegroundWithin(this))RestoreYieldedTopmost();
+    }
+    internal void ShowSurface(bool activate=true,bool animateEnter=true,bool fromPreview=false)
+    {
+        _lifetime.Show();
+        var visual=Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(_visualRoot);
+        visual.StopAnimation("Opacity");visual.Opacity=1;
+        (SystemBackdrop as GlassBackdrop)?.Show();
+        if(activate)ActivateSurface();
+        Native.Show(this);Native.RefreshChrome(this);
+        SurfaceVisibilityChanged?.Invoke(true);
+        Ui.Enter(Body,animateEnter&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled,fromPreview);
+        if(!_capsule)App.Trace("surface",$"Show {Title} revision={VisibilityRevision}");
+    }
     internal void HideImmediately()
     {
         if(!IsOpen&&!Native.IsWindowVisible(WinRT.Interop.WindowNative.GetWindowHandle(this)))return;
@@ -98,7 +137,16 @@ internal class SurfaceWindow : Window
         try{SurfaceVisibilityChanged?.Invoke(false);}
         catch(Exception ex){App.Log("surface-hide-notify",ex);}
     }
-    internal void ApplyFont(){_fontHost.FontFamily=Typography.Default;Typography.Refresh(Root);}
+    internal bool ApplyFont()
+    {
+        var prefs=App.Instance.Prefs;
+        var selection=(prefs.ChineseFontFamily,prefs.WesternFontFamily);
+        if(_fontSelection==selection)return false;
+        _fontSelection=selection;
+        _fontHost.FontFamily=Typography.Default;
+        Typography.Refresh(Root);
+        return true;
+    }
 }
 
 

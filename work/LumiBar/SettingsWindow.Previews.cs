@@ -8,6 +8,16 @@ namespace LumiBar;
 internal sealed partial class SettingsWindow
 {
     private Action? _syncSamplePreview;
+    private readonly SolidColorBrush _previewGlass=new();
+
+    internal void RefreshPreviewGlass()
+    {
+        var light=Root.ActualTheme!=ElementTheme.Dark;
+        var wash=GlassDensity.WashOpacity(App.Instance.Prefs.GlassOpacity,light);
+        var baseline=light?.49:.46;
+        var alpha=(byte)Math.Round(255*(baseline+wash*(1-baseline)));
+        _previewGlass.Color=light?ColorHelper.FromArgb(alpha,255,255,255):ColorHelper.FromArgb(alpha,30,43,68);
+    }
 
     private void AddIndependentPreview(bool weather)
     {
@@ -29,7 +39,7 @@ internal sealed partial class SettingsWindow
             var sample=Ui.Row(7);
             sample.HorizontalAlignment=HorizontalAlignment.Left;
             sample.VerticalAlignment=VerticalAlignment.Center;
-            var inside=new Border{Child=sample,Padding=new Thickness(9,3,9,3),CornerRadius=new CornerRadius(17),Background=Ui.AccentBrush(33),
+            var inside=new Border{Child=sample,Padding=new Thickness(9,3,9,3),CornerRadius=new CornerRadius(17),Background=_previewGlass,
                 HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center};
             if(weather)
             {
@@ -52,8 +62,9 @@ internal sealed partial class SettingsWindow
                     if(lyrics)
                     {
                         var dark=Root.ActualTheme==ElementTheme.Dark;
-                        first.Foreground=Ui.Brush(dark?ColorHelper.FromArgb(255,179,210,255):ColorHelper.FromArgb(255,40,83,147));
-                        second.Foreground=Ui.Brush(dark?ColorHelper.FromArgb(255,221,192,250):ColorHelper.FromArgb(255,111,67,146));
+                        var palette=AccentTheme.Current;
+                        first.Foreground=Ui.Brush(AccentTheme.Color(dark?palette.DarkInk:palette.LightInk));
+                        second.Opacity=.8;
                     }
                     labels.Children.Add(first);labels.Children.Add(second);
                     sample.Children.Add(labels);
@@ -66,12 +77,14 @@ internal sealed partial class SettingsWindow
         {
             var index=buttons.Count;
             var button=new Button{Content=label,Tag=index,Padding=new Thickness(8,3,8,3),FontSize=12,MinHeight=26,BorderThickness=new Thickness(0)};
+            Ui.PressFeedback(button);
             button.Click+=(_,_)=>Display(index);
             options.Children.Add(button);buttons.Add(button);
         }
         var preview=Ui.Text("样式预览",12,.8);preview.Margin=new Thickness(0,0,5,0);options.Children.Insert(0,preview);
         container.Children.Add(options);container.Children.Add(viewport);_page.Children.Add(container);
         _syncSamplePreview=()=>{if(last!=Snapshot())Display(selected);};
+        RefreshPreviewGlass();
         Display(0);
     }
 }

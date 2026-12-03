@@ -189,21 +189,39 @@ internal static class LibraryPortRegression
             "Unsynced lyrics leave the capsule metadata visible");
         check(timeline.Read(5.5,0,45) is {LineProgress:.5}&&timeline.Read(9,0,45) is {LineProgress:0},
             "Capsule segments use vocal duration and stay on their first phrase in gaps");
-        static CapsuleLyricPage[] Pages(string text,int width,params int[] words)=>
-            CapsuleLyricPages.Split(text,width,value=>new System.Globalization.StringInfo(value).LengthInTextElements,_=>words);
+        static CapsuleLyricPage[] Pages(string text,int width)=>
+            CapsuleLyricPages.Split(text,width,value=>new System.Globalization.StringInfo(value).LengthInTextElements);
         check(Pages("A short line",20).SequenceEqual([new CapsuleLyricPage(0,"A short line")]),
             "Capsule pagination preserves text that fits in the previously measured row");
         check(Pages("Come along, take the road",13).Select(page=>page.Text)
                 .SequenceEqual(["Come along,","take the road"]),
             "Overlong Latin lyrics split at punctuation and spaces");
-        check(Pages("夜色渐深，我们回家。",6,2,4,7,9).Select(page=>page.Text)
+        check(Pages("Drive away it's the same,drive away it's the same",45).SequenceEqual(
+                [new(0,"Drive away it's the same,"),new(25,"drive away it's the same")]),
+            "Repeated English clauses split at the comma even without a space and leave no one-word tail");
+        check(Pages("夜色渐深，我们回家。",6).Select(page=>page.Text)
                 .SequenceEqual(["夜色渐深，","我们回家。"]),
-            "Mandarin lyric punctuation stays with the preceding phrase");
-        check(Pages("我们的月光终会到来",5,3,5,7,9).Select(page=>page.Text)
-                .SequenceEqual(["我们的月光","终会到来"]),
-            "Unspaced lyrics use supplied Mandarin word breaks");
-        check(Pages("🎤👩🏽‍🎤e\u0301",1).Select(page=>page.Text).SequenceEqual(["🎤","👩🏽‍🎤","e\u0301"]),
-            "An oversized unit falls back to whole graphemes and keeps accents and joined emoji intact");
+            "Mandarin lyric and translation clauses keep punctuation with the preceding phrase");
+        check(Pages("我们的月光终会到来",5).SequenceEqual([new(0,"我们的月光终会到来")])&&
+            Pages("在这样的夜里想见你，啊",11).SequenceEqual([new(0,"在这样的夜里想见你，啊")])&&
+            Pages("I know you came back, tonight",22).SequenceEqual([new(0,"I know you came back, tonight")]),
+            "Unpunctuated lyrics and fragments with an isolated tail fall back to scrolling the whole line");
+        check(Pages("I think you'll be here, and we can stay, forever",26).Select(page=>page.Text)
+                .SequenceEqual(["I think you'll be here,","and we can stay, forever"]),
+            "The planner joins a tiny fragment to its adjacent clause when it fits");
+        check(Pages("🎤👩🏽‍🎤e\u0301",1).SequenceEqual([new(0,"🎤👩🏽‍🎤e\u0301")])&&
+            Pages("I waited until 3.14 before you came",21).Length==1&&
+            Pages("I waited for Dr. Moon to arrive",20).Length==1&&
+            Pages("You said \"we can stay, town is safe\"",24).Length==1,
+            "Emoji, accents, decimals, abbreviated titles and punctuation inside quotes do not force artificial breaks");
+        check(Pages("“我仍听见你的声音。”然后我看着月亮。",13).Select(page=>page.Text)
+                .SequenceEqual(["“我仍听见你的声音。”","然后我看着月亮。"]),
+            "A complete quotation may split after its closing quote without stranding the quote");
+        check(Pages("遠くへ歩いて、明日を待とう。",8).Select(page=>page.Text)
+                .SequenceEqual(["遠くへ歩いて、","明日を待とう。"])&&
+            Pages("‘We can stay,still we walk home",21).Select(page=>page.Text)
+                .SequenceEqual(["‘We can stay,","still we walk home"]),
+            "Japanese punctuation divides complete phrases and an unmatched quote does not hide other boundaries");
         var page=new CapsuleLyricPage(5,"BCD");
         check(page.Project(new CapsuleLyricSweep(3,9,.5))==new CapsuleLyricSweep(0,3,1d/3)&&
             page.Project(new CapsuleLyricSweep(8,9,.5))==new CapsuleLyricSweep(3,3,0),

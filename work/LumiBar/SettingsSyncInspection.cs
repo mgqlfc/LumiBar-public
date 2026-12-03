@@ -11,6 +11,7 @@ internal sealed partial class SettingsWindow
     internal Dictionary<string,double> InspectSettingsRanges()=>InspectSettingsRangeControls().ToDictionary(s=>AutomationProperties.GetName(s),s=>s.Value);
     internal (bool Compact,int Colors,int ColorRows,double ViewportWidth) InspectAppearanceWidth()=>
         (_compactNavigation,_accentOptions.Count,_accentOptions.Select(Grid.GetRow).Distinct().Count(),_pageScroll.ViewportWidth);
+    internal byte InspectPreviewGlassAlpha()=>_previewGlass.Color.A;
     internal List<Slider> InspectSettingsRangeControls()
     {
         var values=new List<Slider>();var seen=new HashSet<DependencyObject>();
@@ -63,6 +64,17 @@ public partial class App
             Record("A hidden current-page callback cannot overwrite settings",Math.Abs(Prefs.GlassOpacity-.69)<1e-8&&Math.Abs(saved.GlassOpacity-.69)<1e-8,new{actual=Prefs.GlassOpacity,saved=saved.GlassOpacity});
 
             OpenSettings();await Task.Delay(250);
+            var shownRevision=SettingsWindow.VisibilityRevision;
+            OpenSettings();
+            Record("Opening already visible settings does not replay its reveal",
+                shownRevision==SettingsWindow.VisibilityRevision,new{before=shownRevision,after=SettingsWindow.VisibilityRevision});
+
+            var glassAlpha=SettingsWindow.InspectPreviewGlassAlpha();
+            var glass=SettingsWindow.InspectSettingsRangeControls().Single(s=>AutomationProperties.GetName(s)=="玻璃密度");
+            glass.Value=.85;
+            await Task.Delay(350);
+            var denser=SettingsWindow.InspectPreviewGlassAlpha();
+            Record("Live glass preview changes density",denser>glassAlpha,new{before=glassAlpha,after=denser});
             var wide=SettingsWindow.InspectAppearanceWidth();
             var windowSize=SettingsWindow.AppWindow.Size;
             var scale=Math.Max(1,Native.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(SettingsWindow))/96d);
@@ -73,6 +85,15 @@ public partial class App
                 narrow.Compact&&narrow.Colors==9&&narrow.ColorRows>1&&narrow.ViewportWidth>200,
                 new{wide.Compact,wide.Colors,wide.ColorRows,narrowCompact=narrow.Compact,narrowColors=narrow.Colors,
                     narrowRows=narrow.ColorRows,narrowViewport=narrow.ViewportWidth});
+            SettingsWindow.InspectSettingsPage("音乐与歌词");await Task.Delay(150);
+            var controls=SettingsWindow.InspectSettingsRangeControls();
+            controls.Single(s=>AutomationProperties.GetName(s)=="频谱响应").Value=.5+7*.1;
+            controls.Single(s=>AutomationProperties.GetName(s)=="歌词字号").Value=Math.BitDecrement(26);
+            await Task.Delay(400);
+            saved=Preferences.Load();
+            Record("Slider saves the displayed step without stray decimals",
+                Prefs.Sensitivity==1.2&&saved.Sensitivity==1.2&&Prefs.LyricsFontSize==26&&saved.LyricsFontSize==26,
+                new{Prefs.Sensitivity,Prefs.LyricsFontSize,savedSensitivity=saved.Sensitivity,savedLyricsFontSize=saved.LyricsFontSize});
         }catch(Exception ex){Record("Inspection completes",false,new{error=ex.ToString()});}
         finally{
             File.WriteAllText(Path.Combine(Preferences.DataPath,"settings-sync-result.json"),JsonSerializer.Serialize(new{pass=passed,results},new JsonSerializerOptions{WriteIndented=true}));

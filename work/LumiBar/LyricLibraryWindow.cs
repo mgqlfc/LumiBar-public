@@ -1,4 +1,5 @@
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -19,6 +20,7 @@ internal sealed partial class LyricLibraryWindow : Window
     private readonly GlassDither _glassDither=new();
     private readonly ColumnDefinition _captionInset=new(){Width=new GridLength(0)};
     private readonly Grid _titleHeader=new(){ColumnSpacing=9,MinHeight=42};
+    private (RectInt32 Locate,RectInt32 Switch)? _captionControls;
     private readonly Button _clearSearch=new();
     private readonly Button _filterOptions=new();
     private readonly List<(int Mode,Button Button,TextBlock Count)> _quickFilters=[];
@@ -29,6 +31,7 @@ internal sealed partial class LyricLibraryWindow : Window
     private readonly StackPanel _wordPanel=Ui.Stack(3);
     private readonly StackPanel _songEmptyPanel=Ui.Stack(12);
     private readonly Button _clearFilters=new(){Content="清除筛选",HorizontalAlignment=HorizontalAlignment.Center};
+    private readonly Button _showDeleted=new(){Content="查看已删除",HorizontalAlignment=HorizontalAlignment.Center,Visibility=Visibility.Collapsed};
     private readonly Button _emptyAction=new(){HorizontalAlignment=HorizontalAlignment.Center};
     private readonly Grid _layout=new(){ColumnSpacing=18};
     private readonly Grid _sidebar=new(){RowSpacing=9};
@@ -50,6 +53,8 @@ internal sealed partial class LyricLibraryWindow : Window
     private readonly TextBlock _now=Ui.Text("",12),_feedback=Ui.Text("",12,.88);
     private readonly Border[] _nowBars=Enumerable.Range(0,3).Select(_=>new Border
     {Width=2,Height=3,CornerRadius=new CornerRadius(1),Background=Ui.AccentBrush(),VerticalAlignment=VerticalAlignment.Bottom}).ToArray();
+    private readonly FontIcon _pausedIcon=Ui.Icon("\uE769",11);
+    private readonly StackPanel _meter=Ui.Row(2);
     private bool _meterActive,_foreground;
     private readonly StackPanel _detailHeading=Ui.Stack(5),_batchBar=Ui.Stack(5);
     private readonly LibraryActionsPanel _actions=new();
@@ -61,8 +66,9 @@ internal sealed partial class LyricLibraryWindow : Window
     private TextBox? _editor;
     private TextBlock? _offsetReadout;
     private Button? _earlier,_later,_offsetButton;
+    private Button? _chooseLyrics,_editLyrics;
     private Border? _offsetResetIcon;
-    private bool _offsetHovered,_compactFollow;
+    private bool _offsetHovered,_compactFollow,_wordInspectorAvailable;
     private TextBlock? _detailTitle,_detailMetadata;
     private LibraryActionsPanel? _detailTags;
     private string[] _tagLabels=[];
@@ -73,6 +79,7 @@ internal sealed partial class LyricLibraryWindow : Window
     private Windows.UI.Color? _lastHeroColor;
     private readonly Border _feedbackStrip=new(){Padding=new Thickness(10,5,10,5),CornerRadius=new CornerRadius(9),Visibility=Visibility.Collapsed};
     private readonly Grid _feedbackHost=new();
+    private readonly RectangleGeometry _feedbackClip=new();
     private Storyboard? _feedbackExit;
     private Microsoft.UI.Dispatching.DispatcherQueueTimer? _feedbackDismissal;
     private readonly FontIcon _feedbackIcon=Ui.Icon("\uE946",12);
@@ -130,6 +137,7 @@ internal sealed partial class LyricLibraryWindow : Window
         drag.Children.Add(title);
         heading.Children.Add(drag);
         var dragSpace=new Grid{Background=Ui.Brush(Colors.Transparent)};
+        heading.Background=Ui.Brush(Colors.Transparent);
         Grid.SetColumn(dragSpace,2);heading.Children.Add(dragSpace);
         Grid.SetColumn(_paneSwitch,3);heading.Children.Add(_paneSwitch);
         Grid.SetColumn(_locate,1);heading.Children.Add(_locate);
@@ -144,17 +152,18 @@ internal sealed partial class LyricLibraryWindow : Window
         var nowBar=new Grid{ColumnSpacing=7};
         nowBar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         nowBar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        var meter=Ui.Row(2);
-        meter.Height=12;
-        meter.VerticalAlignment=VerticalAlignment.Center;
-        foreach(var bar in _nowBars)meter.Children.Add(bar);
-        nowBar.Children.Add(meter);
+        var playbackIcon=new Grid{Width=12,Height=12,VerticalAlignment=VerticalAlignment.Center};
+        foreach(var bar in _nowBars)_meter.Children.Add(bar);
+        playbackIcon.Children.Add(_meter);playbackIcon.Children.Add(_pausedIcon);
+        nowBar.Children.Add(playbackIcon);
         Grid.SetColumn(_now,1);nowBar.Children.Add(_now);
         _now.TextWrapping=TextWrapping.NoWrap;_now.MaxLines=1;_now.TextTrimming=TextTrimming.CharacterEllipsis;
         _locate.Content=nowBar;
         ConfigureButton(_clearFilters,"清除关键词、歌词状态和来源筛选");
+        ConfigureButton(_showDeleted);
         ConfigureButton(_emptyAction);
         _clearFilters.Click+=(_,_)=>ResetFilters();
+        _showDeleted.Click+=(_,_)=>{ResetFilters(apply:false);_filterMode=9;ApplyFilter();};
         _emptyAction.Click+=async(_,_)=>await RunAction("打开歌词操作",async()=>
         {
             if(_entry is not {} entry)return;
@@ -165,8 +174,8 @@ internal sealed partial class LyricLibraryWindow : Window
         _paneSwitch.Click+=(_,_)=>ShowCompactPane(!_showCompactDetail);
         _locate.Click+=async(_,_)=>await RunAction("定位当前曲",()=>Locate());
         _root.Children.Add(heading);
-        StyleLibraryList(_songs,songRows:true);
-        StyleLibraryList(_timeline);
+        StyleLibraryList(_songs);
+        StyleLibraryList(_timeline,showSelectionIndicator:false);
         StyleLibraryList(_wordInspector);
         ConfigureButton(_follow,"保持当前播放的歌词可见");
         _follow.CornerRadius=new CornerRadius(14);
@@ -191,6 +200,8 @@ internal sealed partial class LyricLibraryWindow : Window
         Grid.SetRow(_feedbackHost,2);
         _feedback.MaxLines=2;_feedback.TextTrimming=TextTrimming.CharacterEllipsis;
         _feedbackHost.Children.Add(_feedbackStrip);
+        _feedbackHost.Clip=_feedbackClip;
+        _feedbackHost.SizeChanged+=(_,args)=>_feedbackClip.Rect=new Windows.Foundation.Rect(0,0,args.NewSize.Width,args.NewSize.Height);
         _root.Children.Add(_feedbackHost);
         _feedback.RegisterPropertyChangedCallback(TextBlock.TextProperty,(_,_)=>
         {
@@ -206,6 +217,14 @@ internal sealed partial class LyricLibraryWindow : Window
             _search.Focus(FocusState.Programmatic);_search.SelectAll();e.Handled=true;
         };
         _root.KeyboardAccelerators.Add(searchKey);
+        var save=new KeyboardAccelerator{Key=VirtualKey.S,Modifiers=VirtualKeyModifiers.Control,ScopeOwner=_root};
+        save.Invoked+=async(_,e)=>
+        {
+            if(_editor==null||OperationInProgress)return;
+            e.Handled=true;
+            await RunAction("保存歌词",SaveEditor);
+        };
+        _root.KeyboardAccelerators.Add(save);
         AttachTextEscape(_search,()=>
         {
             if(_search.Text.Length>0)_search.Text="";
@@ -221,7 +240,8 @@ internal sealed partial class LyricLibraryWindow : Window
         Content=_shell;
         if(_usesCustomTitleBar)
         {
-            SetTitleBar(dragSpace);
+            SetTitleBar(heading);
+            heading.LayoutUpdated+=(_,_)=>UpdateCaptionControls(drag);
             UpdateCaptionInsets();
         }
         _root.Loaded+=(_,_)=>{ApplyLibraryFont(_root);RefreshVisualTheme();};
@@ -337,6 +357,36 @@ internal sealed partial class LyricLibraryWindow : Window
         _titleHeader.MinHeight=Math.Max(42,window.TitleBar.Height/scale);
     }
 
+    private void UpdateCaptionControls(FrameworkElement fallback)
+    {
+        if(!_usesCustomTitleBar||_titleHeader.XamlRoot is not {} root)return;
+        var scale=root.RasterizationScale;
+        RectInt32 Bounds(FrameworkElement element)
+        {
+            if(element.Visibility!=Visibility.Visible||element.ActualWidth<=0)return default;
+            var origin=element.TransformToVisual(_shell).TransformPoint(new(0,0));
+            var x=(int)Math.Floor(origin.X*scale);
+            var y=(int)Math.Floor(origin.Y*scale);
+            return new RectInt32(x,y,(int)Math.Ceiling((origin.X+element.ActualWidth)*scale)-x,
+                (int)Math.Ceiling((origin.Y+element.ActualHeight)*scale)-y);
+        }
+
+        var controls=(Locate:Bounds(_locate),Switch:Bounds(_paneSwitch));
+        if(_captionControls is {} previous&&previous.Equals(controls))return;
+        try
+        {
+            InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(
+                NonClientRegionKind.Passthrough,new[]{controls.Locate,controls.Switch}.Where(rect=>rect.Width>0).ToArray());
+            _captionControls=controls;
+        }
+        catch(System.Runtime.InteropServices.COMException)
+        {
+            // Keep the title itself draggable if pass-through regions are unavailable.
+            SetTitleBar(fallback);
+            _captionControls=controls;
+        }
+    }
+
     private void StopFeedbackDismissal()
     {
         _feedbackDismissal?.Stop();
@@ -397,7 +447,13 @@ internal sealed partial class LyricLibraryWindow : Window
         ToolTipService.SetToolTip(_feedback,message);
         if(message.Length==0)return;
         var error=message.Contains("失败",StringComparison.Ordinal)||message.Contains("无法",StringComparison.Ordinal);
-        var warning=message.Contains("重试",StringComparison.Ordinal)||message.Contains("保留",StringComparison.Ordinal);
+        if(new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+        {
+            _feedbackStrip.Background=null;
+            _feedbackIcon.Glyph=error?"\uEA39":"\uE946";
+            return;
+        }
+        var warning=message.Contains("重试",StringComparison.Ordinal);
         _feedbackIcon.Glyph=error?"\uEA39":warning?"\uE7BA":"\uE946";
         var color=error?ColorHelper.FromArgb(255,215,91,109):warning?
             ColorHelper.FromArgb(255,199,145,64):AccentTheme.Color(AccentTheme.Current.Middle);
@@ -458,9 +514,8 @@ internal sealed partial class LyricLibraryWindow : Window
 
     private void ShowAndActivate()
     {
-        // Settings stays visible while the library is in front; remove its topmost band
-        // so it cannot cover the editor or a draft confirmation.
-        if(Owner.SettingsWindow.IsOpen)Native.DropTopmost(Owner.SettingsWindow);
+        if(Owner.SettingsWindow.IsOpen)Owner.SettingsWindow.YieldTopmost();
+        if(Owner.MusicWindow.IsOpen)Owner.MusicWindow.YieldTopmost();
         AppWindow.Show();
         if(AppWindow.Presenter is OverlappedPresenter {State:OverlappedPresenterState.Minimized} presenter)
             presenter.Restore();
@@ -471,7 +526,7 @@ internal sealed partial class LyricLibraryWindow : Window
     {
         var compact=width<710;
         if(compact!=_compact)_root.Padding=compact?new Thickness(12,_usesCustomTitleBar?3:10,12,12):new Thickness(18,_usesCustomTitleBar?3:12,18,14);
-        _locate.MaxWidth=compact?136:210;
+        _locate.MaxWidth=compact?Math.Clamp(width-370,90,136):210;
         _compact=compact;
         _layout.ColumnSpacing=_compact?0:18;
         _layout.ColumnDefinitions[0].Width=_compact?new GridLength(1,GridUnitType.Star):new GridLength(Math.Clamp(width*.34,248,314));
@@ -594,12 +649,12 @@ internal sealed partial class LyricLibraryWindow : Window
         var summary=new Grid{ColumnSpacing=8};
         summary.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         summary.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        var shortcuts=new LibraryActionsPanel();
+        var shortcuts=new LibraryActionsPanel{Gap=4};
         foreach(var mode in new[]{0,4,3,1})
         {
             var button=new Button();
             ConfigureButton(button);
-            button.Padding=new Thickness(6,3,6,3);
+            button.Padding=new Thickness(4,3,4,3);
             var label=Ui.Row(3);
             var count=Ui.Tabular(Ui.Text("",11,.82));
             label.Children.Add(Ui.Text(Filters[mode],11));label.Children.Add(count);
@@ -617,7 +672,7 @@ internal sealed partial class LyricLibraryWindow : Window
         _songsEmpty.IsHitTestVisible=false;
         _songEmptyPanel.VerticalAlignment=VerticalAlignment.Center;
         _songEmptyPanel.Children.Add(EmptyGlyph("\uE721"));
-        _songEmptyPanel.Children.Add(_songsEmpty);_songEmptyPanel.Children.Add(_clearFilters);
+        _songEmptyPanel.Children.Add(_songsEmpty);_songEmptyPanel.Children.Add(_clearFilters);_songEmptyPanel.Children.Add(_showDeleted);
         Grid.SetRow(_songEmptyPanel,2);_sidebar.Children.Add(_songEmptyPanel);
         _songs.SelectionChanged+=SongSelectionChanged;
         _songs.ContainerContentChanging+=(_,args)=>
@@ -715,11 +770,26 @@ internal sealed partial class LyricLibraryWindow : Window
     private void ArrangeFollowButton(double width)
     {
         var compact=width<480;
-        if(compact==_compactFollow)return;
-        _compactFollow=compact;
-        _follow.Width=compact?34:double.NaN;
-        _follow.Padding=compact?new Thickness(0):new Thickness(9,5,9,5);
-        UpdateFollowButton();
+        if(compact!=_compactFollow)
+        {
+            _compactFollow=compact;
+            _follow.Width=compact?34:double.NaN;
+            _follow.Padding=compact?new Thickness(0):new Thickness(9,5,9,5);
+            UpdateFollowButton();
+        }
+        Fit(_chooseLyrics,"切换歌词","\uE8A9");
+        Fit(_editLyrics,"编辑","\uE70F");
+
+        void Fit(Button? button,string label,string glyph)
+        {
+            if(button==null)return;
+            var iconOnly=width<430;
+            if(Equals(button.Tag,iconOnly))return;
+            button.Tag=iconOnly;
+            button.Content=iconOnly?Ui.Icon(glyph,14):ButtonLabel(label,glyph);
+            button.Width=iconOnly?34:double.NaN;
+            button.Padding=iconOnly?new Thickness(0):new Thickness(7,5,7,5);
+        }
     }
 
     private void UpdateFollowButton()
@@ -817,13 +887,14 @@ internal sealed partial class LyricLibraryWindow : Window
     {
         var enabled=!OperationInProgress&&!_locating&&!_selecting;
         _songs.IsEnabled=_search.IsEnabled=_filter.IsEnabled=_sort.IsEnabled=_source.IsEnabled=enabled;
-        _paneSwitch.IsEnabled=_clearFilters.IsEnabled=_clearSearch.IsEnabled=_filterOptions.IsEnabled=enabled;
+        _paneSwitch.IsEnabled=_clearFilters.IsEnabled=_clearSearch.IsEnabled=_filterOptions.IsEnabled=_showDeleted.IsEnabled=enabled;
         foreach(var (_,button,_) in _quickFilters)button.IsEnabled=enabled;
         if(_cleanupDuplicates!=null)_cleanupDuplicates.IsEnabled=enabled&&_editor==null&&!_multiple;
         _locate.IsEnabled=enabled&&Owner.Track!=null;
         _timeline.IsEnabled=_wordInspector.IsEnabled=enabled;
         _emptyAction.IsEnabled=enabled;
         foreach(var button in _actions.Children.OfType<Button>())button.IsEnabled=enabled;
+        _wordInspectorToggle.IsEnabled=enabled&&_wordInspectorAvailable;
         foreach(var button in _batchBar.Children.OfType<Button>().Concat(
             _batchBar.Children.OfType<Panel>().SelectMany(panel=>panel.Children.OfType<Button>())))
             if(button!=_cancelBatch)button.IsEnabled=enabled;
@@ -947,18 +1018,22 @@ internal sealed partial class LyricLibraryWindow : Window
                 _songRows=rows;_songs.ItemsSource=rows;
                 UpdateSongMarkers(Owner.Track,refresh:true);
             }
-            _songsEmpty.Text=_memory.All(item=>item.Deleted)&&_filterMode!=9&&query.Length==0?
-                "播放一首歌后，可在这里整理歌词。":"没有符合筛选的歌曲";
+            var emptyLibrary=_memory.All(item=>item.Deleted)&&_filterMode!=9&&query.Length==0;
+            _songsEmpty.Text=emptyLibrary?_memory.Length>0?
+                "曲库里没有可用歌曲。可以恢复已删除的记录。":"播放一首歌后，可在这里整理歌词。":"没有符合筛选的歌曲";
+            _showDeleted.Visibility=emptyLibrary&&_memory.Length>0?Visibility.Visible:Visibility.Collapsed;
             _songEmptyPanel.Visibility=_shown.Length==0?Visibility.Visible:Visibility.Collapsed;
             _clearFilters.Visibility=_filterMode!=0||_sourceFilter!=null||query.Length>0?Visibility.Visible:Visibility.Collapsed;
             if(_multiple)
             {
-                for(var i=0;i<_shown.Length;i++)
+                if(_shown.Length>0&&_shown.All(item=>_checked.Contains(item.Key)))_songs.SelectAll();
+                else
                 {
-                    var row=_songs.Items[i];
-                    var include=_checked.Contains(_shown[i].Key);
-                    if(include&&!_songs.SelectedItems.Contains(row))_songs.SelectedItems.Add(row);
-                    if(!include&&_songs.SelectedItems.Contains(row))_songs.SelectedItems.Remove(row);
+                    var selected=_songs.SelectedItems.OfType<SongRow>().ToHashSet();
+                    foreach(var row in selected)
+                        if(!_checked.Contains(row.Key))_songs.SelectedItems.Remove(row);
+                    foreach(var row in _songRows)
+                        if(_checked.Contains(row.Key)&&!selected.Contains(row))_songs.SelectedItems.Add(row);
                 }
             }
             else _songs.SelectedIndex=Array.FindIndex(_shown,item=>item.Key==_entry?.Key);
@@ -1047,8 +1122,8 @@ internal sealed partial class LyricLibraryWindow : Window
         if(_ignoreSelection||OperationInProgress||_selecting||_locating)return;
         if(_multiple)
         {
-            foreach(var item in _shown)_checked.Remove(item.Key);
-            for(var i=0;i<_shown.Length;i++)if(_songs.SelectedItems.Contains(_songs.Items[i]))_checked.Add(_shown[i].Key);
+            foreach(var removed in e.RemovedItems.OfType<SongRow>())_checked.Remove(removed.Key);
+            foreach(var added in e.AddedItems.OfType<SongRow>())_checked.Add(added.Key);
             UpdateBatchLabel();return;
         }
         if(_songs.SelectedItem is not SongRow row||row.Key==_entry?.Key)return;
@@ -1151,6 +1226,7 @@ internal sealed partial class LyricLibraryWindow : Window
     private void RenderDetail()
     {
         _detailHeading.Children.Clear();_actions.Children.Clear();_timeline.ItemsSource=null;_followed=-1;
+        _chooseLyrics=_editLyrics=null;
         _offsetReadout=null;_earlier=_later=_offsetButton=null;_offsetResetIcon=null;_offsetHovered=false;_timingTools=null;
         _detailTitle=_detailMetadata=null;
         _detailTags=null;_tagLabels=[];
@@ -1210,14 +1286,17 @@ internal sealed partial class LyricLibraryWindow : Window
         menuButton.Flyout=TrackMenu();
         _timeline.ContextFlyout=TrackMenu();
         var choose=ButtonFor("切换歌词",()=>_entry is {} current?CandidateDialog(current):Task.CompletedTask,"搜索并预览其他歌词版本","\uE8A9",primary:true);
+        _chooseLyrics=choose;
         choose.Padding=new Thickness(7,5,7,5);
         _actions.Children.Add(choose);
         _actions.Children.Add(_wordInspectorToggle);
         _actions.Children.Add(_timeSlot);
         var edit=ButtonFor("编辑",()=>_entry is {} current?BeginEditor(current):Task.CompletedTask,"编辑歌词原文、译文或时间","\uE70F");
+        _editLyrics=edit;
         edit.Padding=new Thickness(7,5,7,5);
         _actions.Children.Add(edit);
         _actions.Children.Add(menuButton);
+        ArrangeFollowButton(_toolStrip.ActualWidth);
         RefreshTimeline(item,preserveSelection:false);
         UpdatePlayback();
     }
@@ -1379,12 +1458,13 @@ internal sealed partial class LyricLibraryWindow : Window
     private void UpdateWordInspector()
     {
         var selected=_timeline.SelectedIndex;
-        IReadOnlyList<LyricWord>? words=null;
-        if(_editor==null&&_entry is {Instrumental:false,Lines:{} lines}&&selected>=0&&selected<lines.Length)
-            words=lines[selected].Words;
+        var lyrics=_editor==null&&_entry is {Instrumental:false,Deleted:false}?_entry.Lines:null;
+        var words=lyrics!=null&&selected>=0&&selected<lyrics.Length?lyrics[selected].Words:null;
         var available=words?.Any(word=>double.IsFinite(word.Start)&&double.IsFinite(word.End))==true;
-        _wordInspectorToggle.Visibility=available?Visibility.Visible:Visibility.Collapsed;
-        var toggleLabel=_showWordInspector?"收起逐字":"逐字时间";
+        _wordInspectorAvailable=available;
+        _wordInspectorToggle.Visibility=_editor==null&&_entry is {HasWords:true,Instrumental:false,Deleted:false}?Visibility.Visible:Visibility.Collapsed;
+        _wordInspectorToggle.IsEnabled=available&&!OperationInProgress&&!_locating&&!_selecting;
+        var toggleLabel=!available?"这句没有逐字时间":_showWordInspector?"收起逐字":"逐字时间";
         if(!Equals(_wordInspectorToggle.Tag,toggleLabel))
         {
             _wordInspectorToggle.Tag=toggleLabel;
@@ -1485,7 +1565,7 @@ internal sealed partial class LyricLibraryWindow : Window
 
     private sealed class LibraryActionsPanel : Panel
     {
-        private const double Gap=5;
+        internal double Gap{get;init;}=5;
 
         protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size available)
         {
@@ -1558,6 +1638,7 @@ internal sealed partial class LyricLibraryWindow : Window
             {
                 var canReset=offset!=0&&!OperationInProgress;
                 if(offsetButton.IsTabStop!=canReset)offsetButton.IsTabStop=canReset;
+                offsetButton.IsHitTestVisible=canReset;
                 var name=canReset?$"归零歌词时移，当前 {label}":label;
                 if(Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(offsetButton)!=name)
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(offsetButton,name);
@@ -1581,6 +1662,8 @@ internal sealed partial class LyricLibraryWindow : Window
         }
         else if(_meterActive)foreach(var bar in _nowBars)bar.Height=3;
         _meterActive=animate;
+        _meter.Visibility=playing?.Playing==true?Visibility.Visible:Visibility.Collapsed;
+        _pausedIcon.Visibility=playing is {Playing:false}?Visibility.Visible:Visibility.Collapsed;
         var now=playing==null?"暂无播放":$"{(playing.Playing?"正在播放":"已暂停")}  {playing.Title}";
         if(_now.Text!=now)
         {
@@ -1639,7 +1722,8 @@ internal sealed partial class LyricLibraryWindow : Window
         var glow=Owner.Prefs.CoverGlow;
         var color=current?.Cover!=null&&glow?current.Accent:AccentTheme.Color(AccentTheme.Current.Middle);
         if(_displayedCoverGlow==glow&&ReferenceEquals(_displayedCover,current?.Cover)&&_lastHeroColor==color)return;
-        if(_displayedCoverGlow==null||!ReferenceEquals(_displayedCover,current?.Cover))
+        if(_displayedCoverGlow==null||!ReferenceEquals(_displayedCover,current?.Cover)||
+            (current?.Cover==null&&_lastHeroColor!=color))
         {
             var tile=TrackTile(out var image,color);
             _artworkSlot.Content=tile;

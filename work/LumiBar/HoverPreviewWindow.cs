@@ -94,15 +94,25 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
         var scale=Native.GetDpiForWindow(handle)/96d;if(scale<=0)scale=1;
         var width=_music?300:WeatherWidth;var height=_music?(owner.IsLite?164:124):WeatherHeight;
         width+=PopupShadow.Gutter*2;height+=PopupShadow.Gutter*2;
+        var gutter=(int)Math.Round(CapsuleGeometry.Gutter*scale);
         var slot=HoverPlacement.Place(new(work.X,work.Y,work.X+work.Width,work.Y+work.Height),
-            new(rect.Left,rect.Top,rect.Right,rect.Bottom),(int)(width*scale),(int)(height*scale),(int)((8-PopupShadow.Gutter)*scale));
+            new(rect.Left+gutter,rect.Top+gutter,rect.Right-gutter,rect.Bottom-gutter),
+            (int)(width*scale),(int)(height*scale),(int)Math.Round((8-PopupShadow.Gutter)*scale));
         _recoverUntil=0;_outsideSince=0;_owner=owner;_musicControls=_music&&owner.IsLite;
-        Root.RequestedTheme=owner.Root.ActualTheme;(SystemBackdrop as GlassBackdrop)?.Refresh();
+        Root.RequestedTheme=owner.Root.RequestedTheme;(SystemBackdrop as GlassBackdrop)?.Refresh();
+        var hwnd=WinRT.Interop.WindowNative.GetWindowHandle(this);
+        Native.SetWindowPos(hwnd,(nint)(-1),slot.Left,slot.Top,slot.Right-slot.Left,slot.Bottom-slot.Top,0x10);
         if(!Render())return;
-        Native.Place(this,slot.Left,slot.Top,slot.Right-slot.Left,slot.Bottom-slot.Top);
+        var other=_music?App.Instance.WeatherHover:App.Instance.MusicHover;
+        other?.Cancel(immediate:true);
         if(!IsOpen)ShowSurface(false);
     }
-    internal void Cancel(){++_request;++_renderRevision;_recoverUntil=0;_outsideSince=0;HideSurface();}
+    internal void Cancel(bool immediate=false)
+    {
+        ++_request;++_renderRevision;_recoverUntil=0;_outsideSince=0;
+        if(immediate)HideImmediately();
+        else HideSurface();
+    }
     internal bool Render()
     {
         if(App.Instance.Exiting)return false;
@@ -136,7 +146,6 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             for(var i=0;i<3;i++)top.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
             top.Children.Add(new WeatherGlyph(f.Code,f.IsDay,30){VerticalAlignment=VerticalAlignment.Center});
             var city=Ui.Text(a.Prefs.City?.Name??"天气",15);
-            city.MaxWidth=66;
             city.TextTrimming=TextTrimming.CharacterEllipsis;
             city.TextWrapping=TextWrapping.NoWrap;
             city.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
@@ -144,7 +153,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             Grid.SetColumn(city,1);
             top.Children.Add(city);
             var condition=Ui.Text(f.ConditionText??WeatherNames.Describe(f.Code),11,.75);
-            condition.MaxWidth=50;
+            condition.MaxWidth=54;
             condition.TextTrimming=TextTrimming.CharacterEllipsis;
             condition.TextWrapping=TextWrapping.NoWrap;
             condition.VerticalAlignment=VerticalAlignment.Center;
@@ -154,6 +163,10 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             temp.TextWrapping=TextWrapping.NoWrap;
             temp.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
             temp.VerticalAlignment=VerticalAlignment.Center;
+            var unconstrained=new Windows.Foundation.Size(double.PositiveInfinity,38);
+            temp.Measure(unconstrained);
+            condition.Measure(unconstrained);
+            city.MaxWidth=Math.Max(24,WeatherWidth-28-30-21-temp.DesiredSize.Width-condition.DesiredSize.Width);
             Grid.SetColumn(temp,3);
             top.Children.Add(temp);
             content.Children.Add(top);
@@ -193,7 +206,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
                 var label=Ui.Text(note,10,.75);
                 label.TextTrimming=TextTrimming.CharacterEllipsis;
                 label.TextWrapping=TextWrapping.NoWrap;
-                label.MaxWidth=62;
+                label.MaxWidth=68;
                 caption.Children.Add(label);
                 Grid.SetRow(caption,2);
                 cell.Children.Add(caption);

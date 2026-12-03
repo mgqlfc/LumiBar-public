@@ -37,10 +37,21 @@ internal sealed partial class LyricLibraryWindow
             AddCopy("复制专辑名",entry.Album);
             AddCopy("全部复制",string.Join(Environment.NewLine,
                 new[]{entry.Title,entry.Artist,entry.Album}.Where(value=>!string.IsNullOrWhiteSpace(value))));
-            if(!includeLibraryActions||entry.Deleted)return;
+            if(!includeLibraryActions)return;
 
             bool CanChange()=>HasSameTarget()&&!_multiple&&_editor==null;
             menu.Items.Add(new MenuFlyoutSeparator());
+            if(entry.Deleted)
+            {
+                var restore=new MenuFlyoutItem{Text="恢复歌词记录…",FontFamily=Typography.Default,IsEnabled=CanChange()};
+                restore.Click+=async(_,_)=>await RunAction(restore.Text,async()=>
+                {
+                    if(CanChange()&&Service.Library.Find(key) is {Deleted:true} current)
+                        await RestoreDeleted(current,chooseSource:false,keepSelection:true);
+                });
+                menu.Items.Add(restore);
+                return;
+            }
             var instrumental=new MenuFlyoutItem{Text=entry.Instrumental?"取消纯音乐标记":"标记为纯音乐",
                 FontFamily=Typography.Default,IsEnabled=CanChange()};
             instrumental.Click+=async(_,_)=>await RunAction(instrumental.Text,async()=>

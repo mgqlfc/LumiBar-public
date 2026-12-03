@@ -30,8 +30,8 @@ internal sealed class WeatherTrendChart : Canvas
     private readonly Ellipse _marker=new(){Width=10,Height=10,IsHitTestVisible=false,StrokeThickness=2};
     private readonly Line _guide=new(){StrokeThickness=1,StrokeDashArray=[3,3],IsHitTestVisible=false};
     private Point?[] _points=[],_supportPoints=[];
-    private const double Left=40,Top=14,Bottom=22;
-    private double RightPadding=>_independentSecondary&&_hasSecondaryData?44:10;
+    private const double Top=14,Bottom=22;
+    private double _left=40,_right=10;
     internal event Action<int>? SelectionChanged;
     internal event Action<int>? PointClicked;
     internal event Action? PointerLeft;
@@ -57,7 +57,7 @@ internal sealed class WeatherTrendChart : Canvas
         _hasSecondaryData=_secondary!=null&&_secondary.Take(_values.Length).Any(v=>v is {} n&&double.IsFinite(n));
         _primaryLight=primaryLight??ColorHelper.FromArgb(255,217,119,6);
         _primaryDark=primaryDark??ColorHelper.FromArgb(255,251,191,36);
-        _secondaryLight=secondaryLight??ColorHelper.FromArgb(255,59,130,246);
+        _secondaryLight=secondaryLight??ColorHelper.FromArgb(255,37,93,172);
         _secondaryDark=secondaryDark??ColorHelper.FromArgb(255,147,197,253);
         Background=Ui.Brush(Colors.Transparent);
         SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>Draw();
@@ -68,10 +68,9 @@ internal sealed class WeatherTrendChart : Canvas
 
     private void SelectAt(double x,bool clicked)
     {
-        var right=RightPadding;
-        if(_values.Length==0||!double.IsFinite(x)||ActualWidth<=Left+right)return;
-        var width=ActualWidth-Left-right;
-        var fraction=Math.Clamp((x-Left)/width,0,1);
+        if(_values.Length==0||!double.IsFinite(x)||ActualWidth<=_left+_right)return;
+        var width=ActualWidth-_left-_right;
+        var fraction=Math.Clamp((x-_left)/width,0,1);
         var index=(int)Math.Round(fraction*(_values.Length-1));
         if(clicked)PointClicked?.Invoke(index);
         else if(index!=_selected)SelectionChanged?.Invoke(index);
@@ -85,9 +84,8 @@ internal sealed class WeatherTrendChart : Canvas
 
     private void MoveMarker()
     {
-        var right=RightPadding;
-        if(_selected<0||_selected>=_points.Length||ActualWidth<=Left+right)return;
-        var x=Left+(ActualWidth-Left-right)*_selected/Math.Max(1,_values.Length-1);
+        if(_selected<0||_selected>=_points.Length||ActualWidth<=_left+_right)return;
+        var x=_left+(ActualWidth-_left-_right)*_selected/Math.Max(1,_values.Length-1);
         _guide.X1=_guide.X2=x;
         _guide.Y1=Top;
         _guide.Y2=Height-Bottom;
@@ -130,9 +128,7 @@ internal sealed class WeatherTrendChart : Canvas
         Children.Clear();
         _points=new Point?[_values.Length];
         _supportPoints=new Point?[_values.Length];
-        var right=RightPadding;
-        if(ActualWidth<=Left+right)return;
-        var width=ActualWidth-Left-right;
+        if(ActualWidth<=50)return;
         var height=Height-Top-Bottom;
         var floor=Height-Bottom;
 
@@ -157,53 +153,69 @@ internal sealed class WeatherTrendChart : Canvas
                 _secondaryAxis.AllowNegative,_secondaryAxis.AnchorZero,_secondaryAxis.HardMax,_secondaryAxis.DefaultZeroMax)
             :primaryRange;
 
+        var dark=ActualTheme==ElementTheme.Dark;
+        var primaryColor=dark?_primaryDark:_primaryLight;
+        var secondaryColor=dark?_secondaryDark:_secondaryLight;
+        var gridColor=dark?ColorHelper.FromArgb(24,255,255,255):ColorHelper.FromArgb(20,0,0,0);
+        var secondaryTicks=_independentSecondary&&secondaryFinite.Length>0;
+        var primaryLabels=Ticks(primaryRange,10,.65);
+        var secondaryLabels=secondaryTicks?Ticks(secondaryRange,9.5,.86):[];
+        var maxAxisWidth=Math.Max(40,ActualWidth*.24);
+        _left=Math.Clamp(primaryLabels.Max(DesiredWidth)+6,40,maxAxisWidth);
+        _right=secondaryTicks?Math.Clamp(secondaryLabels.Max(DesiredWidth)+9,44,Math.Max(44,maxAxisWidth)):10;
+        var width=ActualWidth-_left-_right;
+        if(width<=0)return;
         Point PointAt(int index,double value,AxisRange range)
         {
             var span=Math.Max(1e-6,range.Max-range.Min);
             var clamped=Math.Clamp(value,range.Min,range.Max);
             var y=Top+height*(range.Max-clamped)/span;
-            return new(Left+width*index/Math.Max(1,_values.Length-1),Math.Clamp(y,Top,floor));
+            return new(_left+width*index/Math.Max(1,_values.Length-1),Math.Clamp(y,Top,floor));
         }
 
-        var dark=ActualTheme==ElementTheme.Dark;
-        var primaryColor=dark?_primaryDark:_primaryLight;
-        var secondaryColor=dark?_secondaryDark:_secondaryLight;
-        var gridColor=dark?ColorHelper.FromArgb(24,255,255,255):ColorHelper.FromArgb(20,0,0,0);
-        var primarySpan=primaryRange.Max-primaryRange.Min;
-        var secondarySpan=secondaryRange.Max-secondaryRange.Min;
+        static TextBlock[] Ticks(AxisRange range,double size,double opacity)
+        {
+            var span=range.Max-range.Min;
+            return Enumerable.Range(0,3).Select(i=>Ui.Tabular(Ui.Text(
+                WeatherCenterModel.FormatAxisTick(range.Max-span*i/2,span),size,opacity))).ToArray();
+        }
+        static double DesiredWidth(TextBlock tick)
+        {
+            tick.TextWrapping=TextWrapping.NoWrap;
+            tick.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            return Math.Ceiling(tick.DesiredSize.Width);
+        }
 
         for(var i=0;i<3;i++)
         {
             var y=Top+height*i/2;
-            Children.Add(new Line{X1=Left,Y1=y,X2=Left+width,Y2=y,Stroke=Ui.Brush(gridColor),StrokeThickness=1});
+            Children.Add(new Line{X1=_left,Y1=y,X2=_left+width,Y2=y,Stroke=Ui.Brush(gridColor),StrokeThickness=1});
             if(primaryFinite.Length>0||shared)
             {
-                var tickValue=primaryRange.Max-primarySpan*i/2;
-                var tick=Ui.Tabular(Ui.Text(WeatherCenterModel.FormatAxisTick(tickValue,primarySpan),10,.65));
-                tick.Width=Left-6;tick.TextAlignment=TextAlignment.Right;tick.TextWrapping=TextWrapping.NoWrap;
+                var tick=primaryLabels[i];
+                tick.Width=_left-6;tick.TextAlignment=TextAlignment.Right;tick.TextWrapping=TextWrapping.NoWrap;
                 Place(tick,0,y-7);
             }
-            if(_independentSecondary&&secondaryFinite.Length>0)
+            if(secondaryTicks)
             {
-                var secValue=secondaryRange.Max-secondarySpan*i/2;
-                var secTick=Ui.Tabular(Ui.Text(WeatherCenterModel.FormatAxisTick(secValue,secondarySpan),9.5,.76));
+                var secTick=secondaryLabels[i];
                 secTick.Foreground=Ui.Brush(secondaryColor);
-                secTick.Width=Math.Max(20,right-8);secTick.TextAlignment=TextAlignment.Left;secTick.TextWrapping=TextWrapping.NoWrap;
-                Place(secTick,Left+width+8,y-7);
+                secTick.Width=Math.Max(20,_right-8);secTick.TextAlignment=TextAlignment.Left;secTick.TextWrapping=TextWrapping.NoWrap;
+                Place(secTick,_left+width+8,y-7);
             }
         }
 
         var labels=Math.Min(_times.Length,ActualWidth>=310?5:3);
         var maxLabelX=_independentSecondary&&secondaryFinite.Length>0
-            ?Math.Max(Left-10,Left+width-58)
-            :Math.Max(Left-10,ActualWidth-58);
+            ?Math.Max(_left-10,_left+width-58)
+            :Math.Max(_left-10,ActualWidth-58);
         for(var i=0;i<labels;i++)
         {
             var index=labels==1?0:(int)Math.Round(i*(_times.Length-1d)/(labels-1));
-            var center=Left+width*index/Math.Max(1,_values.Length-1);
+            var center=_left+width*index/Math.Max(1,_values.Length-1);
             var label=Ui.Tabular(Ui.Text(_times[index],10,.68));
             label.Width=58;label.TextAlignment=TextAlignment.Center;label.TextWrapping=TextWrapping.NoWrap;
-            Place(label,Math.Clamp(center-29,Left-10,maxLabelX),Height-16);
+            Place(label,Math.Clamp(center-29,_left-10,maxLabelX),Height-16);
         }
 
         var brush=Ui.Brush(primaryColor);

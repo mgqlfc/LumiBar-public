@@ -22,6 +22,7 @@ internal sealed class SoftLightTexture:Grid
     private int _padding=8;
     private bool _paused;
     private DispatcherQueueTimer? _pauseRamp;
+    private long _pauseStarted;
     internal void SetPaused(bool paused)
     {
         if(_paused==paused)return;
@@ -35,23 +36,27 @@ internal sealed class SoftLightTexture:Grid
         if(controller==null)return;
         if(!_paused){controller.PlaybackRate=1;controller.Resume();return;}
         if(!ease||!_active||!_animate){controller.Pause();return;}
-        var ramp=DispatcherQueue.CreateTimer();
-        ramp.Interval=TimeSpan.FromMilliseconds(16);
-        var start=System.Diagnostics.Stopwatch.GetTimestamp();
-        ramp.Tick+=(_,_)=>
+        if(_pauseRamp==null)
         {
-            var progress=System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds/260;
-            if(progress>=1)
-            {
-                ramp.Stop();
-                controller.Pause();
-                return;
-            }
-            var remaining=1-progress;
-            controller.PlaybackRate=(float)Math.Max(AnimationController.MinPlaybackRate,remaining*remaining);
-        };
-        _pauseRamp=ramp;
-        ramp.Start();
+            _pauseRamp=DispatcherQueue.CreateTimer();
+            _pauseRamp.Interval=TimeSpan.FromMilliseconds(16);
+            _pauseRamp.Tick+=PauseRampTick;
+        }
+        _pauseStarted=System.Diagnostics.Stopwatch.GetTimestamp();
+        _pauseRamp.Start();
+    }
+    private void PauseRampTick(DispatcherQueueTimer timer,object args)
+    {
+        var controller=ElementCompositionPreview.GetElementVisual(_moving).TryGetAnimationController("Translation");
+        var progress=System.Diagnostics.Stopwatch.GetElapsedTime(_pauseStarted).TotalMilliseconds/260;
+        if(controller==null||progress>=1)
+        {
+            timer.Stop();
+            controller?.Pause();
+            return;
+        }
+        var remaining=1-progress;
+        controller.PlaybackRate=(float)Math.Max(AnimationController.MinPlaybackRate,remaining*remaining);
     }
     // Drift moves the texture, never the clipping silhouette. Overscan follows
     // each surface's travel plus filter support; ordinary capsules keep 8 DIP.

@@ -16,11 +16,23 @@ internal static class AccentTheme
     private static readonly DependencyProperty GenerationProperty=DependencyProperty.RegisterAttached("AccentGeneration",typeof(int),typeof(AccentTheme),new PropertyMetadata(0));
     private static int _generation;
     private static int _cleanupWatermark=512;
+    private static readonly SolidColorBrush[] Inks=[new(),new()];
+    private static bool _inksInitialized;
     private static readonly List<ResourceDictionary> ResourceScopes=[];
     private static Storyboard? _transition;
     private static bool _initialized;
     internal static AccentPalette Current {get;private set;}=AccentPalettes.Get(AccentPalettes.Default);
     internal static Color Color(uint rgb,byte alpha=255)=>Windows.UI.Color.FromArgb(alpha,(byte)(rgb>>16),(byte)(rgb>>8),(byte)rgb);
+    internal static Brush ReadableInk(bool dark)
+    {
+        if(!_inksInitialized)
+        {
+            _inksInitialized=true;
+            BindInk(Inks[0],false);
+            BindInk(Inks[1],true);
+        }
+        return Inks[dark?1:0];
+    }
     internal static LinearGradientBrush Create(AccentPalette palette,byte alpha=255)=>new(){StartPoint=new(0,0),EndPoint=new(1,1),GradientStops={new(){Color=Color(palette.First,alpha)},new(){Offset=.46,Color=Color(palette.Middle,alpha)},new(){Offset=1,Color=Color(palette.Last,alpha)}}};
     internal static LinearGradientBrush Brush(byte alpha=255){var brush=Create(Current,alpha);Track(brush,alpha);return brush;}
     internal static LinearGradientBrush Area(byte alpha)
@@ -43,7 +55,13 @@ internal static class AccentTheme
     internal static void Untrack(LinearGradientBrush brush){brush.ClearValue(RoleProperty);if(Lookup.TryGetValue(brush,out var binding))binding.Active=false;}
     private static void Ink(ResourceDictionary dictionary,string key,bool dark)
     {
-        var brush=new SolidColorBrush(Color(dark?Current.DarkInk:Current.LightInk));dictionary[key]=brush;
+        var brush=new SolidColorBrush();
+        dictionary[key]=brush;
+        BindInk(brush,dark);
+    }
+    private static void BindInk(SolidColorBrush brush,bool dark)
+    {
+        brush.Color=Color(dark?Current.DarkInk:Current.LightInk);
         brush.SetValue(RoleProperty,dark?"dark":"light");
         var binding=new Binding(brush);Lookup.Add(brush,binding);Bindings.Add(binding);
     }

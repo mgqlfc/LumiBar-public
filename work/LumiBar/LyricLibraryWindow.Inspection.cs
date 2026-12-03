@@ -713,7 +713,7 @@ internal sealed partial class LyricLibraryWindow
                     Math.Abs(CenterY(_batchLabel)-batchCenter)<=1&&Math.Abs(_batchBar.ActualWidth-countRight)<=1,
                     new{beforeCenter,batchCenter,doneCenter,countRight,footerWidth=_batchBar.ActualWidth});
                 var listed=Service.Library.Find(music.Key)!;
-                var hold=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var hold=new TaskCompletionSource<BatchOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _checked.Add(listed.Key);
                 SetBusy(true);
@@ -726,13 +726,13 @@ internal sealed partial class LyricLibraryWindow
                     LibraryChanged();
                     Record("批处理期间锁定曲库与筛选",!_songs.IsEnabled&&!_search.IsEnabled&&!_filter.IsEnabled&&
                         !_sort.IsEnabled&&!_source.IsEnabled&&_checked.Count==1);
-                    hold.TrySetResult(true);
+                    hold.TrySetResult(BatchOutcome.Saved);
                     await processing.WaitAsync(TimeSpan.FromSeconds(5));
                     SetBusy(false);
                     await WaitForInspection(()=>_memory.Any(item=>ReferenceEquals(item,updated)));
                     Record("批处理退出补齐后台刷新",_memory.Any(item=>ReferenceEquals(item,updated))&&!_checked.Contains(listed.Key));
                 }
-                finally{hold.TrySetResult(false);SetBusy(false);}
+                finally{hold.TrySetResult(BatchOutcome.Retry);SetBusy(false);}
                 Owner.Track=music;
                 await Show(anchor,true);
                 Record("定位当前曲自动退出多选",!_multiple&&_entry?.Key==music.Key);
@@ -1062,10 +1062,10 @@ internal sealed partial class LyricLibraryWindow
                     InvokeInspectionButton(apply);
                     await edit.WaitAsync(TimeSpan.FromSeconds(5));
                     var focused=await WaitForInspection(()=>InspectionFocusIsInside(_editorPane));
-                    var shortcut=_editorPane?.KeyboardAccelerators.Any(accelerator=>
+                    var shortcut=_root.KeyboardAccelerators.Any(accelerator=>
                         accelerator.Key==Windows.System.VirtualKey.S&&
                         accelerator.Modifiers==Windows.System.VirtualKeyModifiers.Control&&
-                        ReferenceEquals(accelerator.ScopeOwner,_editorPane))==true;
+                        ReferenceEquals(accelerator.ScopeOwner,_root));
                     Record("应用草稿后焦点回到可用 Ctrl+S 的编辑区",focused&&shortcut&&
                         _draftLines?.Items.Count==1&&_editor?.Visibility==Visibility.Collapsed,
                         new{focused,focusedBefore,shortcut,draftLines=_draftLines?.Items.Count,
@@ -1342,6 +1342,65 @@ internal sealed partial class LyricLibraryWindow
                 var acceptedSelected=await DeleteFromRow(selectedRemove,selected,true);
                 Record("右键删除当前曲后保留它的已删除详情",acceptedSelected&&_entry is {Deleted:true} deleted&&deleted.Key==selected.Key&&
                     _songs.SelectedIndex==-1&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{selected.Title}》的歌词记录");
+            });
+
+            await Step("空歌词草稿识别 LRC 与 TTML",async()=>
+            {
+                var entryToEdit=Service.Observe(Sample("library-inspection-paste-format","Pasted lyrics"));
+                ResetFilters(apply:false);
+                await RefreshEntries(entryToEdit.Key,force:true);
+                await BeginEditor(_entry!);
+                if(_editor is not {} editor)throw new InvalidOperationException("没有打开空草稿");
+                try
+                {
+                    editor.Text="[00:02.10]Pasted from LRC";
+                    var lrc=await WaitForInspection(()=>FindInspectionButton(_actions,"返回逐行视图")!=null);
+                    Record("空草稿粘贴 LRC 后启用等宽、逐行视图和时间戳操作",lrc&&
+                        editor.FontFamily.Source.Contains("Cascadia Mono")&&FindInspectionButton(_actions,"插入播放时间")!=null);
+                    editor.Text="<tt><body><div><p begin=\"1s\" end=\"3s\">Pasted from TTML</p></div></body></tt>";
+                    var ttml=await WaitForInspection(()=>_editorTtml&&FindInspectionButton(_actions,"插入播放时间")==null);
+                    var serialized=editor.Text;
+                    await CaptureTime();
+                    await ToggleEditorSource();
+                    var parsed=_draftLines?.Items.OfType<LineRow>().FirstOrDefault();
+                    Record("空草稿粘贴 TTML 后保护 XML，并可打开逐行视图",ttml&&editor.Text==serialized&&
+                        !_editorSourceVisible&&parsed?.Text=="Pasted from TTML",new{ttml,_editorSourceVisible});
+                    await ToggleEditorSource();
+                    editor.Text="<tt><body>";
+                    await EditLine();
+                    Record("无效 TTML 给出可关闭的草稿错误",_editorError is {IsOpen:true,IsClosable:true}&&
+                        editor.Text=="<tt><body>");
+                }
+                finally{EndEditor();RenderDetail();}
+            });
+
+            await Step("已删除记录支持批量恢复",async()=>
+            {
+                ResetFilters(9,false);
+                await RefreshEntries(force:true);
+                await SetMultiple(true);
+                var targets=_shown.Where(item=>item.Deleted).Take(2).ToArray();
+                if(targets.Length<2)throw new InvalidOperationException("缺少已删除的验收曲目");
+                try
+                {
+                    foreach(var target in targets)_checked.Add(target.Key);
+                    ApplyFilter();
+                    var restore=RestoreChecked();
+                    ContentDialog? dialog=null;
+                    try
+                    {
+                        if(!await WaitForInspection(()=>(dialog=InspectionPopup()) is {ActualWidth:>0})||dialog==null)
+                            throw new InvalidOperationException("没有打开恢复记录确认");
+                        InvokeInspectionButton(FindInspectionButton(dialog,"恢复记录")!);
+                        await restore.WaitAsync(TimeSpan.FromSeconds(5));
+                        Record("批量恢复仅恢复已选记录，并从已删除视图移除",
+                            targets.All(target=>Service.Library.Find(target.Key) is {Deleted:false,HasLyrics:false})&&
+                            targets.All(target=>_shown.All(row=>row.Key!=target.Key)&&!_checked.Contains(target.Key))&&
+                            _feedback.Text.Contains("已恢复 2 首"));
+                    }
+                    finally{dialog?.Hide();await restore.WaitAsync(TimeSpan.FromSeconds(5));}
+                }
+                finally{ExitMultiple();ResetFilters();}
             });
         }
         catch(Exception error){Record("检查完成",false,error.ToString());}

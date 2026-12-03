@@ -7,7 +7,6 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
-using Windows.Data.Text;
 using Windows.UI;
 
 namespace LumiBar;
@@ -77,37 +76,27 @@ internal sealed class CapsuleLyricContent : Grid
 
     private sealed class PagePlan
     {
-        private static readonly Lazy<WordsSegmenter> Chinese=new(()=>new WordsSegmenter("zh-Hans"));
-        private static readonly Lazy<WordsSegmenter> Other=new(()=>new WordsSegmenter("und"));
         private (string Text,double Width,string? Chinese,string? Western)? _key;
         private CapsuleLyricPage[] _pages=[];
 
         internal (CapsuleLyricPage[] Pages,bool Reused) Get(string text,MarqueeTitle row)
         {
             var prefs=App.Instance.Prefs;
-            var width=Math.Floor(row.ReadableWidth);
+            var width=Math.Floor(row.UnreservedReadableWidth);
             var key=(text,width,prefs.ChineseFontFamily,prefs.WesternFontFamily);
             if(key==_key)return (_pages,true);
-            _pages=CapsuleLyricPages.Split(text,width,row.MeasureLyricPages(),WordEnds);
+            _pages=CapsuleLyricPages.Split(text,width,row.MeasureLyricPages());
             _key=key;
             return (_pages,false);
         }
 
-        private static IEnumerable<int> WordEnds(string text)
-        {
-            var chinese=false;
-            foreach(var rune in text.EnumerateRunes())
-                if(Typography.IsChinese(rune)){chinese=true;break;}
-            var segmenter=chinese?Chinese:Other;
-            return segmenter.Value.GetTokens(text).Select(token=>(int)(token.SourceTextSegment.StartPosition+
-                token.SourceTextSegment.Length));
-        }
     }
 
     private void CrossFade(CapsuleLyricFrame frame)
     {
         var previous=_current;
         var next=ReferenceEquals(previous,_first)?_second:_first;
+        var reuseIncoming=false;
         var reversing=ReferenceEquals(next,_outgoing)&&next.Line==frame.Index&&next.PageIndex==frame.PageIndex&&
             next.Original==frame.Original;
         if(!reversing&&_outgoing!=null&&Stopwatch.GetElapsedTime(_fadeStarted)<LineFadeDuration/2)
@@ -116,6 +105,7 @@ internal sealed class CapsuleLyricContent : Grid
             // retain the older, still more legible pair as the outgoing layer.
             next=previous;
             previous=_outgoing;
+            reuseIncoming=true;
         }
 
         var cancelled=_fade;
@@ -130,7 +120,7 @@ internal sealed class CapsuleLyricContent : Grid
         next.SetAccessible(true);
         Canvas.SetZIndex(previous,0);
         Canvas.SetZIndex(next,1);
-        if(!reversing)Ui.Fade(next,0,false);
+        if(!reversing&&!reuseIncoming)Ui.Fade(next,0,false);
         next.Visibility=Visibility.Visible;
 
         var incoming=ElementCompositionPreview.GetElementVisual(next);
@@ -246,6 +236,10 @@ internal sealed class CapsuleLyricContent : Grid
             var secondInk=frame.IsTranslation?_owner._translated:_owner._pending;
             if(!ReferenceEquals(_secondary.Foreground,secondInk))_secondary.Foreground=secondInk;
             var waiting=frame.Countdown.HasValue;
+            _originalMarquee.SetScrollPaused(waiting);
+            _secondaryMarquee.SetScrollPaused(waiting);
+            _originalMarquee.SetTimedTravel(!waiting&&frame.Sweep==null?frame.LineProgress:null);
+            _secondaryMarquee.SetTimedTravel(!waiting&&frame.IsTranslation?frame.LineProgress:null);
             var dots=waiting?Visibility.Visible:Visibility.Collapsed;
             if(_countdown.Visibility!=dots)_countdown.Visibility=dots;
             if(frame.Countdown is {} progress)
@@ -258,7 +252,7 @@ internal sealed class CapsuleLyricContent : Grid
             if(frame.Sweep is {} sweep)
             {
                 if(!ReferenceEquals(_original.Foreground,_owner._pending))_original.Foreground=_owner._pending;
-                _originalMarquee.SetKaraoke(sweep.Start,sweep.End,sweep.Fraction,follow:false);
+                _originalMarquee.SetKaraoke(sweep.Start,sweep.End,sweep.Fraction,follow:!waiting);
             }
             else
             {
@@ -311,7 +305,8 @@ internal sealed class CapsuleLyricContent : Grid
         _dotInk.Color=Ink(primary,neutral,dark?.78:.81,dark?218:0);
         // Keep the next line and unsung glyphs on the same opaque ink, with
         // a small contrast step between them and the sung part of the line.
-        _pending.Color=Ink(primary,neutral,dark?.58:.74,dark?182:0);
+        var pendingNeutral=dark?neutral:Color.FromArgb(255,75,82,94);
+        _pending.Color=Ink(primary,pendingNeutral,dark?.58:.90,dark?182:0);
         _translated.Color=Ink(secondary,neutral,dark?.79:.82,dark?200:0);
     }
 

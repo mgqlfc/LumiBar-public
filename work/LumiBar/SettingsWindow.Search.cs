@@ -25,6 +25,8 @@ internal sealed partial class SettingsWindow
         new("常规","登录后启动","自启动 开机 startup"),
         new("常规","关闭设置后留在托盘","后台 退出"),
         new("常规","导出诊断","日志 bug"),
+        new("常规","打开数据目录","日志 文件夹 配置"),
+        new("常规","退出 LumiBar","关闭程序"),
         new("外观","主题","浅色 深色 暗色 亮色 dark light"),
         new("外观","强调色","配色 糖果 accent"),
         new("外观","玻璃密度","透明度 亚克力"),
@@ -39,6 +41,7 @@ internal sealed partial class SettingsWindow
         new("任务栏","胶囊间距","间隔"),
         new("任务栏","天气胶囊","Lite weather"),
         new("任务栏","音乐胶囊","Lite music"),
+        new("任务栏","Windows 任务栏设置","系统 托盘"),
         new("天气","自动定位城市","GPS Wi-Fi 当前位置"),
         new("天气","天气来源","和风 数据源 Open-Meteo"),
         new("天气","天气服务地址","代理 URL"),
@@ -46,6 +49,7 @@ internal sealed partial class SettingsWindow
         new("天气","风速单位","公里 米 km/h"),
         new("天气","更新间隔","刷新频率 分钟"),
         new("天气","选择城市 / 自动定位","收藏 城市搜索"),
+        new("天气","立即更新天气","手动 刷新"),
         new("音乐与歌词","歌词管理","TTML LRC 导入 导出 编辑 批量 匹配"),
         new("音乐与歌词","自动查找歌词","LRCLIB 歌词来源"),
         new("音乐与歌词","浏览器仅信网站地址","网页 视频 browser"),
@@ -54,7 +58,10 @@ internal sealed partial class SettingsWindow
         new("音乐与歌词","背景频谱","可视化 FFT 音效"),
         new("音乐与歌词","频谱响应","灵敏度"),
         new("音乐与歌词","歌词字号","字大小 字体"),
+        new("音乐与歌词","打开音乐浮窗","详情 播放器"),
         new("插件","恢复内置界面","Antigravity 前端"),
+        new("插件","打开前端扩展目录","插件目录 打开文件夹"),
+        new("插件","打开旧版插件目录","旧插件目录"),
         new("关于","制作人","作者 Ma Guanqun Codex"),
         new("关于","在 GitHub 查看 LumiBar","开源 仓库"),
     ];
@@ -99,8 +106,29 @@ internal sealed partial class SettingsWindow
             DispatcherQueue.TryEnqueue(()=>BringSettingIntoView(match));
         };
         var key=new KeyboardAccelerator{Key=VirtualKey.F,Modifiers=VirtualKeyModifiers.Control};
-        key.Invoked+=(_,args)=>{box.Focus(FocusState.Programmatic);args.Handled=true;};
+        key.Invoked+=(_,args)=>{box.Focus(FocusState.Programmatic);if(matches.Length>0)box.IsSuggestionListOpen=true;args.Handled=true;};
         Root.KeyboardAccelerators.Add(key);
+        box.AddHandler(UIElement.PointerPressedEvent,new PointerEventHandler((_,_)=>
+        {
+            if(matches.Length>0&&!box.IsSuggestionListOpen)box.IsSuggestionListOpen=true;
+        }),true);
+        AttachSettingsEscape(box,()=>
+        {
+            box.Text="";matches=[];box.ItemsSource=null;ShowSearchStatus(false);
+        });
+        header.Children.Add(search);
+    }
+
+    private bool FocusInside(Control scope)
+    {
+        if(Root.XamlRoot is not {} root)return false;
+        for(var focused=FocusManager.GetFocusedElement(root) as DependencyObject;focused!=null;focused=VisualTreeHelper.GetParent(focused))
+            if(ReferenceEquals(focused,scope))return true;
+        return false;
+    }
+
+    private void AttachSettingsEscape(Control scope,Action? beforeLeave=null)
+    {
         bool composing=false,compositionEnded=false;
         TextBox? observedInput=null;
         static TextBox? FindTextBox(DependencyObject node)
@@ -113,9 +141,9 @@ internal sealed partial class SettingsWindow
             }
             return null;
         }
-        box.Loaded+=(_,_)=>
+        scope.Loaded+=(_,_)=>
         {
-            var input=FindTextBox(box);
+            var input=scope as TextBox??FindTextBox(scope);
             if(input==null||ReferenceEquals(input,observedInput))return;
             observedInput=input;
             input.TextCompositionStarted+=(_,_)=>{composing=true;compositionEnded=false;};
@@ -125,14 +153,13 @@ internal sealed partial class SettingsWindow
                 DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>compositionEnded=false);
             };
         };
-        box.AddHandler(UIElement.KeyDownEvent,new KeyEventHandler((_,args)=>
+        scope.AddHandler(UIElement.KeyDownEvent,new KeyEventHandler((_,args)=>
         {
-            if(args.Key!=VirtualKey.Escape||composing||compositionEnded)return;
-            if(box.IsSuggestionListOpen)box.IsSuggestionListOpen=false;
-            else{box.Text="";matches=[];box.ItemsSource=null;ShowSearchStatus(false);FocusSelectedNavigation();}
+            if(args.Key!=VirtualKey.Escape||args.Handled||composing||compositionEnded)return;
+            if(scope is AutoSuggestBox {IsSuggestionListOpen:true} suggest)suggest.IsSuggestionListOpen=false;
+            else{beforeLeave?.Invoke();FocusSelectedNavigation();}
             args.Handled=true;
         }),true);
-        header.Children.Add(search);
     }
 
     private void BringSettingIntoView(SearchItem match)
@@ -152,6 +179,15 @@ internal sealed partial class SettingsWindow
         if(_selected!=match.Page)return;
         var target=_page.Children.OfType<FrameworkElement>().FirstOrDefault(element=>Contains(element,match.Name));
         if(target==null)return;
+        static Control? FindFocusable(DependencyObject element)
+        {
+            if(element is FrameworkElement {Visibility:Visibility.Collapsed})return null;
+            if(element is Control {IsEnabled:true,IsTabStop:true} control)return control;
+            for(var i=0;i<VisualTreeHelper.GetChildrenCount(element);i++)
+                if(FindFocusable(VisualTreeHelper.GetChild(element,i)) is {} child)return child;
+            return null;
+        }
+        FindFocusable(target)?.Focus(FocusState.Programmatic);
         target.StartBringIntoView(new BringIntoViewOptions{AnimationDesired=App.Instance.Prefs.Animations,VerticalAlignmentRatio=.3});
         if(target is Panel panel)
         {
@@ -168,7 +204,6 @@ internal sealed partial class SettingsWindow
             }
             _settingHighlightTimer.Start();
         }
-        else if(target is Button button)button.Focus(FocusState.Programmatic);
     }
     private void RestoreSettingHighlight()
     {

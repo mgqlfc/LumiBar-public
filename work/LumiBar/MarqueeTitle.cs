@@ -42,6 +42,7 @@ internal sealed class MarqueeTitle : Grid
     private (int Start,int End)? _geometryKey;
     private GlyphSegment[] _past=[],_word=[];
     private double _offset;
+    private double? _timedTravel;
     private long _lastFollowUpdate;
     private bool _rightToLeft;
 
@@ -102,7 +103,7 @@ internal sealed class MarqueeTitle : Grid
         Schedule();
     }
 
-    internal double ReadableWidth=>Math.Max(0,ActualWidth-_reserved-2*Inset);
+    internal double UnreservedReadableWidth=>Math.Max(0,ActualWidth-2*Inset);
 
     internal Func<string,double> MeasureLyricPages()
     {
@@ -141,6 +142,15 @@ internal sealed class MarqueeTitle : Grid
         if(paused)ResetTravel();
         else _layout=null;
         Schedule();
+    }
+
+    internal void SetTimedTravel(double? lineProgress)
+    {
+        if(_timedTravel==lineProgress)return;
+        var modeChanged=_timedTravel.HasValue!=lineProgress.HasValue;
+        _timedTravel=lineProgress;
+        if(modeChanged){_layout=null;Schedule();}
+        else if(_layout?.Text==_text.Text)ApplyTimedTravel();
     }
 
     internal void SetReserved(double reserved,bool animate)
@@ -315,7 +325,16 @@ internal sealed class MarqueeTitle : Grid
         ApplyKaraoke();
         var overflow=_natural-_visibleWidth;
         if(!animate||_scrollPaused||follow||overflow<=1)return;
+        if(_timedTravel.HasValue){ApplyTimedTravel();return;}
         StartMarquee(overflow);
+    }
+
+    private void ApplyTimedTravel()
+    {
+        if(!_active||!_animate||_scrollPaused||_natural<=Math.Max(1,ActualWidth-_reserved)+1||
+            _timedTravel is not {} position)return;
+        var progress=Math.Clamp((position-.12)/.76,0,1);
+        _state?.InsertScalar("Progress",(float)(progress*progress*(3-2*progress)));
     }
 
     private void StartMarquee(double overflow)

@@ -22,14 +22,16 @@ public partial class App
 
         const string title="City Lights";
         const string artist="LumiBar Ensemble, Skylight Quartet and The Silver Lake Orchestra";
-        const string translation="灯光越过夜色与海面，我们沿着长长的河堤回到熟悉的城";
+        const string translationFirst="灯光穿过夜色洒在静静的海面上，";
+        const string translationSecond="我们沿着河堤慢慢回到熟悉的家";
+        const string translation=translationFirst+translationSecond;
         const string interludeOriginal="Letters from the window drift across the rooftops and disappear into the evening";
         const string following="The stars stay above the oldest bridge while we wait for the tide to bring us home";
         var firstWords=new LyricWord[]
         {
             new(7,9,"街灯慢慢亮起来，"),
-            new(9,11,"河水把灯火带到海面上，"),
-            new(11,13,"整个城市听见我们的回声")
+            new(9,11,"河面倒映着灯火，"),
+            new(11,13,"城市听见我们的回声")
         };
         var firstText=string.Concat(firstWords.Select(word=>word.Text));
         var lines=new List<LyricLine>
@@ -159,10 +161,12 @@ public partial class App
                 return Snapshot(name);
             }
 
-            static bool FrozenPages(InspectionText[] rows)=>rows.Count(row=>
+            static bool FrozenRows(InspectionText[] rows)=>rows.Count(row=>
                 (row.Tag is "capsule-original" or "capsule-secondary")&&
-                row.GlyphWidth<=row.ViewportWidth+.5&&!row.AutoScroll&&
-                Math.Abs(row.Progress)<.001&&Math.Abs(row.Follow)<.001)==2;
+                !row.AutoScroll&&Math.Abs(row.Progress)<.001&&Math.Abs(row.Follow)<.001)==2;
+            static bool PagesFit(InspectionText[] rows)=>FrozenRows(rows)&&rows
+                .Where(row=>row.Tag is "capsule-original" or "capsule-secondary")
+                .All(row=>row.GlyphWidth<=row.ViewportWidth+.5);
             static string[] LyricTexts(InspectionText[] rows)=>rows.Where(row=>row.Tag is "capsule-original" or "capsule-secondary")
                 .Select(row=>row.Text).ToArray();
 
@@ -180,7 +184,7 @@ public partial class App
             var introLater=await WaitInCountdown("late intro",2,5.4);
             Record("both overflowing lyrics stay at the start in the intro while the fixed dots advance",
                 introLater.Dots&&intro.DotsLeft==introLater.DotsLeft&&introLater.DotFill>intro.DotFill&&
-                FrozenPages(intro.Text)&&FrozenPages(introLater.Text)&&
+                PagesFit(intro.Text)&&PagesFit(introLater.Text)&&
                 LyricTexts(intro.Text).SequenceEqual(LyricTexts(introLater.Text)),
                 new{intro,introLater});
 
@@ -205,27 +209,27 @@ public partial class App
             Record("word timing moves to a natural original segment after the intro",
                 !lateSinging.Dots&&lateSinging.Text.Any(t=>t.Tag=="capsule-original"&&t.HighlightedWidth>10&&
                     t.Text!=Row(singing.Text,"original").Text&&Math.Abs(t.Follow)<.001&&!t.AutoScroll),lateSinging);
-            var nextOriginal=await View("next original paragraph, same translation",10.22);
+            var nextOriginal=await View("next original clause, same translation",9.6);
             Record("an original segment switch keeps the translation in place",
-                Row(nextOriginal.Text,"original").Text!=Row(singing.Text,"original").Text&&
-                Row(nextOriginal.Text,"secondary").Text==Row(singing.Text,"secondary").Text&&
+                Has(nextOriginal.Text,"original",firstWords[1].Text)&&
+                Has(nextOriginal.Text,"secondary",translationFirst)&&Has(singing.Text,"secondary",translationFirst)&&
                 Math.Abs((Row(nextOriginal.Text,"secondary").Top??100)-(Row(singing.Text,"secondary").Top??-100))<.5,
                 new{singing,nextOriginal});
             Record("a long translation advances within its own row as the lyric progresses",
-                Row(lateSinging.Text,"secondary").Text!=Row(nextOriginal.Text,"secondary").Text&&
+                Has(lateSinging.Text,"secondary",translationSecond)&&
                 Math.Abs((Row(lateSinging.Text,"secondary").Top??100)-(Row(singing.Text,"secondary").Top??-100))<.5&&
-                FrozenPages(lateSinging.Text),lateSinging);
+                PagesFit(lateSinging.Text),lateSinging);
             Record("dark mode sung overlay is brighter than the previous cover blend",
                 SungBrightness(singing.Text) is {} darkSung&&darkSung>Luma(245,220,225)+8,singing);
 
             var interlude=await View("interlude",18);
             Record("interlude shows the next lyric and following line with three dots",
-                interlude.Dots&&Begins(interlude.Text,"original",interludeOriginal)&&
-                interludeOriginal.Contains(Row(interlude.Text,"secondary").Text,StringComparison.Ordinal),interlude);
+                interlude.Dots&&Has(interlude.Text,"original",interludeOriginal)&&
+                Has(interlude.Text,"secondary",following),interlude);
             var interludeLater=await WaitInCountdown("late interlude",18,21.6);
             Record("both overflowing lyrics stay at the start in the interlude while the dots advance",
                 interludeLater.Dots&&interlude.DotsLeft==interludeLater.DotsLeft&&interludeLater.DotFill>interlude.DotFill&&
-                FrozenPages(interlude.Text)&&FrozenPages(interludeLater.Text)&&
+                FrozenRows(interlude.Text)&&FrozenRows(interludeLater.Text)&&
                 LyricTexts(interlude.Text).SequenceEqual(LyricTexts(interludeLater.Text)),
                 new{interlude,interludeLater});
             var next=await View("following",23.5);
@@ -244,7 +248,7 @@ public partial class App
             Record("dark spectrum uses the same tone when playback pauses",
                 pausedSpectrum is >.27 and <.29,new{pausedSpectrum});
             Record("long lyrics fit their viewport while metadata retains its normal marquee",
-                FrozenPages(singing.Text)&&paused.Text.Any(t=>t.Tag=="capsule-artist"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth),
+                PagesFit(singing.Text)&&paused.Text.Any(t=>t.Tag=="capsule-artist"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth),
                 new{singing=singing.Text,paused=paused.Text});
             var lite=await View("lite",24,lite:true);
             Record("Lite hides lyric labels, countdown and spectrum",
@@ -300,10 +304,16 @@ public partial class App
             var light=await View("light",8.9);
             Record("light mode keeps separate ink and adapts it to the brighter capsule",
                 Ink(light.Text,"original") is {} lightInk&&Ink(light.Text,"secondary") is {} lightTranslation&&
-                lightInk=="#FF442D3E"&&lightTranslation=="#FF1A3748"&&
+                lightInk!=lightTranslation&&lightTranslation=="#FF1A3748"&&
                 SpectrumOpacity() is >.31 and <.33,light);
             Record("light mode sung overlay is darker for contrast without dimming the translation",
                 SungBrightness(light.Text) is {} lightSung&&lightSung<Luma(55,41,56)-3,light);
+            track=track with{Accent=Color.FromArgb(255,3,8,28)};
+            var darkCoverOnLight=await View("dark cover on the light capsule",8.9);
+            Record("a dark cover in light mode preserves a tonal step between sung and waiting words",
+                InkBrightness(Ink(darkCoverOnLight.Text,"original")) is {} waitingLuma&&
+                SungBrightness(darkCoverOnLight.Text) is {} sungLuma&&waitingLuma>=sungLuma+28&&waitingLuma<=95,darkCoverOnLight);
+            track=normalPalette;
 
             // A pair must remain together during the native crossfade even when
             // the second row changes from the next original to a translation.
@@ -358,38 +368,80 @@ public partial class App
                 motionDisabled.SequenceEqual(new[]{("Third original","第三句译文")}),motionDisabled);
             Prefs.Animations=true;
 
-            const string longMonolingual="First by the willow, a bridge over water, the road home under the stars";
+            const string firstPhrase="Drive away it's the same,";
+            const string followingPhrase="drive away it's the same";
+            const string longMonolingual=firstPhrase+followingPhrase;
             Lines=[new(1,longMonolingual),new(11,"Back home tomorrow")];
             var longStart=await View("long line without translation",1.2);
             var firstPage=Row(longStart.Text,"original").Text;
             var nextPage=Row(longStart.Text,"secondary").Text;
+            var lyricSurface=VisibleTree(MusicCapsule.Body).OfType<CapsuleLyricContent>().Single();
+            lyricSurface.SetReserved(84,false);
+            Jump(1.2);
+            await Task.Delay(230);
+            var controlsShown=Snapshot("long line with reserved playback controls");
+            lyricSurface.SetReserved(0,false);
+            Jump(1.2);
+            Record("showing playback controls does not recut the active phrase or the next line",
+                LyricTexts(controlsShown.Text).SequenceEqual(new[]{firstPage,nextPage}),controlsShown);
             var transition=1d+10d*longMonolingual.IndexOf(nextPage,StringComparison.Ordinal)/longMonolingual.Length+.05;
             Jump(transition);
             var during=Pairs();
             var after=await View("next phrase treated as another lyric line",transition);
             var newPreview=Row(after.Text,"secondary").Text;
             Record("without a translation the next segment previews below and advances as an ordinary lyric",
-                firstPage!=nextPage&&longMonolingual.StartsWith(firstPage,StringComparison.Ordinal)&&
+                firstPage==firstPhrase&&nextPage==followingPhrase&&
                 Row(after.Text,"original").Text==nextPage&&ShowsBoth(during,(firstPage,nextPage),(nextPage,newPreview)),
                 new{longStart,during,after});
             var last=await View("last phrase previews next independent lyric",10.99);
             Record("the last segment previews the next lyric",
-                Has(last.Text,"secondary","Back home tomorrow")&&FrozenPages(last.Text),last);
-            SetWidth(false,188);
-            Jump(1.2);
+                Has(last.Text,"secondary","Back home tomorrow")&&PagesFit(last.Text),last);
+            SetWidth(false,160);
+            Jump(1.3);
             await Task.Delay(350);
-            Jump(1.2);
-            await Task.Delay(100);
-            var narrow=Snapshot("same lyric after narrowing the full capsule");
-            Record("the page plan uses the actual narrower viewport without adding rows",
-                FrozenPages(narrow.Text)&&Row(narrow.Text,"original").ViewportWidth<
-                Row(longStart.Text,"original").ViewportWidth-40&&
-                Row(narrow.Text,"original").Text.Length<firstPage.Length,narrow);
+            Jump(8.5);
+            await Task.Delay(260);
+            var narrow=Snapshot("same lyric after narrowing until each phrase is too wide");
+            Record("a narrow capsule uses the full line instead of cutting a clause into fragments",
+                LyricTexts(narrow.Text).SequenceEqual(new[]{longMonolingual,"Back home tomorrow"})&&
+                Row(narrow.Text,"original").ViewportWidth<Row(longStart.Text,"original").ViewportWidth-40&&
+                Row(narrow.Text,"original").GlyphWidth>Row(narrow.Text,"original").ViewportWidth&&
+                (!CanAnimate()||Row(narrow.Text,"original").Progress>.3),narrow);
+
+            const string ChineseFallback="中间没有标点也要让这整句话完整留在原位慢慢滚动过去";
+            const string EngLead="Walking through the dark past the empty railway to";
+            const string EngTail=" the only light that still shines on the hill";
+            const string EngFallback=EngLead+EngTail;
+            Lines=[new(3,EngFallback,[new(3,8,EngLead),new(8,13,EngTail)],13,ChineseFallback),
+                new(17,"Waiting for sunrise")];
+            var fallStart=await View("whole unpunctuated English and Chinese rows near their start",3.5);
+            var fallEnd=await View("whole unpunctuated English and Chinese rows late in the line",11.8);
+            Record("an unsplittable English original follows the sung text and the Chinese translation scrolls in place",
+                LyricTexts(fallStart.Text).SequenceEqual(new[]{EngFallback,ChineseFallback})&&
+                LyricTexts(fallEnd.Text).SequenceEqual(LyricTexts(fallStart.Text))&&
+                Math.Abs((Row(fallEnd.Text,"secondary").Top??100)-(Row(fallStart.Text,"secondary").Top??-100))<.5&&
+                Math.Abs((Row(fallEnd.Text,"original").Top??100)-(Row(fallStart.Text,"original").Top??-100))<.5&&
+                (!CanAnimate()||Row(fallEnd.Text,"original").Follow>Row(fallStart.Text,"original").Follow+5&&
+                    Row(fallEnd.Text,"secondary").Progress>Row(fallStart.Text,"secondary").Progress+.25),new{fallStart,fallEnd});
 
             Lines=[];
             var unavailable=await View("no available lyrics",9);
             Record("lyrics loading or empty data keep title and artist visible",
                 Has(unavailable.Text,"title",title)&&Has(unavailable.Text,"artist",artist)&&!unavailable.Dots,unavailable);
+            using var motion=new WindowMotion();
+            var startWidth=(int)Math.Round(258*scale);
+            var endWidth=(int)Math.Round(170*scale);
+            var outerHeight=(int)Math.Round(CapsuleGeometry.OuterHeight*scale);
+            motion.Target(MusicCapsule,280,220,startWidth,outerHeight,false);
+            var widths=new List<int>();
+            motion.Target(MusicCapsule,280+startWidth-endWidth,220,endWidth,outerHeight,true);
+            for(var sample=0;sample<12;sample++)
+            {
+                await Task.Delay(24);
+                if(Native.GetWindowRect(handle,out var rect))widths.Add(rect.Width);
+            }
+            Record("native capsule width interpolates alongside its position",
+                widths.Count>0&&widths[^1]==endWidth&&widths.Any(width=>width> endWidth&&width<startWidth),widths);
         }
         catch(Exception ex)
         {
@@ -424,9 +476,11 @@ public partial class App
 
     private static double Luma(int red,int green,int blue)=>.2126*red+.7152*green+.0722*blue;
 
-    private static double? SungBrightness(InspectionText[] rows)
+    private static double? SungBrightness(InspectionText[] rows)=>
+        InkBrightness(rows.FirstOrDefault(row=>row.Tag=="capsule-original")?.SungInk);
+
+    private static double? InkBrightness(string? ink)
     {
-        var ink=rows.FirstOrDefault(row=>row.Tag=="capsule-original")?.SungInk;
         if(ink==null||ink.Length!=9)return null;
         return Luma(Convert.ToInt32(ink.Substring(3,2),16),Convert.ToInt32(ink.Substring(5,2),16),
             Convert.ToInt32(ink.Substring(7,2),16));

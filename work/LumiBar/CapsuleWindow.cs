@@ -183,10 +183,32 @@ internal sealed class CapsuleWindow:SurfaceWindow
     private readonly WeatherAtmosphere? _weatherLight;private readonly bool _music;private readonly MusicCapsuleContent? _musicContent;private readonly WeatherGlyph _glyph=new(size:26);private readonly TextBlock _temperature=Ui.Text("",15),_rainValue=Ui.Text("",11,.85);private readonly StackPanel _weatherRow=Ui.Row(4),_rainGroup=Ui.Row(2);private readonly Viewbox _weatherArt=new(){Width=24,Height=24};private readonly Border _surface=new(){CornerRadius=new CornerRadius(CapsuleGeometry.Radius),IsHitTestVisible=false};private bool _present,_lite,_pointer;internal bool Fading;internal bool IsLite=>_lite;internal bool WantsHover=>_pointer&&(!_music||_lite&&App.Instance.Track!=null);private HoverPreviewWindow Preview=>_music?App.Instance.MusicHover:App.Instance.WeatherHover;
     internal CapsuleWindow(bool music):base(music?"LumiBar · 音乐胶囊":"LumiBar · 天气胶囊",true){_music=music;_surface.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);_surface.Height=CapsuleGeometry.Height;_surface.VerticalAlignment=VerticalAlignment.Center;_surface.UseLayoutRounding=false;Root.Children.Insert(0,_surface);Root.Children.Add(new CapsuleEdge());Root.ActualThemeChanged+=(_,_)=>Surface();Surface();Body.PointerEntered+=(_,_)=>{_pointer=true;if(WantsHover)Preview.Request(this);};Body.PointerExited+=(_,_)=>{_pointer=false;Preview.LeaveOwner();};Body.PointerPressed+=(_,_)=>Preview.Cancel();if(music){_musicContent=new();SurfaceVisibilityChanged+=open=>_musicContent.SetActive(open);Body.Children.Add(_musicContent);}else{_weatherLight=new WeatherAtmosphere(LightHost,true);SurfaceVisibilityChanged+=open=>_weatherLight.SetActive(open);var row=_weatherRow;row.HorizontalAlignment=HorizontalAlignment.Center;row.VerticalAlignment=VerticalAlignment.Center;row.Height=28;_temperature.TextWrapping=_rainValue.TextWrapping=TextWrapping.NoWrap;_temperature.Height=20;_temperature.LineHeight=20;_temperature.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_rainValue.Height=16;_rainValue.LineHeight=16;_rainValue.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_weatherArt.Child=_glyph;row.Children.Add(_weatherArt);row.Children.Add(_temperature);_rainGroup.Margin=new Thickness(4,0,0,0);_rainGroup.Children.Add(new WeatherGlyph(61,true,14));_rainGroup.Children.Add(_rainValue);row.Children.Add(_rainGroup);_temperature.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var button=new Button{Content=row,Padding=new Thickness(3,0,3,0),BorderThickness=new Thickness(0),Background=Ui.Brush(Colors.Transparent),CornerRadius=new CornerRadius(CapsuleGeometry.Radius),HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,Height=34,MinHeight=0,HorizontalAlignment=HorizontalAlignment.Stretch};PopupToggle.Bind(button,()=>App.Instance.WeatherWindow,()=>App.Instance.OpenWeather());Body.Children.Add(button);}Refresh();}
     private void Surface()=>_surface.Background=Ui.Brush(Root.ActualTheme==ElementTheme.Light?ColorHelper.FromArgb(55,240,246,255):ColorHelper.FromArgb(30,188,199,224));
-    internal void Refresh(){if(_music)_musicContent!.Refresh();else{_weatherLight?.Update(App.Instance.Forecast?.Code??0,App.Instance.Forecast?.IsDay,App.Instance.Prefs.Animations);_glyph.Visibility=App.Instance.Forecast==null?Visibility.Collapsed:Visibility.Visible;_glyph.Update(App.Instance.Forecast?.Code??0,App.Instance.Forecast?.IsDay);_temperature.Text=App.Instance.Forecast==null?"—":App.Instance.Temperature(App.Instance.Forecast.Temperature);_rainValue.Text=App.Instance.Forecast?.Rain is {} probability?$"{probability:0}%":"—";}}
-    internal void SetLite(bool lite){var changed=_lite!=lite;_lite=lite;if(!_music){_rainGroup.Visibility=lite?Visibility.Collapsed:Visibility.Visible;_weatherArt.Width=_weatherArt.Height=lite?22:24;_weatherRow.Spacing=lite?3:4;}_musicContent?.SetLite(lite);if(changed&&App.Instance.MusicHover!=null)Preview.OwnerModeChanged(this);}
+    internal void Refresh()
+    {
+        if(_music){if(!Fading)_musicContent!.Refresh();return;}
+        var app=App.Instance;
+        var forecast=app.Forecast;
+        _weatherLight?.Update(forecast?.Code??0,forecast?.IsDay,app.Prefs.Animations);
+        _weatherArt.Visibility=forecast==null?Visibility.Collapsed:Visibility.Visible;
+        _rainGroup.Visibility=forecast==null||_lite?Visibility.Collapsed:Visibility.Visible;
+        _glyph.Update(forecast?.Code??0,forecast?.IsDay);
+        _temperature.Text=forecast==null?"—":app.Temperature(forecast.Temperature);
+        _rainValue.Text=forecast?.Rain is {} probability?$"{probability:0}%":"—";
+    }
+    internal void SetLite(bool lite){var changed=_lite!=lite;_lite=lite;if(!_music){_rainGroup.Visibility=lite||App.Instance.Forecast==null?Visibility.Collapsed:Visibility.Visible;_weatherArt.Width=_weatherArt.Height=lite?22:24;_weatherRow.Spacing=lite?3:4;}_musicContent?.SetLite(lite);if(changed&&App.Instance.MusicHover!=null)Preview.OwnerModeChanged(this);}
     private (double Width,double Height,double Scale)? _extent;
-    internal void SetExtent(double width,double? knownScale=null){var scale=knownScale??Native.ReadTaskbar()?.Scale??1;var w=Math.Round((width+CapsuleGeometry.Gutter*2)*scale)/scale;var h=Math.Round(CapsuleGeometry.OuterHeight*scale)/scale;if(_extent==(w,h,scale))return;_extent=(w,h,scale);Root.UseLayoutRounding=false;Root.Width=w;Root.Height=h;Native.RefreshChrome(this);Native.RoundCapsule(this,(int)(width*scale),(int)(34*scale));}
+    internal void SetExtent(double width,double? knownScale=null)
+    {
+        var scale=knownScale??Native.ReadTaskbar()?.Scale??1;
+        var w=Math.Round((width+CapsuleGeometry.Gutter*2)*scale)/scale;
+        var h=Math.Round(CapsuleGeometry.OuterHeight*scale)/scale;
+        if(_extent==(w,h,scale))return;
+        var dpiChanged=_extent?.Scale!=scale;
+        _extent=(w,h,scale);
+        Root.UseLayoutRounding=false;
+        // The live client width follows the HWND, including during a slot resize.
+        if(dpiChanged)Native.RefreshChrome(this);
+    }
     internal double PreferredWeatherWidth(bool? liteMode=null)
     {
         if(_music)return App.Instance.Prefs.MusicWidth;
@@ -198,12 +220,12 @@ internal sealed class CapsuleWindow:SurfaceWindow
         return Math.Max(lite?64:104,Math.Ceiling(width));
     }    internal void ApplyGlow(){if(_music)_musicContent?.Refresh();else Refresh();}
     internal void UpdateSpectrum(){if(IsOpen)_musicContent?.UpdateSpectrum();}
-    internal void UpdateLyrics(){if(IsOpen)_musicContent?.UpdateLyrics();}
+    internal void UpdateLyrics(){if(IsOpen&&!Fading)_musicContent?.UpdateLyrics();}
     internal void SetMusicDetailVisible(bool visible)=>_musicContent?.SetDetailVisible(visible);
     private long _presentRevision;
     internal async void SetPresent(bool visible)
     {
-        try{_musicContent?.SetActive(visible);}
+        try{if(visible)_musicContent?.SetActive(true);}
         catch(Exception ex){App.Log("capsule-motion",ex);}
         if(_present==visible)return;
         _present=visible;
@@ -220,6 +242,7 @@ internal sealed class CapsuleWindow:SurfaceWindow
             if(!visible&&revision==_presentRevision)
             {
                 Fading=false;
+                _musicContent?.SetActive(false);
                 HideSurface();
             }
         }

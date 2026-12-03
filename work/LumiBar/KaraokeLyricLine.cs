@@ -1,13 +1,11 @@
 using System.Globalization;
 using System.Text;
 using Microsoft.UI;
-using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
-using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 
@@ -18,7 +16,6 @@ namespace LumiBar;
 internal sealed class KaraokeLyricLine : Grid
 {
     private const int MaxRevealSegments=16;
-    private static readonly SolidColorBrush WhiteInk=new(Colors.White);
     private readonly SolidColorBrush _sungInk;
     private readonly bool _usesAccentInk;
     private readonly TextBlock _text;
@@ -27,14 +24,12 @@ internal sealed class KaraokeLyricLine : Grid
     private readonly List<(TextBlock Text,RectangleGeometry Clip)> _overlays=[];
     private readonly SolidColorBrush _pendingInk=new(),_fallbackInk=new();
     private List<SweepSegment>? _segments;
-    private Grid? _shadowHost;
-    private SpriteVisual? _shadow;
     private int _completed,_current=-1;
     private double? _position;
 
     internal KaraokeLyricLine(IReadOnlyList<LyricWord> words,double size,SolidColorBrush? accentInk=null)
     {
-        _sungInk=accentInk??WhiteInk;
+        _sungInk=accentInk??new SolidColorBrush();
         _usesAccentInk=accentInk!=null;
         _text=new TextBlock{FontSize=size,TextWrapping=TextWrapping.Wrap};
         if(_usesAccentInk)_text.FontFamily=Typography.Default;
@@ -106,7 +101,6 @@ internal sealed class KaraokeLyricLine : Grid
             _segments=null;
             _text.ClearValue(TextBlock.ForegroundProperty);
             HideOverlays();
-            if(_shadow!=null)_shadow.IsVisible=false;
             return;
         }
         if(!wasActive)
@@ -164,45 +158,14 @@ internal sealed class KaraokeLyricLine : Grid
     {
         _segments=null;
         if(!_position.HasValue)return;
-        UpdateShadow();
         DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>SetPosition(_position));
     }
 
     private void UpdateInk()
     {
-        _pendingInk.Color=ActualTheme==ElementTheme.Dark
-            ?ColorHelper.FromArgb(148,255,255,255):ColorHelper.FromArgb(200,38,38,38);
-        UpdateShadow();
-    }
-
-    private void UpdateShadow()
-    {
-        var show=!_usesAccentInk&&_position.HasValue&&ActualTheme!=ElementTheme.Dark&&_text.ActualWidth>0&&_text.ActualHeight>0;
-        if(!show)
-        {
-            if(_shadow!=null)_shadow.IsVisible=false;
-            return;
-        }
-
-        // The pale glass needs a neutral edge under the white glyphs. Keep the shadow
-        // underneath the original line so the revealed glyphs stay pure white.
-        if(_shadow==null)
-        {
-            _shadowHost=new Grid{IsHitTestVisible=false};
-            Children.Insert(0,_shadowHost);
-            var compositor=ElementCompositionPreview.GetElementVisual(_shadowHost).Compositor;
-            var shadow=compositor.CreateDropShadow();
-            shadow.Mask=_text.GetAlphaMask();
-            shadow.Color=Colors.Black;
-            shadow.BlurRadius=3.5f;
-            shadow.Opacity=.85f;
-            shadow.Offset=new(0,1,0);
-            _shadow=compositor.CreateSpriteVisual();
-            _shadow.Shadow=shadow;
-            ElementCompositionPreview.SetElementChildVisual(_shadowHost,_shadow);
-        }
-        _shadow.Size=new((float)_text.ActualWidth,(float)_text.ActualHeight);
-        _shadow.IsVisible=true;
+        var dark=ActualTheme==ElementTheme.Dark;
+        _pendingInk.Color=dark?ColorHelper.FromArgb(148,255,255,255):ColorHelper.FromArgb(255,105,112,126);
+        if(!_usesAccentInk)_sungInk.Color=dark?Colors.White:ColorHelper.FromArgb(255,17,25,40);
     }
 
     private void Sweep(double progress)

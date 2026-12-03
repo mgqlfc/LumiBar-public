@@ -21,32 +21,20 @@ internal sealed partial class LyricLibraryWindow
         return template;
     }
 
-    private static void StyleLibraryList(ListView list,bool songRows=false)
+    private static void StyleLibraryList(ListView list,bool showSelectionIndicator=true)
     {
-        var colors=list.Resources;
-        if(songRows)
-        {
-            // The native presenter reads its own resource for hover and selection.
-            // The container radius also defines the keyboard focus outline.
-            list.Resources["ListViewItemCornerRadius"]=new CornerRadius(9);
-            colors=new ResourceDictionary();
-            list.Resources.ThemeDictionaries["Default"]=colors;
-            list.Resources.ThemeDictionaries["HighContrast"]=new ResourceDictionary();
-        }
-        if(songRows||!new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
-        {
-            colors["ListViewItemSelectionIndicatorBrush"]=Ui.AccentBrush();
-            colors["ListViewItemBackgroundSelected"]=Ui.AccentBrush(27);
-            colors["ListViewItemBackgroundSelectedPointerOver"]=Ui.AccentBrush(40);
-            colors["ListViewItemBackgroundSelectedPressed"]=Ui.AccentBrush(49);
-        }
+        // Match the native hover and keyboard focus outlines. Keep the system colors in high contrast.
+        list.Resources["ListViewItemCornerRadius"]=new CornerRadius(9);
+        var colors=new ResourceDictionary();
+        list.Resources.ThemeDictionaries["Default"]=colors;
+        list.Resources.ThemeDictionaries["HighContrast"]=new ResourceDictionary();
+        colors["ListViewItemSelectionIndicatorBrush"]=showSelectionIndicator?Ui.AccentBrush():Ui.Brush(Microsoft.UI.Colors.Transparent);
+        colors["ListViewItemBackgroundSelected"]=Ui.AccentBrush(27);
+        colors["ListViewItemBackgroundSelectedPointerOver"]=Ui.AccentBrush(40);
+        colors["ListViewItemBackgroundSelectedPressed"]=Ui.AccentBrush(49);
         list.FontFamily=Typography.Default;
-        var style=new Style(typeof(ListViewItem));
-        if(songRows)
-        {
-            style.BasedOn=(Style)Application.Current.Resources["DefaultListViewItemStyle"];
-            style.Setters.Add(new Setter(Control.CornerRadiusProperty,new CornerRadius(9)));
-        }
+        var style=new Style(typeof(ListViewItem)){BasedOn=(Style)Application.Current.Resources["DefaultListViewItemStyle"]};
+        style.Setters.Add(new Setter(Control.CornerRadiusProperty,new CornerRadius(9)));
         style.Setters.Add(new Setter(Control.HorizontalContentAlignmentProperty,HorizontalAlignment.Stretch));
         list.ItemContainerStyle=style;
         list.ContainerContentChanging+=AlignLibraryNumerals;
@@ -74,21 +62,25 @@ internal sealed partial class LyricLibraryWindow
 
     private static DataTemplate SongTemplate()=>_songTemplate??=LoadLibraryTemplate<DataTemplate>(nameof(SongTemplate),"""
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
-            <Grid Padding="2,6" ColumnSpacing="9" MinHeight="50" AutomationProperties.Name="{Binding AccessibleName}"
+            <Grid Padding="2,5" ColumnSpacing="8" RowSpacing="2" MinHeight="50" AutomationProperties.Name="{Binding AccessibleName}"
                 ToolTipService.ToolTip="{Binding AccessibleName}">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="28"/>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <Grid Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.Name="{Binding StateName}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <Grid Grid.RowSpan="2" Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.Name="{Binding StateName}">
                     <Border CornerRadius="8" Background="{ThemeResource ControlFillColorSecondaryBrush}"/>
                     <Border CornerRadius="8" Background="{Binding StateFill}"/>
                     <FontIcon FontFamily="Segoe Fluent Icons" Glyph="{Binding Glyph}" FontSize="12"/>
                 </Grid>
-                <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
-                    <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <Grid HorizontalAlignment="Left">
+                <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
+                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                <Grid Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Center">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
@@ -97,9 +89,8 @@ internal sealed partial class LyricLibraryWindow
                             Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
                         <TextBlock Grid.Column="1" Text="{Binding TimeLabel}" Visibility="{Binding TimeVisibility}"
                             FontSize="12" Tag="library-tabular" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-                    </Grid>
-                </StackPanel>
-                <Grid Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MaxWidth="108">
+                </Grid>
+                <Grid Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MaxWidth="94">
                     <Border CornerRadius="10" Background="{ThemeResource ControlFillColorSecondaryBrush}"/>
                     <Border CornerRadius="10" Background="{Binding BadgeFill}" Padding="7,3">
                         <TextBlock Text="{Binding Source}" FontSize="11" TextTrimming="CharacterEllipsis"/>

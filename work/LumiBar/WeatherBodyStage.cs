@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Windows.Foundation;
 
 namespace LumiBar;
@@ -13,6 +14,7 @@ internal sealed class WeatherBodyStage : Grid
     private readonly RectangleGeometry _clip=new();
     private FrameworkElement? _active,_visible;
     private CompositionScopedBatch? _batch;
+    private Storyboard? _resize;
     private long _revision;
 
     internal WeatherBodyStage()
@@ -27,6 +29,7 @@ internal sealed class WeatherBodyStage : Grid
         var previous=_visible;
         var revision=++_revision;
         _batch?.Dispose();_batch=null;
+        _resize?.Stop();_resize=null;
         _active=body;
         if(!animate||previous==null)
         {
@@ -59,7 +62,7 @@ internal sealed class WeatherBodyStage : Grid
             batch.Completed+=(_,_)=>
             {
                 if(ReferenceEquals(_batch,batch)){_batch=null;batch.Dispose();}
-                if(revision==_revision)Stop(clearAll:false);
+                if(revision==_revision)CompleteSlide();
             };
             try
             {
@@ -95,6 +98,7 @@ internal sealed class WeatherBodyStage : Grid
     {
         ++_revision;
         _batch?.Dispose();_batch=null;
+        _resize?.Stop();_resize=null;
         Clip=null;MinHeight=0;
         if(clearAll)_active=null;
         KeepOnly(_active);
@@ -104,6 +108,31 @@ internal sealed class WeatherBodyStage : Grid
             Reset(current,Vector3.Zero,1);
             current.IsHitTestVisible=true;
         }
+    }
+
+    private void CompleteSlide()
+    {
+        if(_active is not {} active){Stop(clearAll:false);return;}
+        var from=Math.Max(ActualHeight,MinHeight);
+        var to=active.DesiredSize.Height;
+        Stop(clearAll:false);
+        if(!IsLoaded||to<=0||from-to<1)return;
+        MinHeight=from;
+        var animation=new DoubleAnimation{From=from,To=to,Duration=new Duration(TimeSpan.FromMilliseconds(160)),
+            EnableDependentAnimation=true,EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}};
+        Storyboard.SetTarget(animation,this);
+        Storyboard.SetTargetProperty(animation,"MinHeight");
+        var resize=_resize=new Storyboard();
+        resize.Children.Add(animation);
+        resize.Completed+=(_,_)=>
+        {
+            if(!ReferenceEquals(_resize,resize))return;
+            _resize=null;
+            resize.Stop();
+            MinHeight=0;
+        };
+        try{resize.Begin();}
+        catch(Exception ex){_resize=null;MinHeight=0;App.Log("weather-card-resize",ex);}
     }
 
     private async Task Watchdog(long revision)

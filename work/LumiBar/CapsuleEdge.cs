@@ -5,19 +5,26 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using System.Runtime.InteropServices.WindowsRuntime;
 namespace LumiBar;
 
-// Quiet elevation, rendered once per physical size/theme. The transparent
-// gutter gives the shadow room instead of chopping it at the HWND boundary.
+// The middle of a horizontal pill has the same shade at every x. Cache the
+// supersampled end caps and stretch only the one-pixel middle strip.
 internal sealed class CapsuleEdge:Grid
 {
     private readonly Image _image=new(){Stretch=Stretch.Fill};
-    private string _key="";
+    private (double Scale,int Height,bool Dark)? _key;
     internal CapsuleEdge(){IsHitTestVisible=false;Children.Add(_image);Loaded+=(_,_)=>Draw();SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>Draw();}
     private void Draw()
     {
-        var s=XamlRoot?.RasterizationScale??1;var w=(int)Math.Ceiling(ActualWidth*s);var h=(int)Math.Ceiling(ActualHeight*s);if(w<14||h<14)return;
-        var dark=ActualTheme==ElementTheme.Dark;var key=$"{w}/{h}/{dark}";if(key==_key)return;_key=key;
-        var pixels=new byte[w*h*4];var width=ActualWidth*s;var height=ActualHeight*s;
-        double distance(double x,double y)=>CapsuleGeometry.Distance(x,y,width,height,s);
+        var s=XamlRoot?.RasterizationScale??1;
+        var h=(int)Math.Ceiling(ActualHeight*s);
+        if(ActualWidth<14||h<14)return;
+        var dark=ActualTheme==ElementTheme.Dark;
+        var key=(s,h,dark);
+        if(key==_key)return;
+        var cap=(int)Math.Ceiling((CapsuleGeometry.Gutter+CapsuleGeometry.Radius)*s);
+        var w=2*cap+1;
+        var pixels=new byte[w*h*4];
+        var height=ActualHeight*s;
+        double distance(double x,double y)=>CapsuleGeometry.Distance(x,y,w,height,s);
         for(int y=0;y<h;y++)for(int x=0;x<w;x++){
             double alpha=0,white=0;
             for(int sy=0;sy<4;sy++)for(int sx=0;sx<4;sx++){
@@ -30,6 +37,9 @@ internal sealed class CapsuleEdge:Grid
             }
             var i=(y*w+x)*4;var c=(byte)Math.Clamp((int)Math.Round(white*255),0,255);pixels[i]=pixels[i+1]=pixels[i+2]=c;pixels[i+3]=(byte)Math.Clamp((int)Math.Round(alpha*255),0,255);
         }
-        var bitmap=new WriteableBitmap(w,h);using(var stream=bitmap.PixelBuffer.AsStream())stream.Write(pixels);bitmap.Invalidate();_image.Source=bitmap;
+        var bitmap=new WriteableBitmap(w,h);using(var stream=bitmap.PixelBuffer.AsStream())stream.Write(pixels);bitmap.Invalidate();
+        _image.NineGrid=new Thickness(cap,0,cap,0);
+        _image.Source=bitmap;
+        _key=key;
     }
 }

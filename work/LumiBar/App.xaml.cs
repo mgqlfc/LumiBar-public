@@ -81,7 +81,27 @@ public partial class App : Application
         }
         if(!FrontendBackend&&dataSuffix==""){try{StartupRegistration.Apply(Prefs.AutoStart);}catch(Exception ex){Log("startup",ex);}}
         if(!FrontendBackend)_tray=new TrayIcon(SettingsWindow,right=>{if(right)SettingsWindow.ShowQuickMenu();else OpenSettings();});
-        var dispatcher=DispatcherQueue.GetForCurrentThread();if(!FrontendBackend)_outsideClicks=new((x,y)=>{var open=new SurfaceWindow[]{WeatherWindow,MusicWindow,SettingsWindow}.Where(w=>w.IsOpen&&!w.KeepOpen).Select(w=>(Window:w,Revision:w.VisibilityRevision)).ToArray();dispatcher.TryEnqueue(()=>{foreach(var entry in open){var w=entry.Window;if(!w.CanDismiss(entry.Revision)||Native.ContainsPoint(w,x,y,true))continue;if(w==SettingsWindow&&_lyricManager is {IsOpen:true} library&&Native.ContainsPoint(library,x,y))continue;var owner=w==MusicWindow?MusicCapsule:w==WeatherWindow?WeatherCapsule:null;if(owner!=null&&Native.ContainsPoint(owner,x,y))continue;Trace("outside-click",$"Dismiss {w.Title}");w.HideSurface();}});});Media.Changed+=()=>dispatcher.TryEnqueue(()=>_lastMedia=default);
+        var dispatcher=DispatcherQueue.GetForCurrentThread();
+        if(!FrontendBackend)_outsideClicks=new((x,y)=>
+        {
+            var open=new SurfaceWindow[]{WeatherWindow,MusicWindow,SettingsWindow}
+                .Where(w=>w.IsOpen&&!w.KeepOpen&&!w.HasLightDismissPopup())
+                .Select(w=>(Window:w,Revision:w.VisibilityRevision)).ToArray();
+            dispatcher.TryEnqueue(()=>
+            {
+                foreach(var (window,revision) in open)
+                {
+                    if(!window.CanDismiss(revision)||Native.ContainsPoint(window,x,y,true))continue;
+                    if(window==SettingsWindow&&(_tray?.Contains(x,y)==true||
+                        _lyricManager is {IsOpen:true} library&&Native.ContainsPoint(library,x,y)))continue;
+                    var owner=window==MusicWindow?MusicCapsule:window==WeatherWindow?WeatherCapsule:null;
+                    if(owner!=null&&Native.ContainsPoint(owner,x,y))continue;
+                    Trace("outside-click",$"Dismiss {window.Title}");
+                    window.HideSurface();
+                }
+            });
+        });
+        Media.Changed+=()=>dispatcher.TryEnqueue(()=>_lastMedia=default);
         _frontendApi=new(this,dispatcher);if(!FrontendBackend){if(!Environment.GetCommandLineArgs().Contains("--inspect-no-reservation"))Reservation=new();if(Reservation!=null)Reservation.Changed+=()=>dispatcher.TryEnqueue(()=>{Layout();_frontendApi?.Notify("windows");});Occupancy.Changed+=()=>dispatcher.TryEnqueue(Layout);}ApplyTheme(true);WeatherWindow.Render();MusicWindow.RenderTrack(null);WeatherCapsule.Refresh();
         if(Environment.GetCommandLineArgs().Contains("--inspect-spectrum-ipc")){InspectSpectrumIpc(dispatcher);return;}
         _timer=DispatcherQueue.GetForCurrentThread().CreateTimer();_timer.Interval=TimeSpan.FromMilliseconds(16);_timer.Tick+=Tick;_timer.Start();
@@ -251,7 +271,7 @@ public partial class App : Application
         if(changed)
         {
             var started=System.Diagnostics.Stopwatch.GetTimestamp();
-            Lines=[];MusicWindow.RenderTrack(current);
+            Lines=[];MediaStatus="";LyricsStatus="正在读取歌词…";MusicWindow.RenderTrack(current);
             var elapsed=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if(elapsed>=150)Trace("media-latency",$"music detail update {elapsed:F1}ms");
         }
@@ -381,19 +401,16 @@ public partial class App : Application
             _locationCts?.Cancel();
             _locationCts=source=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             LocationBusy=true;_lastLocation=DateTime.UtcNow;
-            var enabling=!Prefs.AutoLocateCity;
-            SavedCities.BeginAutomatic(Prefs);
-            if(enabling)PersistSettings();
             if(!automaticRefresh){LocationStatus="正在读取系统位置…";WeatherWindow.Render();}
             var city=await Weather.Locate(source.Token,automaticRefresh?Prefs.City:null);
-            if(!Exiting&&request==_locationRequest&&Prefs.AutoLocateCity&&!source.IsCancellationRequested){LocationStatus="";SelectCity(city,true);return city;}
+            if(!Exiting&&request==_locationRequest&&!source.IsCancellationRequested){LocationStatus="";SelectCity(city,true);return city;}
         }
-        catch(OperationCanceledException) when(source?.IsCancellationRequested==true){if(request==_locationRequest)LocationStatus="";}
+        catch(OperationCanceledException) when(source?.IsCancellationRequested==true){if(request==_locationRequest)LocationStatus=previousStatus;}
         catch(LocationPermissionException ex)
         {
             if(request==_locationRequest&&!Exiting)
             {
-                Prefs.AutoLocateCity=false;LocationStatus=ex.Message;PersistSettings();
+                LocationStatus=ex.Message;
             }
         }
         catch(Exception ex){if(!Exiting&&request==_locationRequest){LocationStatus="系统暂时无法定位，可选择已保存城市。";Log("location",ex);}}
@@ -421,14 +438,37 @@ public partial class App : Application
         }
         Save();WeatherWindow.Render();
     }
-    internal void Save(bool persist=true){try{if(persist)Prefs.Save();}catch(Exception ex){Log("settings",ex);}RefreshAccent();ApplyTheme(true);foreach(var window in AllSurfaceWindows())window.ApplyFont();WeatherCapsule.Refresh();MusicCapsule.Refresh();MusicWindow.ApplyGlow();WeatherWindow.ApplyEffects();SettingsWindow.ApplyPreview();if(WeatherHover.IsOpen)WeatherHover.Render();if(MusicHover.IsOpen)MusicHover.Render();if(Prefs.Spectrum&&Track?.Playing==true)Spectrum.EnsureDevice();else Spectrum.Stop();Layout();_frontendApi?.Notify("settings");}
+    internal void Save(bool persist=true)
+    {
+        try{if(persist)Prefs.Save();}catch(Exception ex){Log("settings",ex);}
+        RefreshAccent();
+        var fontChanged=false;
+        foreach(var window in AllSurfaceWindows())fontChanged|=window.ApplyFont();
+        ApplyTheme();
+        if(fontChanged)_lyricManager?.ApplyTheme();
+        if(_previewedGlassDensity!=Prefs.GlassOpacity)PreviewGlass();
+        WeatherCapsule.Refresh();MusicCapsule.Refresh();MusicWindow.ApplyGlow();WeatherWindow.ApplyEffects();
+        SettingsWindow.ApplyPreview();
+        if(WeatherHover.IsOpen)WeatherHover.Render();
+        if(MusicHover.IsOpen)MusicHover.Render();
+        if(Prefs.Spectrum&&Track?.Playing==true)Spectrum.EnsureDevice();else Spectrum.Stop();
+        Layout();_frontendApi?.Notify("settings");
+    }
     internal bool PersistSettings()
     {
         try{Prefs.Save();return true;}
         catch(Exception ex){Log("settings",ex);return false;}
         finally{_frontendApi?.Notify("settings");}
     }
-    internal void PreviewGlass(){GlassDiagnostics.Preview();foreach(var window in AllSurfaceWindows())(window.SystemBackdrop as GlassBackdrop)?.Refresh();_lyricManager?.ApplyGlass();}
+    private double? _previewedGlassDensity;
+    internal void PreviewGlass()
+    {
+        _previewedGlassDensity=Prefs.GlassOpacity;
+        GlassDiagnostics.Preview();
+        foreach(var window in AllSurfaceWindows())(window.SystemBackdrop as GlassBackdrop)?.Refresh();
+        _lyricManager?.ApplyGlass();
+        SettingsWindow.RefreshPreviewGlass();
+    }
     internal void SetAccent(string id){id=AccentPalettes.Normalize(id);if(Prefs.AccentColor==id)return;Prefs.AccentColor=id;PersistSettings();RefreshAccent();}
     internal void RefreshAccent(){if(AccentTheme.Apply(Prefs.AccentColor,Prefs.Animations)){SettingsWindow.ApplyPreview();_lyricManager?.ApplyTheme();}SettingsWindow.UpdateAccentSelection();_frontendApi?.Notify("appearance");}
     internal void PreviewSettings(){PreviewGlass();WeatherCapsule.Refresh();MusicCapsule.Refresh();MusicWindow.ApplyGlow();WeatherWindow.ApplyEffects();SettingsWindow.ApplyPreview();if(WeatherHover.IsOpen)WeatherHover.Render();if(MusicHover.IsOpen)MusicHover.Render();Layout();}
@@ -438,7 +478,7 @@ public partial class App : Application
         var appLight=(int?)key?.GetValue("AppsUseLightTheme")!=0;var taskLight=(int?)key?.GetValue("SystemUsesLightTheme")!=0;
         var signature=$"{Prefs.Theme}/{appLight}/{taskLight}/{Prefs.Glow}/{Prefs.CoverGlow}";if(!force&&signature==_theme)return;_theme=signature;
         foreach(var win in AllSurfaceWindows()){
-            var light=Prefs.Theme=="Light"||Prefs.Theme=="System"&&(win is CapsuleWindow?taskLight:appLight);
+            var light=Prefs.Theme=="Light"||Prefs.Theme=="System"&&(win is CapsuleWindow or HoverPreviewWindow?taskLight:appLight);
             win.Root.RequestedTheme=light?ElementTheme.Light:ElementTheme.Dark;(win.SystemBackdrop as GlassBackdrop)?.Refresh();
         }
         _lyricManager?.ApplyTheme();
@@ -489,7 +529,15 @@ public partial class App : Application
         if(ExternalRendererActive&&plan.Elevated){RestoreBuiltinRenderer("reservation_lost");return;}
         // Keep both Lite capsules visible above the edge during unavailable / reconnecting native layout.
         // Never fall back to painting over application buttons or dropping music due to crowding.
-        if(plan.Elevated){layout=layout with{WeatherWidth=ww>0?(int)Math.Ceiling(WeatherCapsule.PreferredWeatherWidth(true)*scale):0,MusicWidth=mw>0?(int)Math.Ceiling(48*scale):0,Lite=true};bar=new(bar.Left,bar.Top-height-gap,bar.Right,bar.Top-gap);}
+        if(plan.Elevated)
+        {
+            layout=layout with{WeatherWidth=ww>0?(int)Math.Ceiling(WeatherCapsule.PreferredWeatherWidth(true)*scale):0,
+                MusicWidth=mw>0?(int)Math.Ceiling(48*scale):0,Lite=true};
+            var top=bar.Top-height-gap;
+            if(a.WorkArea is {} work&&top<work.Top)
+                top=Math.Clamp(bar.Bottom+gap,work.Top,Math.Max(work.Top,work.Bottom-height));
+            bar=new(bar.Left,top,bar.Right,top+height);
+        }
         var slots=SlotPlanner.Calculate(bar,plan.Right,gap,height,layout with{RequiresReservation=false},true,plan.Elevated?0:(int)Math.Round(CapsuleGeometry.TaskbarVerticalOffset*scale));SetSlots(slots);ActivePlacement=layout;
         if(ExternalRendererActive){var external=RendererLeases.Current!;if(slots.MusicSlot?.Rect==null)Native.ShowWindow((nint)external.MusicHwnd,0);if(slots.WeatherSlot?.Rect==null)Native.ShowWindow((nint)external.WeatherHwnd,0);return;}
         WeatherCapsule.SetLite(layout.Lite);MusicCapsule.SetLite(layout.Lite);
@@ -567,7 +615,17 @@ public partial class App : Application
         PositionFlyout(MusicWindow,420,650);
         MusicWindow.ShowSurface(fromPreview:fromPreview);
     }
-    internal void OpenSettings(){WeatherHover.Cancel();MusicHover.Cancel();WeatherWindow.HideSurface();MusicWindow.HideSurface();SettingsWindow.PrepareToShow();PositionFlyout(SettingsWindow,560,650);SettingsWindow.ShowSurface();}
+    internal bool TrayIconUnderPointer=>_tray?.PointerWithin()==true;
+    internal void OpenSettings()
+    {
+        WeatherHover.Cancel();MusicHover.Cancel();WeatherWindow.HideSurface();MusicWindow.HideSurface();
+        if(SettingsWindow.IsOpen)
+        {
+            SettingsWindow.ActivateSurface();
+            return;
+        }
+        SettingsWindow.PrepareToShow();PositionFlyout(SettingsWindow,560,650);SettingsWindow.ShowSurface();
+    }
     internal async void OpenLyricLibrary(bool locate,bool chooseSource=false)
     {
         if(Exiting)return;

@@ -66,7 +66,11 @@ internal sealed class RainPreview:Grid
     private void Draw()
     {
         _chart.Children.Clear();var w=_chart.ActualWidth;if(w<=MinPlotLeft+PlotRight)return;const double y0=19,y1=55;
-        void Text(string text,double x,double y,double width=30){var label=Ui.Text(text,10,.85);label.Width=width;Canvas.SetLeft(label,x);Canvas.SetTop(label,y);_chart.Children.Add(label);}
+        void Text(string text,double x,double y,double width=30,TextAlignment align=TextAlignment.Left)
+        {
+            var label=Ui.Text(text,10,.85);label.Width=width;label.TextWrapping=TextWrapping.NoWrap;label.TextAlignment=align;
+            Canvas.SetLeft(label,x);Canvas.SetTop(label,y);_chart.Children.Add(label);
+        }
         var max=Math.Max(2,_trend?.Intervals.Where(x=>x!=null).Select(x=>x.AmountMm is {} mm&&double.IsFinite(mm)&&mm>=0?mm:0).DefaultIfEmpty(0).Max()??0);
         var tickNumbers=Enumerable.Range(0,3).Select(i=>Ui.Text((max*(1-i/2d)).ToString("0.#"),10,.85)).ToArray();
         foreach(var number in tickNumbers){number.TextWrapping=TextWrapping.NoWrap;number.TextAlignment=TextAlignment.Center;number.VerticalAlignment=VerticalAlignment.Top;number.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));}
@@ -82,7 +86,7 @@ internal sealed class RainPreview:Grid
             Canvas.SetLeft(tick,x0-4-tick.Width);Canvas.SetTop(tick,y-5);_chart.Children.Add(tick);
             var line=new Line{X1=x0,X2=w,Y1=y,Y2=y,Stroke=Ui.Brush(ColorHelper.FromArgb(20,128,128,128)),StrokeThickness=1};_chart.Children.Add(line);
         }
-        Text("现在",x0,59);Text("30 分钟",x0+width/2-18,59,45);Text("60 分钟",w-40,59,42);
+        Text("现在",x0,59);Text("30 分钟",x0+width/2-22,59,44,TextAlignment.Center);Text("60 分钟",Math.Max(0,w-46),59,46,TextAlignment.Right);
         var segments=_trend==null?Array.Empty<RainInterval[]>():Precipitation.KnownSegments(_trend);
         if(segments.Count==0){Text("暂无数据",x0+20,25,100);return;}
         double X(DateTimeOffset at)=>x0+width*Math.Clamp((at-_trend!.WindowStart).TotalMinutes/60,0,1);
@@ -100,7 +104,8 @@ internal sealed class RainPreview:Grid
             var area=Curve();area.IsClosed=true;
             area.Segments.Add(new LineSegment{Point=new(points[^1].X,y1)});area.Segments.Add(new LineSegment{Point=new(points[0].X,y1)});
             _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={area}},Fill=AccentTheme.Area(70)});
-            _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={Curve()}},Stroke=Ui.AccentBrush(),StrokeThickness=1.6});
+            _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path{Data=new PathGeometry{Figures={Curve()}},
+                Stroke=AccentTheme.ReadableInk(ActualTheme==ElementTheme.Dark),StrokeThickness=1.6});
         }
     }
 }

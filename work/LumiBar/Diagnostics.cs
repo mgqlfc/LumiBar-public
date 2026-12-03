@@ -14,7 +14,7 @@ internal static class Diagnostics
         return new{
             schemaVersion=1,capturedAt=DateTimeOffset.Now,startedAt=Started,
             application=new{version=typeof(App).Assembly.GetName().Version?.ToString(3),RuntimeInformation.FrameworkDescription,architecture=RuntimeInformation.ProcessArchitecture.ToString(),RuntimeInformation.OSDescription},
-            appearance=new{p.Theme,p.ChineseFontFamily,p.WesternFontFamily,p.LyricsFontSize,p.GlassOpacity,p.Glow,p.CoverGlow,p.CoverSaturation,p.Animations},
+            appearance=new{p.Theme,p.AccentColor,p.ChineseFontFamily,p.WesternFontFamily,p.LyricsFontSize,p.GlassOpacity,p.Glow,p.CoverGlow,p.CoverSaturation,p.Animations},
             taskbar=new{slots=app.ActiveSlots,placement=app.ActivePlacement,reservation,externalRenderer=app.ExternalRendererActive},
             windows=new{weather=Bounds(app.WeatherWindow),music=Bounds(app.MusicWindow),settings=Bounds(app.SettingsWindow),weatherCapsule=Bounds(app.WeatherCapsule),musicCapsule=Bounds(app.MusicCapsule)},
             media=new{hasSession=t!=null,playing=t?.Playing==true,hasArtwork=t?.Cover!=null,player=t?.Source,lyricCount=app.Lines.Count,spectrumEnabled=p.Spectrum,spectrumStatus=app.Spectrum.Status},

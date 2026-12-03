@@ -29,13 +29,13 @@ internal sealed class WeatherCenterView : Grid
     ];
     private static readonly (Color Light,Color Dark)[] SecondaryPalette =
     [
-        (ColorHelper.FromArgb(255,59,130,246),ColorHelper.FromArgb(255,147,197,253)), // 0 体感 Blue
-        (ColorHelper.FromArgb(255,13,148,136),ColorHelper.FromArgb(255,45,212,191)),  // 1 降水量 Teal
-        (ColorHelper.FromArgb(255,99,102,241),ColorHelper.FromArgb(255,165,180,252)), // 2 阵风 Indigo
-        (ColorHelper.FromArgb(255,2,132,199),ColorHelper.FromArgb(255,56,189,248)),   // 3 湿度 Sky
-        (ColorHelper.FromArgb(255,234,88,12),ColorHelper.FromArgb(255,253,186,116)),  // 4 露点 Warm Orange
-        (ColorHelper.FromArgb(255,99,102,241),ColorHelper.FromArgb(255,165,180,252)), // 5 云量/能见度 Indigo
-        (ColorHelper.FromArgb(255,2,132,199),ColorHelper.FromArgb(255,56,189,248))    // 6 能见度 Sky
+        (ColorHelper.FromArgb(255,29,78,216),ColorHelper.FromArgb(255,147,197,253)),  // 0 体感 Blue
+        (ColorHelper.FromArgb(255,15,118,110),ColorHelper.FromArgb(255,45,212,191)),  // 1 降水量 Teal
+        (ColorHelper.FromArgb(255,67,56,202),ColorHelper.FromArgb(255,165,180,252)),  // 2 阵风 Indigo
+        (ColorHelper.FromArgb(255,3,105,161),ColorHelper.FromArgb(255,56,189,248)),   // 3 湿度 Sky
+        (ColorHelper.FromArgb(255,154,52,18),ColorHelper.FromArgb(255,253,186,116)),  // 4 露点 Warm Orange
+        (ColorHelper.FromArgb(255,67,56,202),ColorHelper.FromArgb(255,165,180,252)),  // 5 云量/能见度 Indigo
+        (ColorHelper.FromArgb(255,3,105,161),ColorHelper.FromArgb(255,56,189,248))    // 6 能见度 Sky
     ];
 
     private readonly ScrollViewer _scroll;
@@ -193,6 +193,11 @@ internal sealed class WeatherCenterView : Grid
         _centerToggle.SizeChanged+=(_,_)=>ApplyPendingAnchor();
         Loaded+=(_,_)=>ApplyPendingAnchor();
         _scroll.AddHandler(UIElement.PointerWheelChangedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,_)=>CancelScrollIntent()),true);
+        _scroll.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,args)=>
+        {
+            if(args.Pointer.PointerDeviceType is Microsoft.UI.Input.PointerDeviceType.Touch or Microsoft.UI.Input.PointerDeviceType.Pen)
+                CancelScrollIntent();
+        }),true);
         _scroll.AddHandler(UIElement.KeyDownEvent,new Microsoft.UI.Xaml.Input.KeyEventHandler((_,args)=>
         {
             if(args.Key is VirtualKey.Up or VirtualKey.Down or VirtualKey.PageUp or
@@ -267,7 +272,7 @@ internal sealed class WeatherCenterView : Grid
         }
         return AccentTheme.Color(aqi switch
         {
-            <=50=>0x25875Bu,<=100=>0xB78518u,<=150=>0xE78638u,<=200=>0xDD575Cu,<=300=>0x9C60AEu,_=>0x962F60u
+            <=50=>0x25875Bu,<=100=>0x89640Eu,<=150=>0xA45016u,<=200=>0xB63E46u,<=300=>0x805093u,_=>0x962F60u
         });
     }
 
@@ -647,7 +652,7 @@ internal sealed class WeatherCenterView : Grid
             if(_hourPinned&&_hour==index){_hourPinned=false;SelectHour(0,AnimationsEnabled,isTabSwitch:false);}
             else{_hourPinned=index>0;SelectHour(index,AnimationsEnabled,isTabSwitch:false);}
         };
-        chart.PointerLeft+=()=>{if(!_hourPinned&&_trendChartHost.FocusState==FocusState.Unfocused&&_hour!=0)SelectHour(0,AnimationsEnabled,isTabSwitch:false);};
+        chart.PointerLeft+=()=>{if(!_hourPinned&&_hour!=0)SelectHour(0,AnimationsEnabled,isTabSwitch:false);};
         _chartKeyHandler=key=>
         {
             if(key==VirtualKey.Left){var next=Math.Max(0,_hour-1);_hourPinned=next>0;SelectHour(next,AnimationsEnabled,isTabSwitch:false);}
@@ -876,15 +881,30 @@ internal sealed class WeatherCenterView : Grid
         // Compact current air strip if available
         if(f.Aqi is {} curAqi&&double.IsFinite(curAqi))
         {
-            var airRow=Ui.Row(8);
+            var airRow=new Grid{ColumnSpacing=8};
+            airRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            airRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto,MaxWidth=170});
+            airRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
             airRow.Children.Add(new Ellipse{Width=7,Height=7,Fill=Ui.Brush(AqiColor(curAqi,dark)),VerticalAlignment=VerticalAlignment.Center});
-            var aqiLabel=Ui.Tabular(Ui.Text($"{f.AqiStandard} {curAqi:0} {f.AqiCategory}".TrimEnd(),12));
+            var aqiLabel=Ui.Tabular(Ui.Text($"{f.AqiStandard} {curAqi:0} {WeatherAir.Caption(f)}".TrimEnd(),12));
             aqiLabel.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+            aqiLabel.TextWrapping=TextWrapping.NoWrap;
+            aqiLabel.TextTrimming=TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(aqiLabel,aqiLabel.Text);
+            SetColumn(aqiLabel,1);
             airRow.Children.Add(aqiLabel);
             var sub=new List<string>();
             if(f.Pm25 is {} pm25&&double.IsFinite(pm25))sub.Add($"PM2.5 {pm25:0.#}");
             if(f.Pm10 is {} pm10&&double.IsFinite(pm10))sub.Add($"PM10 {pm10:0.#}");
-            if(sub.Count>0)airRow.Children.Add(Ui.Tabular(Ui.Text(string.Join(" · ",sub)+" μg/m³",11,.68)));
+            if(sub.Count>0)
+            {
+                var pollutants=Ui.Tabular(Ui.Text(string.Join(" · ",sub)+" μg/m³",11,.68));
+                pollutants.TextWrapping=TextWrapping.NoWrap;
+                pollutants.TextTrimming=TextTrimming.CharacterEllipsis;
+                ToolTipService.SetToolTip(pollutants,pollutants.Text);
+                SetColumn(pollutants,2);
+                airRow.Children.Add(pollutants);
+            }
             _indexAirHeaderHost.Child=airRow;
             _indexAirHeaderHost.Visibility=Visibility.Visible;
         }

@@ -17,14 +17,21 @@ internal sealed class LyricCountdownView : StackPanel
     {
         Orientation=Orientation.Horizontal;Spacing=5;Height=22;Opacity=0;IsHitTestVisible=false;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(this,intro?"前奏倒计时":"间奏倒计时");
+        var circles=new Ellipse[_clips.Length];
         for(var i=0;i<_clips.Length;i++)
         {
             var dot=new Grid{Width=Size,Height=Size,VerticalAlignment=VerticalAlignment.Center};
             dot.Children.Add(new Ellipse{Fill=Ui.Brush(ColorHelper.FromArgb(72,128,128,142))});
             _clips[i]=new RectangleGeometry();
-            dot.Children.Add(new Ellipse{Fill=fill??Ui.AccentBrush(),Clip=_clips[i]});
+            circles[i]=new Ellipse{Fill=fill??AccentTheme.ReadableInk(ActualTheme==ElementTheme.Dark),Clip=_clips[i]};
+            dot.Children.Add(circles[i]);
             Children.Add(dot);
         }
+        if(fill==null)ActualThemeChanged+=(_,_)=>
+        {
+            var ink=AccentTheme.ReadableInk(ActualTheme==ElementTheme.Dark);
+            foreach(var dot in circles)dot.Fill=ink;
+        };
     }
 
     internal void SetProgress(double progress)

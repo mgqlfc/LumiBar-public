@@ -27,6 +27,11 @@ internal static partial class Native
     {
         var h=WinRT.Interop.WindowNative.GetWindowHandle(window);
         if(GetWindowRect(h,out var r)){
+            if(window is CapsuleWindow)
+            {
+                var scale=Math.Max(.75,GetDpiForWindow(h)/96d);
+                return CapsuleGeometry.Distance(x-r.Left,y-r.Top,r.Width,r.Height,scale)<=0;
+            }
             if(contentOnly&&window is not CapsuleWindow){var inset=(int)Math.Round(PopupShadow.Gutter*GetDpiForWindow(h)/96d);r.Left+=inset;r.Right-=inset;r.Top+=inset;r.Bottom-=inset;}
             if(x>=r.Left&&x<r.Right&&y>=r.Top&&y<r.Bottom)return true;
         }
@@ -49,6 +54,8 @@ internal static partial class Native
     [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint h);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
+    internal static bool PointerWithin(Rect bounds)=>GetCursorPos(out var p)&&
+        p.X>=bounds.Left&&p.X<bounds.Right&&p.Y>=bounds.Top&&p.Y<bounds.Bottom;
     internal static bool PointerWithin(Window window)=>GetCursorPos(out var p)&&IsWindowVisible(WinRT.Interop.WindowNative.GetWindowHandle(window))&&ContainsPoint(window,p.X,p.Y);
     [DllImport("user32.dll")] private static extern int TrackPopupMenu(nint menu,uint flags,int x,int y,int reserved,nint h,nint rect);
     [StructLayout(LayoutKind.Sequential)] private struct Point{public int X,Y;}
@@ -101,7 +108,8 @@ internal static partial class Native
         if(style!=clean){SetWindowLong(h,-16,(nint)clean);SetWindowPos(h,0,0,0,0,0,0x37);}
         var border=unchecked((int)0xFFFFFFFE);DwmSetWindowAttribute(h,34,ref border,4);
         var corner=1;if(window is not CapsuleWindow){var noNonClient=1;DwmSetWindowAttribute(h,2,ref noNonClient,4);}DwmSetWindowAttribute(h,33,ref corner,4);CapsuleTransparency.Enable(h,window is CapsuleWindow);EnableAlphaComposition(h);
-        var dark=window.Content is FrameworkElement element&&element.ActualTheme==ElementTheme.Dark?1:0;DwmSetWindowAttribute(h,20,ref dark,4);
+        var element=(window as SurfaceWindow)?.Root??window.Content as FrameworkElement;
+        var dark=element?.ActualTheme==ElementTheme.Dark?1:0;DwmSetWindowAttribute(h,20,ref dark,4);
     }
 
     internal static TaskbarArea? ReadTaskbar(TaskbarOccupancy? occupancy=null)
@@ -141,10 +149,11 @@ internal static partial class Native
     {
         SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(window),(nint)(-1),x,y,width,height,0x10|0x40);
     }
-    internal static void DropTopmost(Window window)
+    internal static bool SetTopmost(Window window,bool topmost)
     {
         const uint noSizeNoMoveNoActivate=0x0001|0x0002|0x0010;
-        SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(window),(nint)(-2),0,0,0,0,noSizeNoMoveNoActivate);
+        return SetWindowPos(WinRT.Interop.WindowNative.GetWindowHandle(window),(nint)(topmost?-1:-2),
+            0,0,0,0,noSizeNoMoveNoActivate);
     }
 
     internal static void Hide(Window w)=>ShowWindow(WinRT.Interop.WindowNative.GetWindowHandle(w),0);

@@ -23,7 +23,6 @@ internal sealed class WindowMotion : IDisposable
                 if(!window.Visible)Native.Show(window);return;
             }
             if(state.ToX==x&&state.ToY==y&&state.Width==width&&state.Height==height){if(!window.Visible)Native.Show(window);return;}
-            if(window is CapsuleWindow&&(state.Width!=width||state.Height!=height))Native.RoundCapsule(window,width,height);
             state.FromX=state.X;state.FromY=followVertical?y:state.Y;state.Y=state.FromY;state.FromWidth=state.CurrentWidth;state.FromHeight=state.CurrentHeight;state.ToX=x;state.ToY=y;state.Width=width;state.Height=height;state.Start=Stopwatch.GetTimestamp();
             state.Active=animate&&Math.Abs(state.X-x)<600&&Math.Abs(state.Y-y)<(state.Resize?800:150);
             if(!state.Active){state.X=x;state.Y=y;state.CurrentWidth=width;state.CurrentHeight=height;Native.Place(window,x,y,width,height);}else{Native.Show(window);_wake.Set();}
@@ -63,7 +62,8 @@ internal sealed class WindowMotion : IDisposable
             foreach(var s in _states.Values.Where(s=>s.Active))
             {
                 var elapsed=Stopwatch.GetElapsedTime(s.Start).TotalMilliseconds;var t=Math.Clamp(elapsed/(s.Resize?320:220),0,1);var ease=s.Resize?t*t*(3-2*t):1-Math.Pow(1-t,3);s.X=s.FromX+(s.ToX-s.FromX)*ease;s.Y=s.FromY+(s.ToY-s.FromY)*ease;
-                s.CurrentWidth=s.Resize?s.FromWidth+(s.Width-s.FromWidth)*ease:s.Width;s.CurrentHeight=s.Resize?s.FromHeight+(s.Height-s.FromHeight)*ease:s.Height;
+                s.CurrentWidth=s.FromWidth+(s.Width-s.FromWidth)*ease;
+                s.CurrentHeight=s.FromHeight+(s.Height-s.FromHeight)*ease;
                 Native.SetWindowPos(s.Handle,0,(int)Math.Round(s.X),(int)Math.Round(s.Y),(int)Math.Round(s.CurrentWidth),(int)Math.Round(s.CurrentHeight),0x10|0x4|0x4000);if(t>=1)s.Active=false;
             }
         }

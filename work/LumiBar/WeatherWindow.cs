@@ -31,7 +31,7 @@ internal sealed class WeatherWindow : SurfaceWindow
     private readonly FontIcon _dataToggleIcon,_backToggleIcon;
     private readonly TextBlock _dataToggleText,_backToggleText;
     private bool _toggleFaceShownCenter;
-    private readonly Brush _entryInk=Ui.AccentBrush(),_entryFill=Ui.AccentBrush(30),_entryHover=Ui.AccentBrush(48),
+    private readonly Brush _entryFill=Ui.AccentBrush(30),_entryHover=Ui.AccentBrush(48),
         _entryBorder=Ui.AccentBrush(64),_entryHoverBorder=Ui.AccentBrush(96);
     private bool _centerToggleHovered;
     private double _lastOrdinaryHeight,_overviewPlacementHeight;
@@ -43,6 +43,7 @@ internal sealed class WeatherWindow : SurfaceWindow
     private int _entrySection;
     private double _overviewOffset;
     private double _cityScrollOffset;
+    private City? _revealCity;
     private WeatherRequestIdentity? _visibleIdentity;
     private CancellationTokenSource? _detailRequest;
     private (WeatherRequestIdentity Identity,DateTimeOffset Loaded,WeatherDetails Data)? _detailCache;
@@ -391,26 +392,42 @@ internal sealed class WeatherWindow : SurfaceWindow
             var now=DateTimeOffset.UtcNow;alerts=WeatherAlerts.Current(new[]{new WeatherAlert("preview-rain","暴雨","orange","界面测试：暴雨橙色预警","这条数据只用于检查预警浮窗的排布，不是当前城市的实况预警。","测试防御指引区域。","界面测试 · 非实况预警","测试地区",now.AddMinutes(-10),now.AddMinutes(-10),now.AddHours(2)),new WeatherAlert("preview-wind","大风","blue","界面测试：大风蓝色预警","测试多条预警的排序与阅读。","","界面测试 · 非实况预警","测试地区",now.AddMinutes(-5),now.AddMinutes(-5),now.AddHours(1))},now);
         }
         var displayAlerts=alerts.DistinctBy(a=>(a.Event,a.Level)).ToArray();
-        var visibleCount=Math.Min(2,displayAlerts.Length);
         var condition=new Grid{ColumnSpacing=6};
-        condition.ColumnDefinitions.Add(new(){Width=visibleCount==0?new GridLength(1,GridUnitType.Star):GridLength.Auto});
-        condition.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        condition.ColumnDefinitions.Add(new(){Width=displayAlerts.Length==0?new GridLength(1,GridUnitType.Star):GridLength.Auto,
+            MaxWidth=displayAlerts.Length==0?double.PositiveInfinity:96});
+        condition.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         var conditionName=Ui.Text(f.ConditionText??WeatherNames.Describe(f.Code),17);
         conditionName.FontWeight=Microsoft.UI.Text.FontWeights.Medium;
-        if(visibleCount>0)conditionName.MaxWidth=96;
+        ToolTipService.SetToolTip(conditionName,conditionName.Text);
         conditionName.TextWrapping=TextWrapping.NoWrap;
         conditionName.TextTrimming=TextTrimming.CharacterEllipsis;condition.Children.Add(conditionName);
-        if(visibleCount>0)
+        if(displayAlerts.Length>0)
         {
-            var badges=Ui.Row(4);
-            for(var i=0;i<visibleCount;i++)
+            var badges=new Grid{ColumnSpacing=4};
+            var count=0;
+            void UpdateBadges(double width)
             {
-                var badge=WeatherAlertBadge.Create(alerts,displayAlerts[i].Id,i==visibleCount-1?displayAlerts.Length-visibleCount:0,TrackInfoFlyout);
-                badge.HorizontalAlignment=HorizontalAlignment.Left;
-                badges.Children.Add(badge);
+                var visible=Math.Min(width>=184?2:1,displayAlerts.Length);
+                if(count!=visible)
+                {
+                    count=visible;
+                    badges.Children.Clear();
+                    badges.ColumnDefinitions.Clear();
+                    for(var i=0;i<visible;i++)
+                    {
+                        badges.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+                        var badge=WeatherAlertBadge.Create(alerts,displayAlerts[i].Id,i==visible-1?alerts.Count-visible:0,TrackInfoFlyout);
+                        Grid.SetColumn(badge,i);
+                        badges.Children.Add(badge);
+                    }
+                }
+                var maxBadgeWidth=Math.Clamp((width-badges.ColumnSpacing*(visible-1))/visible,0,155);
+                foreach(var badge in badges.Children.OfType<Button>())badge.MaxWidth=maxBadgeWidth;
             }
             Grid.SetColumn(badges,1);
             condition.Children.Add(badges);
+            UpdateBadges(200);
+            badges.SizeChanged+=(_,e)=>UpdateBadges(e.NewSize.Width);
         }
         info.Children.Add(condition);
         if(days.FirstOrDefault(d=>d.Date.Date==today) is {} todayForecast)
@@ -459,7 +476,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         var windValue=WindUnits.Value(f.Wind,app.Prefs.WindMetersPerSecond,app.Prefs.WindBeaufort);
         var wind=Summary($"风速 · {WindUnits.Label(app.Prefs.WindMetersPerSecond,app.Prefs.WindBeaufort)}",
             windValue?.ToString("0.#")??"—",0,windValue.HasValue?WindUnits.Direction(f.WindDirection):null);
-        var airShort=f.AqiCategory is {Length:>0} cat?(cat.Length>2?cat[..2]:cat):null;
+        var airShort=f.Aqi.HasValue?WeatherAir.Caption(f):null;
         var air=Summary($"空气 · {f.AqiStandard}",f.Aqi?.ToString("0")??"—",1,airShort);
         ToolTipService.SetToolTip(air,WeatherAir.Caption(f));
         var uvNote=f.UvIndex is {} uv&&double.IsFinite(uv)&&uv>=0
@@ -483,8 +500,8 @@ internal sealed class WeatherWindow : SurfaceWindow
     private void UpdateCenterToggle(bool animateFace=false,bool forceSyncFace=false)
     {
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_centerToggle,_showCenter?"返回天气总览":"打开气象详情");
-        _dataToggleIcon.Foreground=_dataToggleText.Foreground=_entryInk;
         var dark=Root.ActualTheme==ElementTheme.Dark;
+        _dataToggleIcon.Foreground=_dataToggleText.Foreground=AccentTheme.ReadableInk(dark);
         _backToggleIcon.Foreground=_backToggleText.Foreground=Ui.Brush(dark
             ?ColorHelper.FromArgb(255,244,246,253):ColorHelper.FromArgb(255,28,34,47));
 
@@ -662,6 +679,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             ResetPageStage();
             RenderCore(resize:false);
             if(show)_center.Jump(section);
+            else ResizeContent();
             if(!IsOpen)return;
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
             {
@@ -739,7 +757,7 @@ internal sealed class WeatherWindow : SurfaceWindow
 
         batch.Completed+=(_,_)=>
         {
-            if(slideRevision==_pageSlideRevision)ResetPageStage();
+            if(slideRevision==_pageSlideRevision)FinishPageSlide();
         };
         batch.End();
         _=FinishPageSlideAfterDeadline(slideRevision);
@@ -758,7 +776,12 @@ internal sealed class WeatherWindow : SurfaceWindow
     private async Task FinishPageSlideAfterDeadline(long revision)
     {
         await Task.Delay(670);
-        if(revision==_pageSlideRevision&&_pageSliding)ResetPageStage();
+        if(revision==_pageSlideRevision&&_pageSliding)FinishPageSlide();
+    }
+    private void FinishPageSlide()
+    {
+        ResetPageStage();
+        if(!_showCenter)ResizeContent();
     }
     private WeatherRequestIdentity? CenterIdentity()
     {
@@ -822,6 +845,7 @@ internal sealed class WeatherWindow : SurfaceWindow
     {
         var app=App.Instance;var prefs=app.Prefs;
         var cities=Ui.Row(6);var saved=prefs.Favorites.ToList();
+        FrameworkElement? reveal=null;
         var location=app.LocatedCity;var locationSelected=prefs.AutoLocateCity&&SavedCities.Same(location,prefs.City);var locationContent=Ui.Row(5);
         locationContent.Children.Add(Ui.Icon("\uE81D",12));if(location!=null){var name=Ui.Text(location.Name,12);name.TextWrapping=TextWrapping.NoWrap;locationContent.Children.Add(name);}
         var locate=new Button{Content=locationContent,Height=28,MinHeight=0,MinWidth=28,CornerRadius=new CornerRadius(14),Padding=location==null?new Thickness(0):new Thickness(10,4,10,4),BorderThickness=new Thickness(0),IsEnabled=!app.LocationBusy};
@@ -837,6 +861,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             if(selected){button.Resources["ButtonBackgroundPointerOver"]=Ui.AccentBrush(65);button.Resources["ButtonBackgroundPressed"]=Ui.AccentBrush(78);}
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"切换城市：{city.Name}");
             button.Click+=(_,_)=>{ConfirmCity(city);};
+            if(SavedCities.Same(city,_revealCity))reveal=button;
             if(prefs.Favorites.Any(c=>SavedCities.Same(c,city)))
             {
                 var menu=new MenuFlyout();
@@ -853,14 +878,23 @@ internal sealed class WeatherWindow : SurfaceWindow
         bar.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});bar.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         var scroll=new ScrollViewer{Content=cities,Height=28,HorizontalScrollMode=ScrollMode.Enabled,VerticalScrollMode=ScrollMode.Disabled,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Hidden,VerticalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        scroll.AddHandler(UIElement.PointerWheelChangedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,args)=>
+        {
+            if(scroll.ScrollableWidth<=0)return;
+            var delta=args.GetCurrentPoint(scroll).Properties.MouseWheelDelta;
+            var target=Math.Clamp(scroll.HorizontalOffset-delta/120d*52,0,scroll.ScrollableWidth);
+            if(Math.Abs(target-scroll.HorizontalOffset)<.5)return;
+            args.Handled=true;
+            scroll.ChangeView(target,null,null,true);
+        }),true);
         var viewport=new Grid{Height=28};
         viewport.Children.Add(scroll);
         bar.Children.Add(viewport);
         Grid.SetColumn(add,1);bar.Children.Add(add);
-        MaskCityOverflow(viewport,scroll,cities);
+        MaskCityOverflow(viewport,scroll,cities,reveal);
         return bar;
     }
-    private void MaskCityOverflow(Grid viewport,ScrollViewer scroll,StackPanel cities)
+    private void MaskCityOverflow(Grid viewport,ScrollViewer scroll,StackPanel cities,FrameworkElement? reveal)
     {
         CompositionVisualSurface? surface=null;
         CompositionSurfaceBrush? sampler=null;
@@ -931,7 +965,17 @@ internal sealed class WeatherWindow : SurfaceWindow
             DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
             {
                 if(!viewport.IsLoaded)return;
-                scroll.ChangeView(Math.Min(_cityScrollOffset,scroll.ScrollableWidth),null,null,true);
+                var offset=Math.Min(_cityScrollOffset,scroll.ScrollableWidth);
+                if(reveal is {ActualWidth:>0})
+                {
+                    var left=reveal.TransformToVisual(cities).TransformPoint(new Point()).X;
+                    if(left<offset)offset=left;
+                    else if(left+reveal.ActualWidth>offset+scroll.ViewportWidth)
+                        offset=left+reveal.ActualWidth-scroll.ViewportWidth;
+                    _revealCity=null;
+                }
+                _cityScrollOffset=Math.Clamp(offset,0,scroll.ScrollableWidth);
+                scroll.ChangeView(_cityScrollOffset,null,null,true);
                 restoring=false;
                 Update();
             });
@@ -974,7 +1018,9 @@ internal sealed class WeatherWindow : SurfaceWindow
         path.StrokeThickness=1.65;
         path.StrokeStartLineCap=path.StrokeEndLineCap=PenLineCap.Round;
         path.StrokeLineJoin=PenLineJoin.Round;
-        path.Stroke=Ui.AccentBrush();
+        void ApplyInk()=>path.Stroke=AccentTheme.ReadableInk(block.ActualTheme==ElementTheme.Dark);
+        ApplyInk();
+        block.ActualThemeChanged+=(_,_)=>ApplyInk();
         var iconCanvas=new Canvas{Width=24,Height=24,IsHitTestVisible=false};
         iconCanvas.Children.Add(path);
         head.Children.Add(new Viewbox{Child=iconCanvas,Width=12.5,Height=12.5,HorizontalAlignment=HorizontalAlignment.Right,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,3.5,0)});
@@ -1009,6 +1055,7 @@ internal sealed class WeatherWindow : SurfaceWindow
     private void ConfirmCity(City city)
     {
         CancelCitySearch();
+        _revealCity=city;
         _searchReveal.SetExpanded(false,App.Instance.Prefs.Animations);
         App.Instance.SelectCity(city);
     }
