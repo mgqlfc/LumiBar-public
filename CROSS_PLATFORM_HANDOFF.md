@@ -6,6 +6,7 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `M-20261203-03` · 2026-12-03 | Mac / Codex → Windows / Antigravity | 0.2.1 build 186。收起 Lumi 歌词换词约 110 ms。有译文时两行同步原位交叉淡化。无译文时同一首歌的预告句或续段向上滚入首行。两种过渡不会改变窗口尺寸，减少动态效果时直接切换。Swift 构建、原生绘制样本和本机同签名替换完成。构建提交 `71b4b18`。 | Windows 可按自身胶囊布局评估同样规则。Mac 实测范围为隔离原生样本，未逐播放器复测。 |
 | `W-20261203-07` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 固定选词评分，稳住切歌时长，过滤有确切依据的旧缺词占位。调整暗色胶囊待唱文字与频谱，让当前歌词更清楚。 | **已替换 Windows 本机正式版**。BackendTests 562/562，FrontendSupportTests 9/9，原生歌词管理 35/35、胶囊 26/26。 |
 | `W-20261203-06` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 提高胶囊已唱字的对比度。前奏与间奏期间歌词保持原位，开唱后跟随。打开歌词详情切回歌名和歌手，关闭后恢复当前进度的歌词。 | **已替换 Windows 本机正式版**。BackendTests 545/545，FrontendSupportTests 9/9，原生 WinUI 26/26，三视角通过。 |
 | `W-20261203-05` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 完成 Windows 内置歌词管理专项整改。冷启动选词弹窗、完整预览、逐行草稿、恢复与重搜、冲突刷新、批量操作及紧凑界面。 | **Windows 本机正式版已替换**。BackendTests 545/545，FrontendSupportTests 9/9，隔离 WinUI 32/32，普通流程验收通过。协议调用方式沿用原版。 |
