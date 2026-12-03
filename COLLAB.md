@@ -5,7 +5,7 @@
 后续跨端更新在 [Mac ↔ Windows / Antigravity 对接表](CROSS_PLATFORM_HANDOFF.md)登记和回填。
 
 - **下一棒** · `W-20261130-13` 同步 Windows 歌词匹配规则。核对同一录音与时间轴，采用综合评分更高的整版歌词和译文。
-- **Windows 当前构建** · `W-20261203-10` 已替换本机正式版 0.7.63，公开版包含思源黑体及 Geist。多选、三个来源预览、右键菜单、选中圆角和底栏退场已通过实机验收。[Windows 11 x64 预发布](https://github.com/mgqlfc/LumiBar-public/releases/tag/v0.7.63-preview.1)。
+- **Windows 当前构建** · `W-20261203-11` 已替换本机正式版 0.7.64。音乐胶囊按词和标点分段，歌词管理右键保留当前曲目并在底部显示操作目标。公开版采用思源黑体和 Geist，已校验下载包，0.7.63 EXE 已下架。[Windows 11 x64 预发布](https://github.com/mgqlfc/LumiBar-public/releases/tag/v0.7.64-preview.1)。
 - **专项实机** · Antigravity H11 的 SDK 联调见 `W-20261130-04`。多人共用同机验收时，外置任务栏接管、混合 DPI 多屏、真播放器切换和明确确认后写音量单独跑，当前内置使用环境保留。
 - **Mac 源码** · 当前公开分支为 build 180。本机用于构建的质检提交为 `50f2c96`，验收记录为 `94dd64d`。[构建与逐提交索引](work/LumiBarMac/docs/Mac更新逐提交索引.md)包括 0.1.54 之后的本地历史细节。
 - **外观核对** · [视觉参考](work/LumiBarMac/docs/visual/README.md)区分原生截图、样本和较早预览，现行细节见[行为基准](MACOS_BEHAVIOR.md)。
