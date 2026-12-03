@@ -6,6 +6,7 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `W-20261203-06` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 提高胶囊已唱字的对比度。前奏与间奏期间歌词保持原位，开唱后跟随。打开歌词详情切回歌名和歌手，关闭后恢复当前进度的歌词。 | **已替换 Windows 本机正式版**。BackendTests 545/545，FrontendSupportTests 9/9，原生 WinUI 26/26，三视角通过。 |
 | `W-20261203-05` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 完成 Windows 内置歌词管理专项整改。冷启动选词弹窗、完整预览、逐行草稿、恢复与重搜、冲突刷新、批量操作及紧凑界面。 | **Windows 本机正式版已替换**。BackendTests 545/545，FrontendSupportTests 9/9，隔离 WinUI 32/32，普通流程验收通过。协议调用方式沿用原版。 |
 | `W-20261203-04` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 提高内置音乐胶囊原文与译文对比度，保留专辑双色、频谱强度和播放规则。 | **Windows 本机正式版已替换**。BackendTests 535/535，FrontendSupportTests 9/9，隔离 WinUI 16/16。 |
 | `W-20261203-03` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 内置展开音乐胶囊接替独立两行歌词窗。使用原歌名和歌手字号，支持译文和下一句、专辑双色、前奏间奏提示、逐字跟随滚动与暂停回退，同步修复 T-18 的 Firefox 安装标识、偏移值清空、方向键进度、歌词异常、天气与 IPC 边界。 | **Windows 本机正式版已更新**。BackendTests 535/535，FrontendSupportTests 9/9，隔离 WinUI 13/13。保留歌词原文件和 v1 配置兼容性。真实播放器方向键定位留待专项复测。 |
