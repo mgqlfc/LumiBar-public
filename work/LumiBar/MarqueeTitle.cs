@@ -21,7 +21,7 @@ internal sealed class MarqueeTitle : Grid
     private const int MaxSweepClips=12;
     private readonly TextBlock _text;
     private readonly TextBlock? _sweep;
-    private readonly TextBlock? _measure;
+    private TextBlock? _measure;
     private readonly Canvas _source=new();
     private readonly UISettings _system=new();
     private readonly List<(TextBlock Text,RectangleGeometry Clip)> _overlays=[];
@@ -68,7 +68,6 @@ internal sealed class MarqueeTitle : Grid
         if(sweep!=null)
         {
             AddOverlay(sweep);
-            _measure=Ui.Text("",text.FontSize);
         }
 
         SizeChanged+=(_,_)=>Schedule();
@@ -101,6 +100,30 @@ internal sealed class MarqueeTitle : Grid
     {
         _enabled=enabled;
         Schedule();
+    }
+
+    internal double ReadableWidth=>Math.Max(0,ActualWidth-_reserved-2*Inset);
+
+    internal Func<string,double> MeasureLyricPages()
+    {
+        var measure=PrepareMeasure();
+        return value=>
+        {
+            measure.Text=value;
+            measure.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            return measure.DesiredSize.Width;
+        };
+    }
+
+    private TextBlock PrepareMeasure()
+    {
+        var measure=_measure??=Ui.Text("",_text.FontSize);
+        CopyTypography(measure);
+        Typography.Refresh(measure);
+        measure.TextTrimming=TextTrimming.None;
+        measure.TextWrapping=TextWrapping.NoWrap;
+        measure.Width=double.NaN;
+        return measure;
     }
 
     internal void SetActive(bool active)
@@ -426,14 +449,7 @@ internal sealed class MarqueeTitle : Grid
         // caret rectangles for that layout. Measure the same native fonts to
         // locate each boundary while the rendered glyphs remain one full line.
         var text=_text.Text;
-        var measure=_measure!;
-        if(_prefixWidths.Count==0)
-        {
-            CopyTypography(measure);
-            measure.TextTrimming=TextTrimming.None;
-            measure.TextWrapping=TextWrapping.NoWrap;
-            measure.Width=double.NaN;
-        }
+        var measure=_prefixWidths.Count==0?PrepareMeasure():_measure!;
         var width=Math.Max(0,_natural-2*Inset);
         var firstLetter=text.FirstOrDefault(char.IsLetter);
         _rightToLeft=_text.FlowDirection==FlowDirection.RightToLeft||firstLetter is >= '\u0590' and <= '\u08FF';

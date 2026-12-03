@@ -2,7 +2,7 @@ namespace LumiBar;
 
 internal readonly record struct CapsuleLyricSweep(int Start,int End,double Fraction);
 internal readonly record struct CapsuleLyricFrame(int Index,string Original,string Secondary,bool IsTranslation,
-    CapsuleLyricSweep? Sweep,double? Countdown,bool IsIntro);
+    CapsuleLyricSweep? Sweep,double? Countdown,bool IsIntro,double LineProgress,int PageIndex=0);
 
 internal sealed class CapsuleLyricTimeline
 {
@@ -28,15 +28,15 @@ internal sealed class CapsuleLyricTimeline
         {
             if(cue.NextStart<=clock)continue;
             if(cue.Progress(position,offset,duration) is {} progress)
-                return Frame(cue.NextIndex,clock,progress,cue.VocalEnd==null);
+                return Frame(cue.NextIndex,clock,duration,progress,cue.VocalEnd==null);
             break;
         }
 
         // A short lead-in still previews the first timed line, without dots.
-        return Frame(Math.Max(0,Lrc.Active(_lines,clock)),clock,null,false);
+        return Frame(Math.Max(0,Lrc.Active(_lines,clock)),clock,duration,null,false);
     }
 
-    private CapsuleLyricFrame Frame(int index,double clock,double? countdown,bool intro)
+    private CapsuleLyricFrame Frame(int index,double clock,double duration,double? countdown,bool intro)
     {
         var line=_lines[index];
         var prepared=_prepared[index]??=Prepare(line);
@@ -63,7 +63,12 @@ internal sealed class CapsuleLyricTimeline
                 sweep=new(word.Start,word.End,Math.Clamp((clock-word.StartsAt)/(word.EndsAt-word.StartsAt),0,1));
             }
         }
-        return new(index,prepared.Text,secondary,translated,sweep,countdown,intro);
+        var nextStart=index+1<_lines.Length?_lines[index+1].Seconds:duration;
+        if(!double.IsFinite(nextStart)||nextStart<=line.Seconds)nextStart=line.Seconds+5;
+        var end=line.VocalEnd is {} vocalEnd&&double.IsFinite(vocalEnd)&&vocalEnd>line.Seconds
+            ?Math.Min(vocalEnd,nextStart):nextStart;
+        var lineProgress=countdown.HasValue?0:Math.Clamp((clock-line.Seconds)/(end-line.Seconds),0,1);
+        return new(index,prepared.Text,secondary,translated,sweep,countdown,intro,lineProgress);
     }
 
     private static PreparedLine Prepare(LyricLine line)

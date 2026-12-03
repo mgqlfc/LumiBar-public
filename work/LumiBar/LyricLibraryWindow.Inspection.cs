@@ -1213,8 +1213,8 @@ internal sealed partial class LyricLibraryWindow
                 _root.UpdateLayout();
                 var normalFooter=_feedbackStrip.TransformToVisual(_root).TransformPoint(new(0,0));
                 var normalWidth=_feedbackStrip.ActualWidth;
-                await Change(original,original with{Instrumental=true},"已标记为纯音乐");
-                var visible=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text=="已标记为纯音乐";
+                await ToggleInstrumental(original);
+                var visible=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text==$"《{music.Title}》已标记为纯音乐";
                 await Task.Delay(85);
                 var whileShown=CardBottom();
                 var footer=_feedbackStrip.TransformToVisual(_root).TransformPoint(new(0,0));
@@ -1243,8 +1243,8 @@ internal sealed partial class LyricLibraryWindow
                     new{visible,cleared,stillInstrumental});
 
                 var marked=Service.Library.Find(music.Key)!;
-                await Change(marked,marked with{Instrumental=false},"已取消纯音乐标记");
-                var returned=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text=="已取消纯音乐标记";
+                await ToggleInstrumental(marked);
+                var returned=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text==$"《{music.Title}》已取消纯音乐标记";
                 _feedback.Text="读取歌词失败，请重试。";
                 await Task.Delay(3300);
                 var errorRetained=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text=="读取歌词失败，请重试。";
@@ -1278,7 +1278,7 @@ internal sealed partial class LyricLibraryWindow
                         throw new InvalidOperationException("歌曲行菜单未打开");
                     return rowMenu.Items.OfType<MenuFlyoutItem>().Single(item=>item.Text=="删除此曲信息");
                 }
-                async Task<bool> DeleteFromRow(MenuFlyoutItem remove,bool accept)
+                async Task<bool> DeleteFromRow(MenuFlyoutItem remove,LyricLibraryEntry target,bool accept)
                 {
                     if(FrameworkElementAutomationPeer.CreatePeerForElement(remove)?.GetPattern(PatternInterface.Invoke)
                         is not IInvokeProvider invoke)return false;
@@ -1287,7 +1287,7 @@ internal sealed partial class LyricLibraryWindow
                     try
                     {
                         if(!await WaitForInspection(()=>(dialog=InspectionPopup()) is {ActualWidth:>0})||dialog==null)return false;
-                        var namesTarget=dialog.Content is TextBlock message&&message.Text.Contains(other.Title)&&
+                        var namesTarget=dialog.Content is TextBlock message&&message.Text.Contains(target.Title)&&
                             !message.Text.Contains(music.Title)&&dialog.DefaultButton==ContentDialogButton.Close;
                         var button=FindInspectionButton(dialog,accept?dialog.PrimaryButtonText:dialog.CloseButtonText);
                         if(button==null)return false;
@@ -1309,12 +1309,39 @@ internal sealed partial class LyricLibraryWindow
                     rowMenu.Items[2] is MenuFlyoutItem {IsEnabled:false}&&
                     command.Foreground is SolidColorBrush critical&&critical.Color.R>critical.Color.G,
                     labels);
-                var cancelled=await DeleteFromRow(command,false);
+                var cancelled=await DeleteFromRow(command,other,false);
                 Record("右键非当前歌曲取消删除后两首曲目都保留",cancelled&&_entry?.Key==music.Key&&
                     Service.Library.Find(other.Key)?.Deleted==false&&Service.Library.Find(music.Key)?.Deleted==false);
-                var accepted=await DeleteFromRow(await OpenRemove(),true);
-                Record("二次确认只删除右键的曲目",accepted&&Service.Library.Find(other.Key)?.Deleted==true&&
-                    Service.Library.Find(music.Key)?.Deleted==false);
+                await OpenRemove();
+                var mark=rowMenu.Items.OfType<MenuFlyoutItem>().Single(item=>item.Text=="标记为纯音乐");
+                var playbackKey=Owner.Track?.Key;
+                if(FrameworkElementAutomationPeer.CreatePeerForElement(mark)?.GetPattern(PatternInterface.Invoke)
+                    is not IInvokeProvider markAction)throw new InvalidOperationException("纯音乐菜单无法调用");
+                markAction.Invoke();
+                await WaitForInspection(()=>!OperationInProgress&&Service.Library.Find(other.Key)?.Instrumental==true);
+                Record("右键标记另一首为纯音乐时保留歌曲详情和播放器，底栏提示带歌名",
+                    _entry?.Key==music.Key&&(_songs.SelectedItem as SongRow)?.Key==music.Key&&Owner.Track?.Key==playbackKey&&
+                    Service.Library.Find(other.Key)?.Instrumental==true&&_feedback.Text==$"《{other.Title}》已标记为纯音乐");
+                rowMenu.Hide();
+                await WaitForInspection(()=>!mark.IsLoaded);
+                targetRow=_songRows.Single(row=>row.Key==other.Key);
+                _songs.ScrollIntoView(targetRow);
+                await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem)?.ContextFlyout is MenuFlyout);
+                rowMenu=(MenuFlyout)container!.ContextFlyout!;
+                var accepted=await DeleteFromRow(await OpenRemove(),other,true);
+                Record("二次确认只删除右键的曲目，保留原详情并显示被删除的歌名",accepted&&
+                    Service.Library.Find(other.Key)?.Deleted==true&&Service.Library.Find(music.Key)?.Deleted==false&&
+                    _entry?.Key==music.Key&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{other.Title}》的歌词记录");
+                var selected=Service.Observe(Sample("library-menu-selected","Selected menu test"));
+                await RefreshEntries(selected.Key,force:true);
+                targetRow=_songRows.Single(row=>row.Key==selected.Key);
+                _songs.ScrollIntoView(targetRow);
+                await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem)?.ContextFlyout is MenuFlyout);
+                rowMenu=(MenuFlyout)container!.ContextFlyout!;
+                var selectedRemove=await OpenRemove();
+                var acceptedSelected=await DeleteFromRow(selectedRemove,selected,true);
+                Record("右键删除当前曲后保留它的已删除详情",acceptedSelected&&_entry is {Deleted:true} deleted&&deleted.Key==selected.Key&&
+                    _songs.SelectedIndex==-1&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{selected.Title}》的歌词记录");
             });
         }
         catch(Exception error){Record("检查完成",false,error.ToString());}

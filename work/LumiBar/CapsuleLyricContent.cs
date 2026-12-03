@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
+using Windows.Data.Text;
 using Windows.UI;
 
 namespace LumiBar;
@@ -22,6 +23,7 @@ internal sealed class CapsuleLyricContent : Grid
     private string? _trackKey;
     private long _fadeStarted;
     private (Color Primary,Color Secondary,bool Dark)? _lastPalette;
+    private readonly PagePlan _originalPages=new(),_secondaryPages=new();
 
     internal CapsuleLyricContent(double originalSize,double secondarySize)
     {
@@ -36,25 +38,78 @@ internal sealed class CapsuleLyricContent : Grid
     internal void Render(CapsuleLyricFrame frame,Track track,bool animate)
     {
         UpdatePalette(track);
+        var (page,originalPageChanged,secondaryPageChanged)=PageFrame(frame);
+        frame=page;
         var sameTrack=string.Equals(_trackKey,track.Key,StringComparison.Ordinal);
         _trackKey=track.Key;
         if(!sameTrack||!animate)
         {
             if(_outgoing!=null)FinishFade();
         }
-        else if(_current.Line>=0&&_current.Line!=frame.Index)
+        else if(_current.Line>=0&&(_current.Line!=frame.Index||_current.PageIndex!=frame.PageIndex))
         {
             CrossFade(frame);
             return;
         }
-        _current.Render(frame);
+        _current.Render(frame,animate&&sameTrack&&originalPageChanged,animate&&sameTrack&&secondaryPageChanged);
+    }
+
+    private (CapsuleLyricFrame Page,bool OriginalChanged,bool SecondaryChanged) PageFrame(CapsuleLyricFrame frame)
+    {
+        var (original,sameOriginalPlan)=_originalPages.Get(frame.Original,_current.OriginalRow);
+        var (secondary,sameSecondaryPlan)=_secondaryPages.Get(frame.Secondary,_current.SecondaryRow);
+        var cursor=frame.Sweep is {} word
+            ?word.Start+(word.End-word.Start)*word.Fraction
+            :frame.LineProgress*frame.Original.Length;
+        var index=CapsuleLyricPages.IndexAt(original,cursor);
+        var page=original[index];
+        var second=frame.IsTranslation
+            ?secondary[CapsuleLyricPages.IndexAt(secondary,frame.LineProgress*frame.Secondary.Length)].Text
+            :index+1<original.Length?original[index+1].Text:secondary[0].Text;
+        var changedWithinPair=frame.IsTranslation&&frame.Index==_current.Line&&!frame.Countdown.HasValue;
+        return (frame with
+        {
+            Original=page.Text,Secondary=second,Sweep=frame.Sweep is {} sweep?page.Project(sweep):null,
+            PageIndex=frame.IsTranslation?0:index
+        },changedWithinPair&&sameOriginalPlan&&page.Text!=_current.Original,
+          changedWithinPair&&sameSecondaryPlan&&second!=_current.Secondary);
+    }
+
+    private sealed class PagePlan
+    {
+        private static readonly Lazy<WordsSegmenter> Chinese=new(()=>new WordsSegmenter("zh-Hans"));
+        private static readonly Lazy<WordsSegmenter> Other=new(()=>new WordsSegmenter("und"));
+        private (string Text,double Width,string? Chinese,string? Western)? _key;
+        private CapsuleLyricPage[] _pages=[];
+
+        internal (CapsuleLyricPage[] Pages,bool Reused) Get(string text,MarqueeTitle row)
+        {
+            var prefs=App.Instance.Prefs;
+            var width=Math.Floor(row.ReadableWidth);
+            var key=(text,width,prefs.ChineseFontFamily,prefs.WesternFontFamily);
+            if(key==_key)return (_pages,true);
+            _pages=CapsuleLyricPages.Split(text,width,row.MeasureLyricPages(),WordEnds);
+            _key=key;
+            return (_pages,false);
+        }
+
+        private static IEnumerable<int> WordEnds(string text)
+        {
+            var chinese=false;
+            foreach(var rune in text.EnumerateRunes())
+                if(Typography.IsChinese(rune)){chinese=true;break;}
+            var segmenter=chinese?Chinese:Other;
+            return segmenter.Value.GetTokens(text).Select(token=>(int)(token.SourceTextSegment.StartPosition+
+                token.SourceTextSegment.Length));
+        }
     }
 
     private void CrossFade(CapsuleLyricFrame frame)
     {
         var previous=_current;
         var next=ReferenceEquals(previous,_first)?_second:_first;
-        var reversing=ReferenceEquals(next,_outgoing)&&next.Line==frame.Index&&next.Original==frame.Original;
+        var reversing=ReferenceEquals(next,_outgoing)&&next.Line==frame.Index&&next.PageIndex==frame.PageIndex&&
+            next.Original==frame.Original;
         if(!reversing&&_outgoing!=null&&Stopwatch.GetElapsedTime(_fadeStarted)<LineFadeDuration/2)
         {
             // When scrubbing again before the new pair has come into view,
@@ -142,17 +197,24 @@ internal sealed class CapsuleLyricContent : Grid
         private readonly LyricCountdownView _countdown;
 
         internal int Line{get;private set;}=-1;
+        internal int PageIndex{get;private set;}
         internal string Original=>_original.Text;
+        internal string Secondary=>_secondary.Text;
+        internal MarqueeTitle OriginalRow=>_originalMarquee;
+        internal MarqueeTitle SecondaryRow=>_secondaryMarquee;
 
         internal LyricPair(CapsuleLyricContent owner,double originalSize,double secondarySize)
         {
             _owner=owner;Tag="capsule-lyric-pair";
             _original=Ui.Text("",originalSize);
             _original.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+            _original.LineHeight=originalSize+3;
+            _original.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;
             _original.TextWrapping=TextWrapping.NoWrap;_original.Foreground=owner._pending;_original.Tag="capsule-original";
             var sweep=Ui.Text("",originalSize);
             sweep.FontWeight=_original.FontWeight;sweep.TextWrapping=TextWrapping.NoWrap;sweep.Foreground=owner._sung;
             _originalMarquee=new(_original,sweep);
+            _originalMarquee.SetScrollPaused(true);
             _countdown=new(false,owner._dotInk)
             {
                 Tag="capsule-countdown",Visibility=Visibility.Collapsed,Height=12,
@@ -166,22 +228,24 @@ internal sealed class CapsuleLyricContent : Grid
             Children.Add(first);
 
             _secondary=Ui.Text("",secondarySize);
+            _secondary.LineHeight=secondarySize+3;
+            _secondary.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;
             _secondary.Tag="capsule-secondary";_secondary.TextWrapping=TextWrapping.NoWrap;
             _secondary.Foreground=owner._pending;
             _secondaryMarquee=new(_secondary);
+            _secondaryMarquee.SetScrollPaused(true);
             Children.Add(_secondaryMarquee);
         }
 
-        internal void Render(CapsuleLyricFrame frame)
+        internal void Render(CapsuleLyricFrame frame,bool fadeOriginal=false,bool fadeSecondary=false)
         {
             Line=frame.Index;
-            if(_original.Text!=frame.Original)_original.Text=frame.Original;
-            if(_secondary.Text!=frame.Secondary)_secondary.Text=frame.Secondary;
+            PageIndex=frame.PageIndex;
+            RenderRow(_original,_originalMarquee,frame.Original,fadeOriginal);
+            RenderRow(_secondary,_secondaryMarquee,frame.Secondary,fadeSecondary);
             var secondInk=frame.IsTranslation?_owner._translated:_owner._pending;
             if(!ReferenceEquals(_secondary.Foreground,secondInk))_secondary.Foreground=secondInk;
             var waiting=frame.Countdown.HasValue;
-            _originalMarquee.SetScrollPaused(waiting);
-            _secondaryMarquee.SetScrollPaused(waiting);
             var dots=waiting?Visibility.Visible:Visibility.Collapsed;
             if(_countdown.Visibility!=dots)_countdown.Visibility=dots;
             if(frame.Countdown is {} progress)
@@ -194,13 +258,21 @@ internal sealed class CapsuleLyricContent : Grid
             if(frame.Sweep is {} sweep)
             {
                 if(!ReferenceEquals(_original.Foreground,_owner._pending))_original.Foreground=_owner._pending;
-                _originalMarquee.SetKaraoke(sweep.Start,sweep.End,sweep.Fraction,follow:!waiting);
+                _originalMarquee.SetKaraoke(sweep.Start,sweep.End,sweep.Fraction,follow:false);
             }
             else
             {
                 if(!ReferenceEquals(_original.Foreground,_owner._sung))_original.Foreground=_owner._sung;
                 _originalMarquee.ClearKaraoke();
             }
+        }
+
+        private static void RenderRow(TextBlock label,MarqueeTitle row,string text,bool fade)
+        {
+            if(label.Text==text)return;
+            label.Text=text;
+            Ui.Fade(row,fade?.45:1,false);
+            if(fade)Ui.Fade(row,1,true,.13);
         }
 
         internal void SetActive(bool active)

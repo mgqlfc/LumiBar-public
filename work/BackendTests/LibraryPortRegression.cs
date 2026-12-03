@@ -187,5 +187,26 @@ internal static class LibraryPortRegression
             "Line-only lyrics honor timing offset and use an empty secondary row after the last line");
         check(new CapsuleLyricTimeline([new(double.PositiveInfinity,"Plain unsynced text")]).Read(10,0,45)==null,
             "Unsynced lyrics leave the capsule metadata visible");
+        check(timeline.Read(5.5,0,45) is {LineProgress:.5}&&timeline.Read(9,0,45) is {LineProgress:0},
+            "Capsule segments use vocal duration and stay on their first phrase in gaps");
+        static CapsuleLyricPage[] Pages(string text,int width,params int[] words)=>
+            CapsuleLyricPages.Split(text,width,value=>new System.Globalization.StringInfo(value).LengthInTextElements,_=>words);
+        check(Pages("A short line",20).SequenceEqual([new CapsuleLyricPage(0,"A short line")]),
+            "Capsule pagination preserves text that fits in the previously measured row");
+        check(Pages("Come along, take the road",13).Select(page=>page.Text)
+                .SequenceEqual(["Come along,","take the road"]),
+            "Overlong Latin lyrics split at punctuation and spaces");
+        check(Pages("夜色渐深，我们回家。",6,2,4,7,9).Select(page=>page.Text)
+                .SequenceEqual(["夜色渐深，","我们回家。"]),
+            "Mandarin lyric punctuation stays with the preceding phrase");
+        check(Pages("我们的月光终会到来",5,3,5,7,9).Select(page=>page.Text)
+                .SequenceEqual(["我们的月光","终会到来"]),
+            "Unspaced lyrics use supplied Mandarin word breaks");
+        check(Pages("🎤👩🏽‍🎤e\u0301",1).Select(page=>page.Text).SequenceEqual(["🎤","👩🏽‍🎤","e\u0301"]),
+            "An oversized unit falls back to whole graphemes and keeps accents and joined emoji intact");
+        var page=new CapsuleLyricPage(5,"BCD");
+        check(page.Project(new CapsuleLyricSweep(3,9,.5))==new CapsuleLyricSweep(0,3,1d/3)&&
+            page.Project(new CapsuleLyricSweep(8,9,.5))==new CapsuleLyricSweep(3,3,0),
+            "Native karaoke clipping projects sentence-relative timing back onto the visible phrase");
     }
 }

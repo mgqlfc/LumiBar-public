@@ -46,8 +46,7 @@ internal sealed partial class LyricLibraryWindow
             instrumental.Click+=async(_,_)=>await RunAction(instrumental.Text,async()=>
             {
                 if(CanChange()&&Service.Library.Find(key) is {Deleted:false} current&&current.Instrumental==entry.Instrumental)
-                    await Change(current,current with{Instrumental=!current.Instrumental},
-                        current.Instrumental?"已取消纯音乐标记":"已标记为纯音乐");
+                    await ToggleInstrumental(current,keepSelection:true);
             });
             menu.Items.Add(instrumental);
 
@@ -55,7 +54,7 @@ internal sealed partial class LyricLibraryWindow
             remove.IsEnabled=CanChange();
             remove.Click+=async(_,_)=>await RunAction(remove.Text,async()=>
             {
-                if(CanChange()&&Service.Library.Find(key) is {Deleted:false} current)await Delete([current]);
+                if(CanChange()&&Service.Library.Find(key) is {Deleted:false} current)await Delete([current],keepSelection:true);
             });
             menu.Items.Add(remove);
         };

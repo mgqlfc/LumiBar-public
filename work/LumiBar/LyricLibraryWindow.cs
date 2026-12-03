@@ -159,7 +159,7 @@ internal sealed partial class LyricLibraryWindow : Window
         {
             if(_entry is not {} entry)return;
             if(entry.Deleted)await RestoreDeleted(entry,true);
-            else if(entry.Instrumental)await Change(entry,entry with{Instrumental=false},"已取消纯音乐标记");
+            else if(entry.Instrumental)await ToggleInstrumental(entry);
             else await Import(entry);
         });
         _paneSwitch.Click+=(_,_)=>ShowCompactPane(!_showCompactDetail);
@@ -747,7 +747,7 @@ internal sealed partial class LyricLibraryWindow : Window
 
     private bool BlocksRefresh=>OperationInProgress||IsDirty||_locating||_selecting;
 
-    private async Task RefreshEntries(string? selectKey=null,bool force=false)
+    private async Task RefreshEntries(string? selectKey=null,bool force=false,bool keepSelection=false)
     {
         if(_closed||Owner.Exiting)return;
         if(!force&&(BlocksRefresh||_refreshing&&selectKey==null))
@@ -770,15 +770,15 @@ internal sealed partial class LyricLibraryWindow : Window
                 return;
             }
             _hasLoaded=true;
-            var protectedKeys=Owner.Prefs.LyricsOffsets.Where(pair=>pair.Value!=0).Select(pair=>pair.Key).ToHashSet(StringComparer.Ordinal);
-            if(selectKey!=null)protectedKeys.Add(selectKey);
-            entries=LyricLibraryDisplay.WithoutStalePlaceholders(entries,protectedKeys);
-            _memory=entries;
             var previous=_entry;
             var key=selectKey??previous?.Key;
+            var protectedKeys=Owner.Prefs.LyricsOffsets.Where(pair=>pair.Value!=0).Select(pair=>pair.Key).ToHashSet(StringComparer.Ordinal);
+            if((keepSelection?key:selectKey) is {} protectedKey)protectedKeys.Add(protectedKey);
+            entries=LyricLibraryDisplay.WithoutStalePlaceholders(entries,protectedKeys);
+            _memory=entries;
             var selected=entries.FirstOrDefault(entry=>entry.Key==key);
-            _entry=selected??entries.Where(entry=>!entry.Deleted).OrderByDescending(entry=>entry.Updated).FirstOrDefault();
-            if(_filterMode!=9&&_entry?.Deleted==true&&previous?.Deleted!=true)
+            _entry=selected;
+            if(!keepSelection&&(_entry==null||(_filterMode!=9&&_entry.Deleted&&previous?.Deleted!=true)))
                 _entry=entries.Where(entry=>!entry.Deleted).OrderByDescending(entry=>entry.Updated).FirstOrDefault();
             ApplyFilter();
             if(_editor!=null&&!IsDirty)
@@ -1369,8 +1369,7 @@ internal sealed partial class LyricLibraryWindow : Window
             Add(item.Locked?"取消锁定":"锁定歌词版本",current=>Change(current,current with{Locked=!current.Locked},
                 current.Locked?"已取消锁定":"已锁定歌词版本"));
             if(item.Instrumental||item.IsAdjusted(0))Add("恢复自动匹配…",RestoreAutomatic);
-            Add(item.Instrumental?"取消纯音乐标记":"标记为纯音乐",current=>Change(current,current with{Instrumental=!current.Instrumental},
-                current.Instrumental?"已取消纯音乐标记":"已标记为纯音乐"));
+            Add(item.Instrumental?"取消纯音乐标记":"标记为纯音乐",current=>ToggleInstrumental(current));
             if(item.HasLyrics||item.Locked||item.Instrumental)Add("清空歌词并重搜…",ClearForRescan);
             Add("删除此曲信息",current=>Delete([current]),destructive:true);
         };

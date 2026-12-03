@@ -955,25 +955,30 @@ internal sealed partial class LyricLibraryWindow
         return name.Length==0?"歌词":name;
     }
 
-    private async Task Change(LyricLibraryEntry expected,LyricLibraryEntry replacement,string success)
+    private async Task Change(LyricLibraryEntry expected,LyricLibraryEntry replacement,string success,bool keepSelection=false)
     {
         if(OperationInProgress||_editor!=null)return;
         SetBusy(true);
-        try{await Commit(expected,replacement,success);}
+        try{await Commit(expected,replacement,success,keepSelection:keepSelection);}
         catch(LyricLibraryConflictException){RefreshAfterConflict("修改歌词");}
         catch(Exception ex){Fail("修改歌词失败",ex);}
         finally{SetBusy(false);}
     }
 
-    private async Task Commit(LyricLibraryEntry expected,LyricLibraryEntry replacement,string success,bool reloadPlayback=true)
+    private Task ToggleInstrumental(LyricLibraryEntry entry,bool keepSelection=false)=>
+        Change(entry,entry with{Instrumental=!entry.Instrumental},
+            entry.Instrumental?$"《{entry.Title}》已取消纯音乐标记":$"《{entry.Title}》已标记为纯音乐",keepSelection);
+
+    private async Task Commit(LyricLibraryEntry expected,LyricLibraryEntry replacement,string success,bool reloadPlayback=true,bool keepSelection=false)
     {
         var entry=await Task.Run(()=>Service.Library.Replace(expected,replacement));
-        await AfterChange(entry.Key,success,reloadPlayback,transientFeedback:entry.Instrumental!=expected.Instrumental);
+        var changedInstrumental=entry.Instrumental!=expected.Instrumental;
+        await AfterChange(entry.Key,success,reloadPlayback,transientFeedback:changedInstrumental,keepSelection:keepSelection);
     }
 
-    private async Task AfterChange(string? key,string feedback,bool reloadPlayback=true,bool transientFeedback=false)
+    private async Task AfterChange(string? key,string feedback,bool reloadPlayback=true,bool transientFeedback=false,bool keepSelection=false)
     {
-        await RefreshEntries(key,force:true);
+        await RefreshEntries(keepSelection?null:key,force:true,keepSelection:keepSelection);
         if(reloadPlayback)ReloadLyricsIfCurrent(key);
         if(transientFeedback)ShowTransientFeedback(feedback);
         else _feedback.Text=feedback;
@@ -1052,7 +1057,7 @@ internal sealed partial class LyricLibraryWindow
         return entries.Count>3?$"{names} 等 {entries.Count} 首":names;
     }
 
-    private async Task Delete(IReadOnlyList<LyricLibraryEntry> entries)
+    private async Task Delete(IReadOnlyList<LyricLibraryEntry> entries,bool keepSelection=false)
     {
         if(OperationInProgress||_editor!=null)return;
         entries=entries.Where(entry=>!entry.Deleted).ToArray();
@@ -1063,20 +1068,24 @@ internal sealed partial class LyricLibraryWindow
             var content=Ui.Text($"将《{BatchNames(entries)}》移入「已删除」，并清除 LumiBar 保存的歌词、缓存和同步偏移。播放器里的歌曲会保留。",13);
             var confirmation=Dialog(entries.Count==1?"删除此曲信息？":"删除所选歌曲信息？",content,"删除");
             if(await ShowDialog(confirmation)!=ContentDialogResult.Primary)return;
-            var succeeded=new List<string>();
+            var succeeded=new List<LyricLibraryEntry>();
             foreach(var entry in entries)
             {
                 try
                 {
                     await Task.Run(()=>Service.Clear(entry));
-                    succeeded.Add(entry.Key);_checked.Remove(entry.Key);
+                    succeeded.Add(entry);_checked.Remove(entry.Key);
                 }
                 catch(Exception ex){App.Log("lyric library delete",ex);}
             }
-            foreach(var key in succeeded)Owner.Prefs.LyricsOffsets.Remove(key);
+            foreach(var entry in succeeded)Owner.Prefs.LyricsOffsets.Remove(entry.Key);
             if(succeeded.Count>0)Owner.PersistSettings();
-            await AfterChange(null,succeeded.Count==entries.Count?$"已删除 {succeeded.Count} 首歌词记录":
-                $"已删除 {succeeded.Count} 首 · {entries.Count-succeeded.Count} 首需要重试");
+            var failed=entries.Count-succeeded.Count;
+            var feedback=succeeded.Count==0?$"删除《{BatchNames(entries)}》失败，请重试。":
+                $"已删除《{BatchNames(succeeded)}》的歌词记录";
+            if(failed>0&&succeeded.Count>0)feedback+=$" · {failed} 首需要重试";
+            await AfterChange(null,feedback,reloadPlayback:Owner.Track is {} track&&succeeded.Any(entry=>entry.Key==track.Key),
+                keepSelection:keepSelection);
         }
         catch(Exception ex){Fail("删除歌词记录失败",ex);}
         finally{SetBusy(false);}
