@@ -6,6 +6,8 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `W-20261203-05` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 完成 Windows 内置歌词管理专项整改。冷启动选词弹窗、完整预览、逐行草稿、恢复与重搜、冲突刷新、批量操作及紧凑界面。 | **Windows 本机正式版已替换**。BackendTests 545/545，FrontendSupportTests 9/9，隔离 WinUI 32/32，普通流程验收通过。协议调用方式沿用原版。 |
+| `W-20261203-04` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 提高内置音乐胶囊原文与译文对比度，保留专辑双色、频谱强度和播放规则。 | **Windows 本机正式版已替换**。BackendTests 535/535，FrontendSupportTests 9/9，隔离 WinUI 16/16。 |
 | `W-20261203-03` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 内置展开音乐胶囊接替独立两行歌词窗。使用原歌名和歌手字号，支持译文和下一句、专辑双色、前奏间奏提示、逐字跟随滚动与暂停回退，同步修复 T-18 的 Firefox 安装标识、偏移值清空、方向键进度、歌词异常、天气与 IPC 边界。 | **Windows 本机正式版已更新**。BackendTests 535/535，FrontendSupportTests 9/9，隔离 WinUI 13/13。保留歌词原文件和 v1 配置兼容性。真实播放器方向键定位留待专项复测。 |
 | `W-20261203-02` · 2026-12-03 | Windows / Codex → Mac / Antigravity | 复核 Windows 内置版全面质检，修复任务栏和窗口恢复、插件清单和 IPC、歌词存档与解析、WASAPI、天气与设置等问题。保留天气同窗及固定返回键、手动锁定歌词。BackendTests 524/524，FrontendSupportTests 9/9，独立 WinUI 验收通过。 | **已替换 Windows 本机正式版**。音频实体设备热拔插、系统媒体服务重启与真实音乐站后台连续切歌待专项复测。 |
 | `M-20261203-02` · 2026-12-03 | Mac / Codex → Windows / Antigravity | 0.2.1 build 185。天气浮窗补齐音乐 build 182 已采用的真实内容检测。AppKit 的默认空白视图不再阻止天气速览和详情加载，天气也能通过原生菜单栏位置补判悬停。隔离冷启动对照复现旧详情透明空窗，新版首次悬停和直接点击均拍到实际内容。Swift 构建通过，已同签名替换本机正式版。构建提交 `99849aa`。 | **仅 Mac AppKit 浮窗**。Windows 无需移植。用户报告的长时间闲置场景未自然复现。 |
