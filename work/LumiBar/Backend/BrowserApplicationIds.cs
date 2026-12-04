@@ -8,7 +8,8 @@ internal static class BrowserApplicationIds
     // lyric records even if Firefox is no longer installed on this machine.
     internal const string StandardFirefoxId="308046B0AF4A39CB";
     private const string PrivateSuffix=";PrivateBrowsingAUMID";
-    private const string MozillaKey=@"SOFTWARE\Mozilla\Firefox\TaskBarIDs";
+    private static readonly string[] MozillaKeys=
+        [@"SOFTWARE\Mozilla\Firefox\TaskBarIDs",@"SOFTWARE\Mozilla\Zen\TaskBarIDs",@"SOFTWARE\Mozilla\Zen Browser\TaskBarIDs"];
     private static readonly string[] BrowserNames=["msedge","chrome","firefox","brave","vivaldi","opera","chromium"];
     private static readonly Lazy<Dictionary<string,HashSet<string>>> Registrations=new(ReadRegistrations);
 
@@ -20,13 +21,20 @@ internal static class BrowserApplicationIds
     {
         foreach(var name in BrowserNames)
             if(source.Contains(name,StringComparison.OrdinalIgnoreCase))return true;
-        return IsZen(source)||source.StartsWith("ZenBrowser.",StringComparison.OrdinalIgnoreCase);
+        return IsZen(source)||source.StartsWith("ZenBrowser.",StringComparison.OrdinalIgnoreCase)||
+            source.Contains("MicrosoftEdge",StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool MatchesWindow(string source,string processName,Func<string?> executablePath)
     {
         if(TaskbarId(source) is not {} id)
+        {
+            if(IsZen(processName))return IsZen(source)||source.StartsWith("ZenBrowser.",StringComparison.OrdinalIgnoreCase);
+            if(processName.Equals("msedge",StringComparison.OrdinalIgnoreCase))
+                return source.Contains("msedge",StringComparison.OrdinalIgnoreCase)||
+                    source.Contains("MicrosoftEdge",StringComparison.OrdinalIgnoreCase);
             return NameLooksLikeBrowser(processName)&&source.Contains(processName,StringComparison.OrdinalIgnoreCase);
+        }
         if(!IsGeckoExecutable(processName)||!IsRegisteredBrowser(source)||executablePath() is not {} path)return false;
         return MatchesRegisteredExecutable(id,path,Registrations.Value)||
             StandardFirefoxId.Equals(id,StringComparison.OrdinalIgnoreCase)&&IsDefaultFirefoxPath(path);
@@ -81,11 +89,12 @@ internal static class BrowserApplicationIds
         if(!OperatingSystem.IsWindows())return known;
         foreach(var hive in new[]{RegistryHive.CurrentUser,RegistryHive.LocalMachine})
         foreach(var view in new[]{RegistryView.Registry64,RegistryView.Registry32})
+        foreach(var registryPath in MozillaKeys)
         {
             try
             {
                 using var baseKey=RegistryKey.OpenBaseKey(hive,view);
-                using var key=baseKey.OpenSubKey(MozillaKey);
+                using var key=baseKey.OpenSubKey(registryPath);
                 if(key==null)continue;
                 foreach(var name in key.GetValueNames())
                 {

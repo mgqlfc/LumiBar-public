@@ -310,7 +310,7 @@ public partial class App : Application
             var result=await Lyrics.Get(track,token,allowOnline,browserBlocked,Prefs.AutoWordLyrics);
             if(!CanPublish())return;
             PublishLyrics(result.lines,result.status);
-            if(allowOnline&&CanPublish()&&await Lyrics.UpgradeOnlineLyrics(track.Key,Prefs.AutoWordLyrics,token,
+            if(allowOnline&&track.TimelineVerified&&CanPublish()&&await Lyrics.UpgradeOnlineLyrics(track.Key,Prefs.AutoWordLyrics,token,
                 preserveTiming:CurrentLyricsOffset!=0) is {} upgraded&&CanPublish())
                 PublishLyrics(upgraded.Lines!.ToList(),upgraded.Source!);
         }

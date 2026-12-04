@@ -504,7 +504,7 @@ internal sealed partial class LyricLibraryWindow
                         collapsed&&Math.Abs(closedSidebarBottom-closedReadBottom)<=1.25&&Math.Abs(sidebarTop-detailTop)<=1.25,
                         new{collapsed,closedSidebarBottom,closedReadBottom,sidebarTop,detailTop});
 
-                    _feedback.Text="";
+                    ClearFeedback();
                     var hidden=await WaitForInspection(()=>_feedbackStrip.Visibility==Visibility.Collapsed);
                     await Task.Delay(85);
                     var bottomPadding=_root.ActualHeight-Edge(_layout,_root,true);
@@ -512,7 +512,7 @@ internal sealed partial class LyricLibraryWindow
                         hidden&&Math.Abs(bottomPadding-_root.Padding.Bottom)<=1.25,
                         new{hidden,bottomPadding,expected=_root.Padding.Bottom});
                 }
-                finally{_feedback.Text=originalFeedback;}
+                finally{ShowFeedback(originalFeedback);}
             });
 
             await Step("歌词跟随按设置强调色逐字高亮",async()=>
@@ -1205,11 +1205,11 @@ internal sealed partial class LyricLibraryWindow
                 Owner.Track=plain;
                 var original=Service.Library.Find(music.Key)!;
                 await RefreshEntries(music.Key);
-                _feedback.Text="";
+                ClearFeedback();
                 await Task.Delay(85);
                 double CardBottom()=>_readingCard.TransformToVisual(_root).TransformPoint(new(0,_readingCard.ActualHeight)).Y;
                 var before=CardBottom();
-                _feedback.Text="歌词已保存";
+                ShowFeedback("歌词已保存");
                 _root.UpdateLayout();
                 var normalFooter=_feedbackStrip.TransformToVisual(_root).TransformPoint(new(0,0));
                 var normalWidth=_feedbackStrip.ActualWidth;
@@ -1245,12 +1245,41 @@ internal sealed partial class LyricLibraryWindow
                 var marked=Service.Library.Find(music.Key)!;
                 await ToggleInstrumental(marked);
                 var returned=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text==$"《{music.Title}》已取消纯音乐标记";
-                _feedback.Text="读取歌词失败，请重试。";
+                ShowFeedback("读取歌词失败，请重试。",FeedbackKind.Error);
                 await Task.Delay(3300);
                 var errorRetained=_feedbackStrip.Visibility==Visibility.Visible&&_feedback.Text=="读取歌词失败，请重试。";
                 Record("取消纯音乐的短提示不会误清新错误",returned&&errorRetained&&Service.Library.Find(music.Key)?.Instrumental==false,
                     new{returned,errorRetained});
-                _feedback.Text="";
+                ClearFeedback();
+            });
+
+            await Step("普通、进度和错误提示的统一收尾",async()=>
+            {
+                const string matched="已自动匹配：酷狗音乐";
+                await AfterChange(music.Key,matched,reloadPlayback:false);
+                var shown=_feedback.Text==matched&&_feedbackDismissal?.Interval==TimeSpan.FromSeconds(3);
+                await RefreshEntries(music.Key,force:true);
+                var stillShown=_feedback.Text==matched;
+                var expired=await WaitForInspection(()=>_feedback.Text.Length==0&&_feedbackStrip.Visibility==Visibility.Collapsed);
+                Record("自动匹配提示在同一曲目刷新时保留并自行淡出",shown&&stillShown&&expired);
+
+                SetBusy(true);
+                ShowFeedback("正在导出 1 / 2",FeedbackKind.Progress);
+                await Task.Delay(3200);
+                var held=_feedback.Text=="正在导出 1 / 2"&&_feedbackDismissal==null;
+                SetBusy(false);
+                var stopped=await WaitForInspection(()=>_feedback.Text.Length==0);
+                Record("进行中的进度持续显示，停止后收起",held&&stopped);
+
+                ShowFeedback("歌词已复制");
+                var firstTimer=_feedbackDismissal;
+                ShowFeedback("歌词已复制");
+                var keptFresh=_feedbackDismissal!=null&&!ReferenceEquals(firstTimer,_feedbackDismissal);
+                ShowFeedback("导出失败，请重试。",FeedbackKind.Error);
+                var longer=_feedbackDismissal?.Interval==TimeSpan.FromSeconds(9);
+                DismissFeedback();
+                var dismissed=await WaitForInspection(()=>_feedback.Text.Length==0);
+                Record("相同提示重开计时，错误能单独关闭",keptFresh&&longer&&dismissed);
             });
 
             await Step("曲目信息右键菜单",async()=>

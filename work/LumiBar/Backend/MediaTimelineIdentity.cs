@@ -7,17 +7,28 @@ internal readonly record struct MediaTimelineReading(double Duration,double Posi
     internal bool HasClock=>Updated.Year>=2000;
 }
 
-internal readonly record struct MediaTimelineIdentityResult(double Duration,bool UseTimeline);
+internal enum MediaTimelineStatus
+{
+    MissingDuration,PreviousClock,ProvisionalClock,OutOfOrder,Stabilizing,Confirmed,Recovered
+}
+
+internal readonly record struct MediaTimelineIdentityResult(double Duration,bool UseTimeline,MediaTimelineStatus Status);
 
 internal sealed class MediaTimelineIdentity
 {
     private const double DurationJitter=.75;
     private const int NewTrackSettleMs=350,DurationOnlySettleMs=1450,FastRetryMs=3000;
+    private const int RecoverySamples=3;
+    private const double RecoverySpanSeconds=1.5;
+    private const int RecoverySpanMs=1000,RecoveryMaxGapMs=5000;
     private MediaTimelineReading _accepted,_previous,_previousCandidate,_beforeWrap;
     private MediaTimelineReading? _candidate;
+    private MediaTimelineReading _recoveryFirst,_recoveryLast;
+    private int _recoverySamples;
     private double _duration;
-    private long _candidateSince,_transitionSince,_wrapSeenAt;
-    private bool _waiting;
+    private long _candidateSince,_transitionSince,_wrapSeenAt,_recoveryFirstAt,_recoveryLastAt;
+    private bool _waiting,_recovered;
+    internal bool IsVerified=>_duration>0&&!_recovered;
 
     internal static bool SameDuration(double first,double second)=>double.IsFinite(first)&&first>0&&
         double.IsFinite(second)&&second>0&&Math.Abs(first-second)<=DurationJitter;
@@ -34,13 +45,19 @@ internal sealed class MediaTimelineIdentity
             // can still carry the last accepted timeline, or a candidate from a fast skip.
             if(_duration>0)
             {
-                _previous=_beforeWrap.HasDuration&&now-_wrapSeenAt<=DurationOnlySettleMs?_beforeWrap:_accepted;
-                _previousCandidate=default;
+                if(_recovered)_previousCandidate=_accepted;
+                else
+                {
+                    _previous=_beforeWrap.HasDuration&&now-_wrapSeenAt<=DurationOnlySettleMs?_beforeWrap:_accepted;
+                    _previousCandidate=default;
+                }
             }
             else if(_candidate is {} candidate)_previousCandidate=candidate;
             _accepted=_beforeWrap=default;
             _duration=0;
+            _recovered=false;
             _candidate=null;
+            ResetRecovery();
             _waiting=true;
             _transitionSince=now;
         }
@@ -48,12 +65,13 @@ internal sealed class MediaTimelineIdentity
         if(!reading.HasDuration)
         {
             _candidate=null;
-            return new(_duration,false);
+            ResetRecovery();
+            return new(_duration,false,MediaTimelineStatus.MissingDuration);
         }
         if(SameDuration(_duration,reading.Duration))
         {
             _candidate=null;
-            if(Older(reading,_accepted))return new(_duration,false);
+            if(Older(reading,_accepted))return new(_duration,false,MediaTimelineStatus.OutOfOrder);
             if(_accepted.HasPosition&&reading.HasPosition&&
                 _accepted.Position>=Math.Max(8,_duration-8)&&reading.Position<=3)
             {
@@ -63,30 +81,89 @@ internal sealed class MediaTimelineIdentity
                 _wrapSeenAt=now;
             }
             _accepted=reading;
-            return new(_duration,reading.HasPosition);
+            return new(_duration,reading.HasPosition,_recovered?MediaTimelineStatus.Recovered:MediaTimelineStatus.Confirmed);
         }
 
-        if(_waiting&&(!FreshForNewTitle(reading,_previous)||!FreshForNewTitle(reading,_previousCandidate))||
-            !_waiting&&Older(reading,_accepted))
+        if(_waiting&&!FreshForNewTitle(reading,_previous))
         {
             _candidate=null;
-            return new(_duration,false);
+            ResetRecovery();
+            return new(_duration,false,MediaTimelineStatus.PreviousClock);
+        }
+        if(_waiting&&NeedsProvisionalProof(reading,_previousCandidate))
+        {
+            _candidate=null;
+            // A rapid skip can deliver the new timeline while its title still
+            // belongs to the previous read. A provisional clock does not have
+            // the same authority as a confirmed previous recording.
+            return ObserveProvisionalClock(reading,now)
+                ?Accept(reading,reading.Duration,MediaTimelineStatus.Recovered)
+                :new(_duration,false,MediaTimelineStatus.ProvisionalClock);
+        }
+        ResetRecovery();
+        if(!_waiting&&Older(reading,_accepted))
+        {
+            _candidate=null;
+            return new(_duration,false,MediaTimelineStatus.OutOfOrder);
         }
 
         if(_candidate is not {} sample||!SameDuration(sample.Duration,reading.Duration)||Older(reading,sample))
         {
             _candidate=reading;
             _candidateSince=now;
-            return new(_duration,false);
+            return new(_duration,false,MediaTimelineStatus.Stabilizing);
         }
 
         var settleFor=_duration>0?DurationOnlySettleMs:NewTrackSettleMs;
-        if(now-_candidateSince<settleFor)return new(_duration,false);
+        if(now-_candidateSince<settleFor)return new(_duration,false,MediaTimelineStatus.Stabilizing);
+        return Accept(reading,sample.Duration,MediaTimelineStatus.Confirmed);
+    }
+
+    private MediaTimelineIdentityResult Accept(MediaTimelineReading reading,double duration,MediaTimelineStatus status)
+    {
         _accepted=reading;
-        _duration=sample.Duration;
+        _duration=duration;
+        _recovered=status==MediaTimelineStatus.Recovered;
         _candidate=null;
         _waiting=false;
-        return new(_duration,reading.HasPosition);
+        ResetRecovery();
+        return new(duration,reading.HasPosition,status);
+    }
+
+    private bool ObserveProvisionalClock(MediaTimelineReading reading,long now)
+    {
+        if(!reading.Playing||!reading.HasPosition||reading.Position>reading.Duration||
+            !reading.HasClock||!_previousCandidate.HasClock||reading.Updated<=_previousCandidate.Updated)
+        {
+            ResetRecovery();
+            return false;
+        }
+        if(_recoverySamples>0&&now-_recoveryLastAt<=RecoveryMaxGapMs&&
+            SameDuration(reading.Duration,_recoveryFirst.Duration))
+        {
+            var elapsed=(reading.Updated-_recoveryLast.Updated).TotalSeconds;
+            var advanced=reading.Position-_recoveryLast.Position;
+            if(elapsed==0&&advanced==0)return false;
+            var expected=elapsed*_recoveryLast.PlaybackRate;
+            if(elapsed is >0 and <=5&&advanced>.04&&Math.Abs(advanced-expected)<=Math.Max(.25,expected*.25))
+            {
+                _recoveryLast=reading;
+                _recoveryLastAt=now;
+                _recoverySamples++;
+                return _recoverySamples>=RecoverySamples&&now-_recoveryFirstAt>=RecoverySpanMs&&
+                    (reading.Updated-_recoveryFirst.Updated).TotalSeconds>=RecoverySpanSeconds;
+            }
+        }
+        _recoveryFirst=_recoveryLast=reading;
+        _recoveryFirstAt=_recoveryLastAt=now;
+        _recoverySamples=1;
+        return false;
+    }
+
+    private void ResetRecovery()
+    {
+        _recoveryFirst=_recoveryLast=default;
+        _recoverySamples=0;
     }
 
     internal void Reset()
@@ -94,11 +171,17 @@ internal sealed class MediaTimelineIdentity
         _accepted=_previous=_previousCandidate=_beforeWrap=default;
         _candidate=null;
         _duration=0;
+        _recovered=false;
+        ResetRecovery();
         _waiting=false;
     }
 
     private static bool Older(MediaTimelineReading current,MediaTimelineReading prior)=>
         current.HasClock&&prior.HasClock&&current.Updated<prior.Updated;
+
+    private static bool NeedsProvisionalProof(MediaTimelineReading current,MediaTimelineReading prior)=>
+        Older(current,prior)||SameDuration(current.Duration,prior.Duration)&&
+        (!current.HasPosition||!prior.HasPosition||current.Position+.75>=prior.Position);
 
     private static bool FreshForNewTitle(MediaTimelineReading current,MediaTimelineReading prior)
     {

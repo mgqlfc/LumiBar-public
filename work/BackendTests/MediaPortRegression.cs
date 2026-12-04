@@ -39,13 +39,50 @@ internal static class MediaPortRegression
         check(BrowserMediaSites.CaptionMatches("Current song","Current song - Microsoft Edge")&&
             !BrowserMediaSites.CaptionMatches("Current","Current song - Microsoft Edge")&&
             !BrowserMediaSites.CaptionMatches("Background song","Another tab - Chrome"),"A browser address can only be used with a matching tab title");
-        check(BrowserMediaSites.CanUseWindow(true,false,false,false,0,0,false)&&
-            BrowserMediaSites.CanUseWindow(false,false,true,true,3,1,true),
-            "A background browser requires a matching title or rechecked evidence in its unique window and audible selected tab");
-        check(!BrowserMediaSites.CanUseWindow(false,false,false,true,1,1,true)&&
-            !BrowserMediaSites.CanUseWindow(false,false,true,true,3,2,true)&&
-            !BrowserMediaSites.CanUseWindow(false,false,true,false,1,1,true),
-            "Unrelated and ambiguous browser tabs never inherit a confirmed music site");
+        var silent=new BrowserWindowEvidence(BrowserMediaSite.Unknown,false,true,false,5,0,false,true);
+        var music=new BrowserWindowEvidence(BrowserMediaSite.Music,false,false,false,7,1,true,true);
+        var video=music with{Site=BrowserMediaSite.Video};
+        check(BrowserMediaSites.PickWindow([silent,music],true)==1&&
+            BrowserMediaSites.PickWindow([silent,video],true)==1&&
+            BrowserMediaSites.PickWindow([silent,music with{TitleMatches=true,AudibleTabs=0,SelectedAudible=false}],true)==1,
+            "An audible selected tab in another browser window is attributed without focus or song caption");
+        check(BrowserMediaSites.PickWindow([silent,music],false)<0&&
+            BrowserMediaSites.PickWindow([silent with{Complete=false},music],true)<0&&
+            BrowserMediaSites.PickWindow([silent with{AudibleTabs=1},music],true)<0&&
+            BrowserMediaSites.PickWindow([video,music],true)<0&&
+            BrowserMediaSites.PickWindow([music with{SelectedAudible=false}],true)<0,
+            "Missing, ambiguous or background-only audio evidence never inherits the selected tab address");
+        check(BrowserMediaSites.PickWindow([video,music with{TitleMatches=true}],true)==1&&
+            BrowserMediaSites.PickWindow([silent with{TitleMatches=true},music],true)==1&&
+            BrowserMediaSites.PickWindow([silent with{TitleMatches=true,AudibleTabs=1},music],true)<0&&
+            BrowserMediaSites.PickWindow([music with{TitleMatches=true},video with{TitleMatches=true}],true)<0,
+            "A matching active caption resolves competing audio while conflicting or unreadable titles stay unknown");
+        var silentTitle=music with{TitleMatches=true,AudibleTabs=0,SelectedAudible=false};
+        check(BrowserMediaSites.PickWindow([silentTitle],false)<0&&
+            BrowserMediaSites.PickWindow([silentTitle,silent with{Complete=false}],true)<0,
+            "A silent title match cannot bypass an incomplete browser scan");
+        check(BrowserMediaSites.CaptionMatches("Cherry Blossom Girl","Air — Cherry Blossom Girl - Chrome")&&
+            BrowserMediaSites.AudioTabLabel("Sometimes - Audio playing")&&
+            BrowserMediaSites.AudioTabLabel("音频正在播放 - 一个网页播放器")&&
+            BrowserMediaSites.AudioTabLabel("Audio playing - Music player")&&
+            BrowserMediaSites.AudioTabLabel("音频播放中")&&
+            BrowserMediaSites.AudioTabLabel("歌名 - 音訊播放中")&&
+            BrowserMediaSites.AudioTabLabel("Playing audio")&&BrowserMediaSites.AudioTabButton("静音标签页")&&
+            !BrowserMediaSites.AudioTabLabel("not playing audio")&&!BrowserMediaSites.AudioTabButton("Unmute tab"),
+            "Chromium and Gecko audio indicators recognize localized labels and full title boundaries");
+        string[] musicAddresses=["music.migu.cn/v3/music/player","music.apple.com/us/album/record",
+            "open.spotify.com/track/id","music.amazon.co.jp/albums/id","www.kugou.com/song/#hash=id",
+            "kuwo.cn/play_detail/1","soundcloud.com/artist/track","music.youtube.com/watch?v=x"];
+        check(musicAddresses.All(address=>BrowserMediaSites.FromAddress(address)==BrowserMediaSite.Music)&&
+            BrowserMediaSites.FromAddress("www.miguvideo.com/mgs/website/v2/video?id=1")==BrowserMediaSite.Video&&
+            BrowserMediaSites.FromAddress("music.migu.cn/v3/%76ideoDetail/1")==BrowserMediaSite.Video,
+            "Trusted music sites share strict URL matching and stay separate from video routes");
+        check(BrowserMediaSites.FromMetadata("咪咕音乐")==BrowserMediaSite.MusicServiceLabel&&
+            BrowserMediaSites.FromMetadata("Amazon Music")==BrowserMediaSite.MusicServiceLabel&&
+            BrowserMediaSites.FromMetadata("SoundCloud")==BrowserMediaSite.MusicServiceLabel&&
+            MediaRules.BrowserLyricsBlocked("MSEdge",PlaybackKind.Music,true,BrowserMediaSite.MusicServiceLabel)&&
+            !MediaRules.BrowserLyricsBlocked("MSEdge",PlaybackKind.Music,true,BrowserMediaSite.Music),
+            "Strict mode still requires the selected audible tab's verified music URL");
         DuplicateLyricRegression.Run(check);
         GeckoBrowserIdentity(check);
         BrowserLibrary(check);
@@ -62,6 +99,10 @@ internal static class MediaPortRegression
     {
         var firefox=BrowserApplicationIds.StandardFirefoxId;
         var privateFirefox=firefox+";PrivateBrowsingAUMID";
+        check(BrowserApplicationIds.MatchesWindow("ZenBrowser.app","zen-browser",()=>null)&&
+            BrowserApplicationIds.MatchesWindow("MicrosoftEdge.App","msedge",()=>null)&&
+            !BrowserApplicationIds.MatchesWindow("ZenBrowser.app","firefox",()=>null),
+            "Zen and Edge application aliases bind to their own process family");
         check(MediaRules.IsBrowser(firefox)&&MediaRules.IsBrowser(privateFirefox)&&
             !MediaRules.IsBrowser("0123456789ABCDEF")&&!MediaRules.IsBrowser(firefox+";Other"),
             "Firefox taskbar IDs recognize its private variant without treating arbitrary hashes as browsers");

@@ -32,7 +32,11 @@ internal sealed partial class LyricLibraryWindow
     {
         _busy=busy;
         SetInteractionEnabled();
-        if(!busy)FlushPendingRefresh();
+        if(!busy)
+        {
+            if(_feedbackKind==FeedbackKind.Progress)DismissFeedback();
+            FlushPendingRefresh();
+        }
     }
 
     private async Task<ContentDialogResult> ShowDialog(ContentDialog dialog,Action<XamlRoot>? prepare=null)
@@ -76,7 +80,11 @@ internal sealed partial class LyricLibraryWindow
 
     private async Task<bool> ConfirmDiscard()
     {
-        if(OperationInProgress){_feedback.Text="请先完成当前歌词操作。";return false;}
+        if(OperationInProgress)
+        {
+            if(_feedbackKind!=FeedbackKind.Progress)ShowFeedback("请先完成当前歌词操作。");
+            return false;
+        }
         if(!IsDirty)return true;
         try
         {
@@ -115,6 +123,7 @@ internal sealed partial class LyricLibraryWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_draftLines,"草稿中的歌词行");
         _draftLines.DoubleTapped+=async(_,_)=>await RunAction("逐行调整",EditLine);
         var editSelected=new KeyboardAccelerator{Key=VirtualKey.Enter,ScopeOwner=_draftLines};
+        _draftLines.KeyboardAcceleratorPlacementMode=KeyboardAcceleratorPlacementMode.Hidden;
         editSelected.Invoked+=async(_,e)=>{e.Handled=true;await RunAction("逐行调整",EditLine);};
         _draftLines.KeyboardAccelerators.Add(editSelected);
         _editorPane.Children.Add(_draftLines);
@@ -156,8 +165,8 @@ internal sealed partial class LyricLibraryWindow
         }
         if(_editorSourceVisible&&!_editorPlain&&!_editorTtml)
             _actions.Children.Add(ButtonFor("插入播放时间",CaptureTime,glyph:"\uE823"));
-        _feedback.Text=!_editorSourceVisible?"选一行后按 Enter 或双击可调整 · Ctrl+S 保存":
-            "Ctrl+Z 撤销 · Ctrl+S 保存";
+        ShowFeedback(!_editorSourceVisible?"选一行后按 Enter 或双击可调整 · Ctrl+S 保存":
+            "Ctrl+Z 撤销 · Ctrl+S 保存");
     }
 
     private Task ToggleEditorSource()
@@ -168,7 +177,7 @@ internal sealed partial class LyricLibraryWindow
         catch(Exception ex){ShowEditorError("无法切换到逐行视图",ex);return Task.CompletedTask;}
         if(_editorSourceVisible&&!HasTimedLines(lines))
         {
-            _feedback.Text="带时间轴的歌词可切换到逐行视图。";
+            ShowFeedback("带时间轴的歌词可切换到逐行视图。");
             return Task.CompletedTask;
         }
         _editorSourceVisible=!_editorSourceVisible;
@@ -281,7 +290,7 @@ internal sealed partial class LyricLibraryWindow
         {
             var text=editor.Text;
             var lines=ReadEditorLines(text);
-            _feedback.Text="正在保存歌词…";
+            ShowFeedback("正在保存歌词…",FeedbackKind.Progress);
             var edited=lines.ToArray();
             Task<LyricLibraryEntry> SaveAgainst(LyricLibraryEntry basis)=>Task.Run(()=>
                 Service.Library.Replace(basis,basis with{Lines=edited,Source="手动编辑",Instrumental=false,Locked=true,
@@ -297,7 +306,7 @@ internal sealed partial class LyricLibraryWindow
                 var warning=Ui.Text("这首歌曲在编辑期间更新了歌词。你可以保留草稿，或用这份草稿替换最新版本。",13);
                 if(await ShowDialog(Dialog("歌词版本已更新",warning,"保存草稿并替换","继续编辑"))!=ContentDialogResult.Primary)
                 {
-                    _feedback.Text="继续编辑，草稿已保留。";
+                    ShowFeedback("继续编辑，草稿已保留。");
                     return;
                 }
                 try{committed=await SaveAgainst(latest);}
@@ -312,7 +321,7 @@ internal sealed partial class LyricLibraryWindow
         }
         catch(Exception ex)
         {
-            _feedback.Text="";
+            ClearFeedback();
             ShowEditorError("保存歌词失败",ex);
             if(ex is System.Xml.XmlException xml&&_editor!=null)
             {
@@ -399,7 +408,7 @@ internal sealed partial class LyricLibraryWindow
     {
         if(OperationInProgress||_editorTtml)return Task.CompletedTask;
         if(_editor==null||Owner.Track is not {} track||track.Key!=_editorEntry?.Key)
-        {_feedback.Text="播放正在编辑的歌曲后，可以插入播放时间。";return Task.CompletedTask;}
+        {ShowFeedback("播放正在编辑的歌曲后，可以插入播放时间。");return Task.CompletedTask;}
         var position=Math.Max(0,track.LivePosition+Owner.CurrentLyricsOffset);
         var stamp=TimeSpan.FromMilliseconds(Math.Round(position*1000));
         var marker=FormattableString.Invariant($"[{(int)stamp.TotalMinutes:00}:{stamp.Seconds:00}.{stamp.Milliseconds:000}]");
@@ -418,7 +427,7 @@ internal sealed partial class LyricLibraryWindow
             var lines=string.IsNullOrWhiteSpace(editor.Text)?[]:ReadEditorLines(editor.Text);
             if(lines.Any(line=>!double.IsFinite(line.Seconds)))
             {
-                _feedback.Text="纯文本歌词没有时间轴。可在编辑框粘贴 LRC 同步歌词。";
+                ShowFeedback("纯文本歌词没有时间轴。可在编辑框粘贴 LRC 同步歌词。");
                 return;
             }
             var drafts=new Dictionary<int,LineDraft>();
@@ -616,7 +625,7 @@ internal sealed partial class LyricLibraryWindow
             _editorSourceTimed=HasTimedLines(updated);
             UpdateEditorPresentation(updated);
             BuildEditorActions();
-            _feedback.Text="已更新草稿。点「保存歌词」写入曲库。";
+            ShowFeedback("已更新草稿。点「保存歌词」写入曲库。");
         }
         catch(Exception ex){ShowEditorError("无法打开逐行调整",ex);}
         finally
@@ -955,7 +964,7 @@ internal sealed partial class LyricLibraryWindow
         {
             var data=new DataPackage();data.SetText(string.Join(Environment.NewLine,expected.Lines!.Select(line=>
                 string.IsNullOrWhiteSpace(line.Translation)?line.Text:line.Text+Environment.NewLine+line.Translation)));
-            Clipboard.SetContent(data);_feedback.Text="歌词已复制";
+            Clipboard.SetContent(data);ShowFeedback("歌词已复制");
         }
         catch(Exception ex){Fail("复制失败",ex);}
         return Task.CompletedTask;
@@ -977,7 +986,7 @@ internal sealed partial class LyricLibraryWindow
             WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
             var file=await picker.PickSaveFileAsync();if(file==null)return;
             var text=LyricDocument.Export(expected.Lines!,file.FileType.Equals(".ttml",StringComparison.OrdinalIgnoreCase));
-            await FileIO.WriteTextAsync(file,text);_feedback.Text="歌词已导出";
+            await FileIO.WriteTextAsync(file,text);ShowFeedback("歌词已导出");
         }
         catch(Exception ex){Fail("导出歌词失败",ex);}
         finally{SetBusy(false);}
@@ -1007,16 +1016,15 @@ internal sealed partial class LyricLibraryWindow
     private async Task Commit(LyricLibraryEntry expected,LyricLibraryEntry replacement,string success,bool reloadPlayback=true,bool keepSelection=false)
     {
         var entry=await Task.Run(()=>Service.Library.Replace(expected,replacement));
-        var changedInstrumental=entry.Instrumental!=expected.Instrumental;
-        await AfterChange(entry.Key,success,reloadPlayback,transientFeedback:changedInstrumental,keepSelection:keepSelection);
+        await AfterChange(entry.Key,success,reloadPlayback,keepSelection:keepSelection);
     }
 
-    private async Task AfterChange(string? key,string feedback,bool reloadPlayback=true,bool transientFeedback=false,bool keepSelection=false)
+    private async Task AfterChange(string? key,string feedback,bool reloadPlayback=true,bool keepSelection=false,
+        FeedbackKind kind=FeedbackKind.Notice)
     {
         await RefreshEntries(keepSelection?null:key,force:true,keepSelection:keepSelection);
         if(reloadPlayback)ReloadLyricsIfCurrent(key);
-        if(transientFeedback)ShowTransientFeedback(feedback);
-        else _feedback.Text=feedback;
+        ShowFeedback(feedback,kind);
     }
 
     private void ReloadLyricsIfCurrent(string? key)
@@ -1035,7 +1043,7 @@ internal sealed partial class LyricLibraryWindow
             if(await ShowDialog(Dialog("清空歌词并重搜",explanation,"清空并搜索"))!=ContentDialogResult.Primary)return;
             cleared=await Task.Run(()=>Service.Clear(expected,forRescan:true));
             await RefreshEntries(expected.Key,force:true);
-            _feedback.Text="歌词已清空。";
+            ShowFeedback("歌词已清空。");
         }
         catch(LyricLibraryConflictException){RefreshAfterConflict("清空歌词");}
         catch(Exception ex){Fail("清空歌词失败",ex);}
@@ -1057,7 +1065,7 @@ internal sealed partial class LyricLibraryWindow
             restored=await Task.Run(()=>Service.Library.Recover(expected));
             if(!keepSelection)ResetFilters(apply:false);
             await RefreshEntries(keepSelection?null:restored.Key,force:true,keepSelection:keepSelection);
-            ShowTransientFeedback($"已恢复《{restored.Title}》的歌词记录");
+            ShowFeedback($"已恢复《{restored.Title}》的歌词记录");
         }
         catch(LyricLibraryConflictException){RefreshAfterConflict("恢复歌词记录");}
         catch(Exception ex){Fail("恢复歌词记录失败",ex);}
@@ -1096,7 +1104,7 @@ internal sealed partial class LyricLibraryWindow
     {
         if(OperationInProgress||_editor!=null)return;
         entries=entries.Where(entry=>!entry.Deleted).ToArray();
-        if(entries.Count==0){_feedback.Text="没有可删除的歌词记录。";return;}
+        if(entries.Count==0){ShowFeedback("没有可删除的歌词记录。");return;}
         SetBusy(true);
         try
         {
@@ -1120,7 +1128,7 @@ internal sealed partial class LyricLibraryWindow
                 $"已删除《{BatchNames(succeeded)}》的歌词记录";
             if(failed>0&&succeeded.Count>0)feedback+=$" · {failed} 首需要重试";
             await AfterChange(null,feedback,reloadPlayback:Owner.Track is {} track&&succeeded.Any(entry=>entry.Key==track.Key),
-                keepSelection:keepSelection);
+                keepSelection:keepSelection,kind:succeeded.Count==0?FeedbackKind.Error:failed>0?FeedbackKind.Warning:FeedbackKind.Notice);
         }
         catch(Exception ex){Fail("删除歌词记录失败",ex);}
         finally{SetBusy(false);}
@@ -1223,7 +1231,7 @@ internal sealed partial class LyricLibraryWindow
         if(OperationInProgress||_editor!=null)return;
         var selected=CheckedEntries();
         var entries=selected.Where(entry=>entry.HasLyrics).ToArray();
-        if(entries.Length==0){_feedback.Text="所选歌曲没有可导出的歌词。";return;}
+        if(entries.Length==0){ShowFeedback("所选歌曲没有可导出的歌词。");return;}
         SetBusy(true);
         using var cancellation=new CancellationTokenSource();
         try
@@ -1240,7 +1248,7 @@ internal sealed partial class LyricLibraryWindow
             foreach(var entry in entries)
             {
                 if(cancellation.IsCancellationRequested)break;
-                _feedback.Text=$"正在导出 {saved+failed+1} / {entries.Length}";
+                ShowFeedback($"正在导出 {saved+failed+1} / {entries.Length}",FeedbackKind.Progress);
                 StorageFile? file=null;
                 try
                 {
@@ -1265,7 +1273,7 @@ internal sealed partial class LyricLibraryWindow
             if(failed>0)report+=$" · {failed} 首导出失败";
             if(selected.Length>entries.Length)report+=$" · {selected.Length-entries.Length} 首无歌词";
             if(cancellation.IsCancellationRequested)report+=" · 已停止";
-            _feedback.Text=report;
+            ShowFeedback(report,failed==0?FeedbackKind.Notice:saved==0?FeedbackKind.Error:FeedbackKind.Warning);
         }
         catch(Exception ex){Fail("批量导出失败",ex);}
         finally
@@ -1280,7 +1288,7 @@ internal sealed partial class LyricLibraryWindow
     {
         if(OperationInProgress||_editor!=null)return;
         var entries=CheckedEntries().Where(item=>!item.Deleted&&item.Instrumental!=value).ToArray();
-        if(entries.Length==0){_feedback.Text=value?"所选歌曲已是纯音乐，或没有勾选可更改的歌曲。":"所选歌曲中没有纯音乐标记。";return;}
+        if(entries.Length==0){ShowFeedback(value?"所选歌曲已是纯音乐，或没有勾选可更改的歌曲。":"所选歌曲中没有纯音乐标记。");return;}
         SetBusy(true);
         try
         {
@@ -1301,7 +1309,7 @@ internal sealed partial class LyricLibraryWindow
     {
         if(OperationInProgress||_editor!=null)return;
         var checkedEntries=CheckedEntries().Where(item=>!item.Deleted&&!item.Instrumental).ToArray();
-        if(checkedEntries.Length==0){_feedback.Text="请先勾选可重新匹配的歌曲。";return;}
+        if(checkedEntries.Length==0){ShowFeedback("请先勾选可重新匹配的歌曲。");return;}
         SetBusy(true);
         try
         {
@@ -1361,7 +1369,7 @@ internal sealed partial class LyricLibraryWindow
             foreach(var entry in entries)
             {
                 if(cancellation.IsCancellationRequested)break;
-                _feedback.Text=$"已处理 {processed} / {entries.Count} · {savedLabel} {saved}";
+                ShowFeedback($"已处理 {processed} / {entries.Count} · {savedLabel} {saved}",FeedbackKind.Progress);
                 try
                 {
                     var outcome=await Task.Run(()=>apply(entry,cancellation.Token),cancellation.Token);
@@ -1384,7 +1392,8 @@ internal sealed partial class LyricLibraryWindow
             if(notFound>0)summary.Add($"未找到匹配 {notFound} 首");
             if(retry>0)summary.Add($"{retry} 首仍勾选，可重试");
             if(pending>0)summary.Add($"{pending} 首尚未处理");
-            await AfterChange(null,string.Join(" · ",summary),reloadPlayback:reloadPlayback,keepSelection:true);
+            await AfterChange(null,string.Join(" · ",summary),reloadPlayback:reloadPlayback,keepSelection:true,
+                kind:retry>0?FeedbackKind.Warning:FeedbackKind.Notice);
         }
         finally
         {

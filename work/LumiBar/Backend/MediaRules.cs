@@ -47,8 +47,8 @@ internal static class MediaRules
         IsBrowser(source)&&(kind==PlaybackKind.Video||!(site==BrowserMediaSite.Music||
             !strict&&site==BrowserMediaSite.MusicServiceLabel));
 
-    internal static bool CanObserveLyrics(double duration,PlaybackKind kind,bool browserBlocked)=>
-        double.IsFinite(duration)&&duration>0&&kind!=PlaybackKind.Video&&!browserBlocked;
+    internal static bool CanObserveLyrics(double duration,PlaybackKind kind,bool browserBlocked,bool timelineVerified=true)=>
+        timelineVerified&&double.IsFinite(duration)&&duration>0&&kind!=PlaybackKind.Video&&!browserBlocked;
 
     internal static bool ArtworkMatchesPreviousAlbum(byte[]? previous,byte[] incoming)=>
         previous!=null&&previous.AsSpan().SequenceEqual(incoming);

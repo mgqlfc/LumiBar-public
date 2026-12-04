@@ -26,7 +26,7 @@ internal sealed partial class LyricLibraryWindow
                         var data=new DataPackage();
                         data.SetText(value);
                         Clipboard.SetContent(data);
-                        ShowTransientFeedback("已复制到剪贴板");
+                        ShowFeedback("已复制到剪贴板");
                     }
                     return Task.CompletedTask;
                 });

@@ -35,7 +35,7 @@ internal sealed class LyricsService
 
     internal LyricLibraryEntry Observe(Track track)=>Library.Observe(track.Key,track.Title,track.Artist,track.Album,track.Source,track.Duration,
         confirmedBrowserMusic:MediaRules.IsBrowser(track.Source)&&!MediaRules.BrowserLyricsBlocked(track.Source,track.Kind,false,track.BrowserSite),
-        timelineVerified:double.IsFinite(track.Duration)&&track.Duration>0);
+        timelineVerified:track.TimelineVerified&&double.IsFinite(track.Duration)&&track.Duration>0);
 
     internal Task<(LyricCandidate[] Items,bool PartialFailure)> SearchCandidates(LyricLibraryEntry track,string keywords,bool online,CancellationToken ct,bool exactRecording=false)=>
         SearchCandidates(track,new LyricSearchTerms(null,null,keywords),online,ct,exactRecording);
@@ -143,7 +143,7 @@ internal sealed class LyricsService
         try
         {
             entry=Library.Find(track.Key);
-            if(!video&&MediaRules.CanObserveLyrics(track.Duration,track.Kind,browserBlocked)&&
+            if(!video&&MediaRules.CanObserveLyrics(track.Duration,track.Kind,browserBlocked,track.TimelineVerified)&&
                 (entry==null||entry is {HasLyrics:false,Deleted:false,TimelineVerified:false,ExplicitlyManaged:false,MatchEpoch:0}||
                     MediaRules.IsBrowser(track.Source)&&!entry.ConfirmedBrowserMusic))
                 entry=Observe(track);
@@ -154,7 +154,7 @@ internal sealed class LyricsService
             if(entry is {ExplicitlyManaged:true,Deleted:false,HasLyrics:true,Instrumental:false})
                 return(entry.Lines!.ToList(),entry.Source??"本地歌词");
             return([],video?"当前是视频，提供播放控制":track.BrowserSite==BrowserMediaSite.Checking?
-                "正在识别网页音乐来源…":"浏览器来源未确认是音乐，可手动导入歌词");
+                "正在确认发声标签页的音乐网站…":"暂时无法确认音乐网站，切回播放音乐的标签页后会重试");
         }
         if(entry is {Deleted:true})return([],"暂无歌词，可导入 LRC 或 TTML");
         if(entry is {Instrumental:true})return([],"纯音乐，静静听一会儿");
@@ -169,7 +169,9 @@ internal sealed class LyricsService
             MarkAttempted((track.Key,false,entry?.MatchEpoch??0));
             if(allowWordTiming)MarkAttempted((track.Key,true,entry?.MatchEpoch??0));
         }
-        if(entry==null||result.lines.Count==0)return response;
+        // A recovered clock can drive the current view and a verified online
+        // match. It alone does not establish a durable recording identity.
+        if(entry==null||result.lines.Count==0||!track.TimelineVerified)return response;
         try
         {
             var latest=LyricMatchCommit.Save(Library,entry,result.lines.ToArray(),result.status,result.matched,ct);
@@ -209,12 +211,14 @@ internal sealed class LyricsService
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Xml.XmlException)
             {App.Log("local lyrics",ex);}
         }
-        if(track.Duration<=0||!double.IsFinite(track.Duration))return([],"播放器尚未提供歌曲时长，可手动导入 LRC / TTML",false);
         if(!allowOnline)return([],"自动匹配已关闭，可手动导入 LRC / TTML",false);
+        if(track.Duration<=0||!double.IsFinite(track.Duration))return([],AwaitingDuration,false);
         var metadata=new LyricLibraryEntry(track.Key,track.Title,track.Artist,track.Album,track.Source,track.Duration,DateTimeOffset.UtcNow);
         var (winner,status)=await MatchOnline(metadata,allowWordTiming,ct);
         return(winner?.Lines.ToList()??[],status,winner!=null);
     }
+
+    internal const string AwaitingDuration="正在等待确认歌曲时长，确认后会自动匹配歌词";
 
     internal static async Task<(LyricCandidate? Winner,string Status)> MatchOnline(
         LyricLibraryEntry metadata,bool allowWordTiming,CancellationToken ct,bool keepExisting=false)

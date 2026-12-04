@@ -166,7 +166,10 @@ public partial class App
         }else{
             var paused=Environment.GetCommandLineArgs().Contains("--inspect-paused");
             Track=new("播放控件预览","LumiBar","播放、暂停与切歌","preview",!paused,36,155,File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory,"Assets","weather-icons-clean.png")),Windows.UI.Color.FromArgb(255,162,154,220),"visual-inspection",new(true,true,true,true),SecondaryAccent:Windows.UI.Color.FromArgb(255,189,168,214));
-            LyricsStatus="界面预览 · 控件不连接播放器";Lines=[];MusicWindow.KeepOpen=true;MusicWindow.RenderTrack(Track);OpenMusic();
+            var missingTimeline=Environment.GetCommandLineArgs().Contains("--inspect-missing-timeline");
+            if(missingTimeline)Track=Track with{Position=0,Duration=0,TimelineVerified=false};
+            LyricsStatus=missingTimeline?LyricsService.AwaitingDuration:"界面预览 · 控件不连接播放器";
+            Lines=[];MusicWindow.KeepOpen=true;MusicWindow.RenderTrack(Track);OpenMusic();
             if(Environment.GetCommandLineArgs().Contains("--inspect-timed-lyrics"))
             {
                 const string demo="""

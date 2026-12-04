@@ -100,7 +100,8 @@ internal sealed class MusicWindow:SurfaceWindow
         _dragging=_dragTarget!=null;
     }
     private static bool CanSeek(Track? track)=>track?.Controls?.Seek==true&&double.IsFinite(track.Duration)&&track.Duration>0;
-    private void ShowTime(double position,double duration)=>_time.Text=$"{Ui.Time(position)} / {Ui.Time(duration)}";
+    private void ShowTime(double position,double duration)=>
+        _time.Text=double.IsFinite(duration)&&duration>0?$"{Ui.Time(position)} / {Ui.Time(duration)}":"— / —";
     private void CancelSeek()
     {
         ++_seekRevision;

@@ -6,7 +6,7 @@ using Windows.UI;
 namespace LumiBar;
 internal record PlaybackCapabilities(bool Toggle,bool Previous,bool Next,bool Seek,bool Shuffle=false,bool Repeat=false);
 internal readonly record struct MediaCommandTarget(GlobalSystemMediaTransportControlsSession Session,string TrackKey);
-internal record Track(string Title,string Artist,string Album,string Source,bool Playing,double Position,double Duration,byte[]? Cover,Color Accent,string Key,PlaybackCapabilities? Controls=null,bool? ShuffleEnabled=null,string? RepeatMode=null,Color? SecondaryAccent=null,long PositionStamp=0,double PlaybackRate=1,PlaybackKind Kind=PlaybackKind.Unknown,BrowserMediaSite BrowserSite=BrowserMediaSite.Unknown)
+internal record Track(string Title,string Artist,string Album,string Source,bool Playing,double Position,double Duration,byte[]? Cover,Color Accent,string Key,PlaybackCapabilities? Controls=null,bool? ShuffleEnabled=null,string? RepeatMode=null,Color? SecondaryAccent=null,long PositionStamp=0,double PlaybackRate=1,PlaybackKind Kind=PlaybackKind.Unknown,BrowserMediaSite BrowserSite=BrowserMediaSite.Unknown,bool TimelineVerified=true)
 {
     internal double LivePosition=>Playing&&PositionStamp!=0&&Duration>0
         ?Math.Clamp(Position+System.Diagnostics.Stopwatch.GetElapsedTime(PositionStamp).TotalSeconds*PlaybackRate,0,Duration):Position;
@@ -41,6 +41,7 @@ internal sealed class MediaService : IDisposable
     private int _transportUsers;
     private Track? _lastReported;
     private readonly MediaTimelineIdentity _timelineIdentity=new();
+    private MediaTimelineStatus? _lastTimelineStatus;
     internal bool IsTimelineSettling=>_timelineIdentity.ShouldRetrySoon(Environment.TickCount64);
     private readonly BrowserOriginProbe _browserOrigin=new();
     private long _browserOriginRevision;
@@ -120,6 +121,7 @@ internal sealed class MediaService : IDisposable
         {
             _artworkCts?.Cancel();_coverKey="";_cover=null;_previousAlbumCover=null;_lastReported=null;
             _timelineIdentity.Reset();
+            _lastTimelineStatus=null;
             return null;
         }
         var title=props.Title;
@@ -134,6 +136,11 @@ internal sealed class MediaService : IDisposable
         var rate=play.PlaybackRate is {} reportedRate&&double.IsFinite(reportedRate)?Math.Clamp(reportedRate,.1,4):1;
         var identity=_timelineIdentity.Read(previous==session,retained!=null,new(reported,raw,updated,playing,rate),Environment.TickCount64);
         var duration=identity.Duration;
+        if(retained==null||_lastTimelineStatus!=identity.Status)
+        {
+            App.Trace("media-timeline",$"{identity.Status} reported={reported:F3}s accepted={duration:F3}s");
+            _lastTimelineStatus=identity.Status;
+        }
         var key=MediaRules.TrackKey(source,title,artist,album,duration);
         if(key!=_coverKey){
             var previousLoad=_artworkCts;_artworkCts=null;previousLoad?.Cancel();
@@ -175,7 +182,7 @@ internal sealed class MediaService : IDisposable
             if(site==BrowserMediaSite.Video)kind=PlaybackKind.Video;
             else if((site is BrowserMediaSite.Music or BrowserMediaSite.MusicServiceLabel)&&kind==PlaybackKind.Unknown)kind=PlaybackKind.Music;
         }
-        return _lastReported=new(title,artist,album,source,playing,position,duration,_cover,_accent,key,new(controls.IsPlayPauseToggleEnabled,controls.IsPreviousEnabled,controls.IsNextEnabled,controls.IsPlaybackPositionEnabled,controls.IsShuffleEnabled,controls.IsRepeatEnabled),play.IsShuffleActive,play.AutoRepeatMode?.ToString(),_secondaryAccent,System.Diagnostics.Stopwatch.GetTimestamp(),rate,kind,site);
+        return _lastReported=new(title,artist,album,source,playing,position,duration,_cover,_accent,key,new(controls.IsPlayPauseToggleEnabled,controls.IsPreviousEnabled,controls.IsNextEnabled,controls.IsPlaybackPositionEnabled,controls.IsShuffleEnabled,controls.IsRepeatEnabled),play.IsShuffleActive,play.AutoRepeatMode?.ToString(),_secondaryAccent,System.Diagnostics.Stopwatch.GetTimestamp(),rate,kind,site,_timelineIdentity.IsVerified);
     }
     private async Task LoadArtwork(string key,GlobalSystemMediaTransportControlsSessionMediaProperties properties,CancellationTokenSource work,long artworkEvent)
     {

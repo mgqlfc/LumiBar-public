@@ -63,6 +63,50 @@ internal static class DuplicateLyricRegression
             gate.Read(true,true,new(160,0,default),5100).Duration==0&&
             gate.Read(true,true,new(160,.5,default),5550).Duration==160,
             "Providers with repeated or zero timestamps need a real rewind for same-length tracks and do not poll fast indefinitely");
+
+        // A quick metadata change can inherit an unconfirmed clock already
+        // delivered by the player. Use the lengths and positions from the real trace.
+        void StartLateMetadata(MediaTimelineIdentity identity)
+        {
+            identity.Reset();
+            identity.Read(false,false,At(150.893,30),0);
+            identity.Read(true,true,At(150.893,30.4,.4),400);
+            identity.Read(true,false,At(199.013,121.63,.5),500);
+            identity.Read(true,false,At(199.013,121.63,.5),600);
+        }
+        StartLateMetadata(gate);
+        check(gate.Read(true,true,At(199.013,123.68,2.55),2650).Duration==0&&
+            gate.Read(true,true,At(199.013,124.70,3.57),3670).Duration==0&&
+            gate.Read(true,true,At(199.013,125.72,4.59),4690) is {Duration:199.013,UseTimeline:true,Status:MediaTimelineStatus.Recovered}&&
+            gate.Read(true,true,At(199.013,126.72,5.59),5690).UseTimeline&&!gate.IsVerified&&
+            !MediaRules.CanObserveLyrics(199.013,PlaybackKind.Music,false,gate.IsVerified),
+            "A progressing clock from an unconfirmed quick-skip candidate recovers after late metadata");
+        StartLateMetadata(gate);
+        check(gate.Read(true,true,At(199.013,123.68,2.55),2650).Duration==0&&
+            gate.Read(true,true,At(199.013,124.70,3.57),2670).Duration==0&&
+            gate.Read(true,true,At(199.013,125.72,4.59),2690).Duration==0,
+            "A burst of delayed timestamps cannot qualify as live recovery");
+        StartLateMetadata(gate);
+        check(gate.Read(true,true,At(199.013,123.68,2.55),2650).Duration==0&&
+            gate.Read(true,true,At(199.013,123.68,2.55),3750).Duration==0&&
+            gate.Read(true,true,At(199.013,123.68,4.65),4750).Duration==0&&
+            gate.Read(true,true,At(199.013,123.68,5.65),5750).Duration==0,
+            "Frozen clocks and repeated timestamps cannot recover an unconfirmed duration");
+        StartLateMetadata(gate);
+        check(gate.Read(true,true,At(199.013,123.68,2.55),2650).Duration==0&&
+            gate.Read(true,true,At(199.013,124.70,3.57),3670).Duration==0&&
+            gate.Read(true,false,At(199.013,125.72,4.59),4690).Duration==0&&
+            gate.Read(true,true,At(199.013,126.74,5.61),5710).Duration==0&&
+            gate.Read(true,true,At(199.013,127.76,6.63),6730) is {Duration:199.013,UseTimeline:true},
+            "A second metadata change clears collected recovery evidence and reevaluates the current clock");
+        gate.Reset();
+        gate.Read(false,false,At(199.013,25),0);
+        gate.Read(true,true,At(199.013,25.4,.4),400);
+        check(gate.Read(true,false,At(199.013,25.5,.5),500).Duration==0&&
+            gate.Read(true,true,At(199.013,31,6),6000).Duration==0&&
+            gate.Read(true,true,At(199.013,32,7),7000).Duration==0&&
+            gate.Read(true,true,At(199.013,33,8),8000).Duration==0,
+            "A verified previous song continuing at the same pace remains blocked even after fast polling ends");
     }
 
     private static void LegacyDisplay(Action<bool,string> check)

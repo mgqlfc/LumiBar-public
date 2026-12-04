@@ -9,7 +9,11 @@ namespace LumiBar;
 internal sealed class BrowserOriginProbe
 {
     private sealed record Request(string Key,long Revision,nint Foreground,string Source,string Title,long Deadline,Evidence? Previous,bool Initial);
-    private sealed record Evidence(BrowserMediaSite Site,nint Window,uint Pid,string Caption,string Source);
+    private sealed record BrowserWindow(nint Handle,uint Pid,string Caption);
+    private sealed record Evidence(BrowserWindow Window,string Source,BrowserWindowEvidence Tabs)
+    {
+        internal BrowserMediaSite Site=>Tabs.Site;
+    }
     private (Request Request,Task<Evidence?> Work)? _pending;
     private string? _key;
     private long _revision;
@@ -22,8 +26,9 @@ internal sealed class BrowserOriginProbe
     private const int ProbeBudgetMs=2400;
     private const int MaxWorkers=2;
     private const int ControlTypeProperty=30003,NameProperty=30005,HasKeyboardFocusProperty=30008,
-        AutomationIdProperty=30011,HelpTextProperty=30013,ValueProperty=30045,IsSelectedProperty=30079;
-    private const int EditControl=50004,TabItemControl=50019,DocumentControl=50030;
+        AutomationIdProperty=30011,HelpTextProperty=30013,ItemStatusProperty=30026,ValueProperty=30045,
+        IsSelectedProperty=30079,LegacyDescriptionProperty=30094,FullDescriptionProperty=30159;
+    private const int ButtonControl=50000,EditControl=50004,TabItemControl=50019,DocumentControl=50030;
 
     internal BrowserMediaSite Read(string key,long revision,string source,string title,Action ready)
     {
@@ -48,7 +53,7 @@ internal sealed class BrowserOriginProbe
                 {
                     _site=result.Site;
                     if(result.Site==BrowserMediaSite.Music)_previous=result;
-                    else if(_previous?.Window==result.Window)_previous=null;
+                    else if(_previous?.Window.Handle==result.Window.Handle)_previous=null;
                 }
             }
         }
@@ -73,134 +78,134 @@ internal sealed class BrowserOriginProbe
     }
 
     private static bool IsCurrent(Evidence evidence)=>
-        Native.IsWindowVisible(evidence.Window)&&
-        GetWindowThreadProcessId(evidence.Window,out var pid)!=0&&pid==evidence.Pid&&
-        evidence.Caption==Caption(evidence.Window);
+        Native.IsWindowVisible(evidence.Window.Handle)&&
+        GetWindowThreadProcessId(evidence.Window.Handle,out var pid)!=0&&pid==evidence.Window.Pid&&
+        evidence.Window.Caption==Caption(evidence.Window.Handle);
 
     private static Evidence? Inspect(Request request)
     {
-        // A matching selected tab in a non-foreground browser window still belongs
-        // to the current media session. Prior evidence only identifies a window to recheck.
-        var candidates=new List<nint>();
-        if(request.Foreground!=0)candidates.Add(request.Foreground);
-        if(request.Previous is {} previous&&previous.Source==request.Source&&
-            previous.Window!=request.Foreground&&IsCurrent(previous))candidates.Add(previous.Window);
+        // A media session belongs to a browser, not necessarily its foreground
+        // window. Inspect other windows of that browser before attributing audio.
+        var windows=new List<BrowserWindow>();
+        var processMatches=new Dictionary<uint,bool>();
+        var scanComplete=true;
         EnumWindows((candidate,_)=>
         {
-            if(candidates.Count>=12)return false;
-            if(!candidates.Contains(candidate)&&Native.IsWindowVisible(candidate)&&
-                BrowserMediaSites.CaptionMatches(request.Title,Caption(candidate)))candidates.Add(candidate);
+            if(Environment.TickCount64>=request.Deadline){scanComplete=false;return false;}
+            if(!Native.IsWindowVisible(candidate)||GetWindowThreadProcessId(candidate,out var pid)==0)return true;
+            var caption=Caption(candidate);
+            if(string.IsNullOrWhiteSpace(caption))return true;
+            if(candidate!=request.Foreground&&!IsBrowserWindow(candidate)&&
+                !BrowserMediaSites.CaptionMatches(request.Title,caption))return true;
+            if(!processMatches.TryGetValue(pid,out var matching))
+            {
+                matching=MatchesProcess(request.Source,pid);
+                processMatches[pid]=matching;
+            }
+            if(!matching)return true;
+            if(windows.Count==12){scanComplete=false;return false;}
+            windows.Add(new(candidate,pid,caption));
             return true;
         },0);
-        Evidence? match=null;
-        foreach(var window in candidates)
+
+        var evidence=new List<Evidence>(windows.Count);
+        foreach(var window in windows.OrderByDescending(item=>BrowserMediaSites.CaptionMatches(request.Title,item.Caption))
+            .ThenByDescending(item=>item.Handle==request.Foreground))
         {
-            if(Environment.TickCount64>=request.Deadline)return match;
-            if(InspectWindow(request,window) is not {} evidence)continue;
-            if(evidence.Site==BrowserMediaSite.Video)return evidence;
-            if(match!=null)return null; // Two plausible media tabs cannot establish a music source.
-            match=evidence;
+            if(Environment.TickCount64>=request.Deadline){scanComplete=false;break;}
+            if(InspectWindow(request,window) is {} result&&IsCurrent(result))evidence.Add(result);
+            else scanComplete=false;
         }
-        return match;
+        var match=BrowserMediaSites.PickWindow(evidence.Select(item=>item.Tabs).ToArray(),scanComplete);
+        if(App.FrontendBackend&&Environment.GetEnvironmentVariable("LUMIBAR_TRACE_BROWSER_ORIGIN")=="1")
+        {
+            var signals=string.Join(";",evidence.Select(item=>
+                $"{item.Site},title={item.Tabs.TitleMatches},tabs={item.Tabs.Tabs},audible={item.Tabs.AudibleTabs},"+
+                $"selectedAudible={item.Tabs.SelectedAudible},complete={item.Tabs.Complete}"));
+            App.Trace("browser-origin-probe",$"windows={windows.Count} scanComplete={scanComplete} match={match} [{signals}]");
+        }
+        return match<0?null:evidence[match];
     }
 
-    private static Evidence? InspectWindow(Request request,nint window)
+    private static bool MatchesProcess(string source,uint pid)
     {
         try
         {
-            if(!Native.IsWindowVisible(window)||GetWindowThreadProcessId(window,out var pid)==0)return null;
             using var process=Process.GetProcessById((int)pid);
-            var processName=process.ProcessName;
-            if(!BrowserApplicationIds.MatchesWindow(request.Source,processName,()=>process.MainModule?.FileName))
-                return null;
-            var caption=Caption(window);
-            var titleMatches=BrowserMediaSites.CaptionMatches(request.Title,caption);
-            var foreground=window==request.Foreground&&window==Native.GetForegroundWindow();
+            return BrowserApplicationIds.MatchesWindow(source,process.ProcessName,()=>process.MainModule?.FileName);
+        }
+        catch(Exception ex) when(ex is ArgumentException or InvalidOperationException or
+            UnauthorizedAccessException or System.ComponentModel.Win32Exception){return false;}
+    }
+
+    private static bool IsBrowserWindow(nint window)
+    {
+        var name=new StringBuilder(80);
+        return Native.GetClassName(window,name,name.Capacity)!=0&&
+            name.ToString() is "Chrome_WidgetWin_1" or "MozillaWindowClass";
+    }
+
+    private static Evidence? InspectWindow(Request request,BrowserWindow window)
+    {
+        try
+        {
+            var titleMatches=BrowserMediaSites.CaptionMatches(request.Title,window.Caption);
             var previousMusic=request.Previous is {} previous&&previous.Site==BrowserMediaSite.Music&&
-                previous.Source==request.Source&&previous.Window==window&&previous.Pid==pid&&previous.Caption==caption;
-            if(!titleMatches&&!foreground&&!previousMusic)return null;
+                previous.Source==request.Source&&previous.Window==window;
             using var automation=new BrowserAutomationClient();
-            if(automation.Root(window) is not {} root)return null;
+            if(automation.Root(window.Handle) is not {} root)return null;
             var walker=automation.Walker;
-            var pending=new Queue<(BrowserAutomationClient.IElement Element,int Depth)>();
-            pending.Enqueue((root,0));
+            var pending=new Queue<(BrowserAutomationClient.IElement Element,int Depth,int Tab)>();
+            pending.Enqueue((root,0,-1));
             var visited=0;
+            var tabs=new List<(bool Selected,bool Audible)>();
             var truncated=false;
-            var tabs=0;
-            var audibleTabs=0;
-            var selectedAudible=false;
             var site=BrowserMediaSite.Unknown;
             while(pending.TryDequeue(out var node)&&visited++<300)
             {
                 if(Environment.TickCount64>=request.Deadline)return null;
                 var element=node.Element;
                 var type=element.GetCurrentPropertyValue(ControlTypeProperty);
-                if(type is DocumentControl||node.Depth>8)continue;
+                if(type is DocumentControl)continue;
+                if(node.Depth>14){truncated=true;continue;}
+                var tab=node.Tab;
                 if(type is TabItemControl)
                 {
-                    tabs++;
-                    if(AudioPlaying(element.GetCurrentPropertyValue(NameProperty) as string)||
-                        AudioPlaying(element.GetCurrentPropertyValue(HelpTextProperty) as string))
-                    {
-                        audibleTabs++;
-                        if(element.GetCurrentPropertyValue(IsSelectedProperty) is true)selectedAudible=true;
-                    }
+                    var selected=element.GetCurrentPropertyValue(IsSelectedProperty) is true;
+                    var name=element.GetCurrentPropertyValue(NameProperty) as string;
+                    if(selected&&name!=null)titleMatches|=BrowserMediaSites.CaptionMatches(request.Title,name);
+                    var audible=BrowserMediaSites.AudioTabLabel(name)||
+                        BrowserMediaSites.AudioTabLabel(element.GetCurrentPropertyValue(ItemStatusProperty) as string)||
+                        BrowserMediaSites.AudioTabLabel(element.GetCurrentPropertyValue(HelpTextProperty) as string)||
+                        BrowserMediaSites.AudioTabLabel(element.GetCurrentPropertyValue(FullDescriptionProperty) as string)||
+                        BrowserMediaSites.AudioTabLabel(element.GetCurrentPropertyValue(LegacyDescriptionProperty) as string);
+                    tab=tabs.Count;
+                    tabs.Add((selected,audible));
                 }
+                else if(type is ButtonControl&&tab>=0&&!tabs[tab].Audible&&
+                    BrowserMediaSites.AudioTabButton(element.GetCurrentPropertyValue(NameProperty) as string))
+                    tabs[tab]=(tabs[tab].Selected,true);
                 if(type is EditControl&&element.GetCurrentPropertyValue(HasKeyboardFocusProperty) is false&&
                     IsAddressBar(element.GetCurrentPropertyValue(AutomationIdProperty) as string,
                         element.GetCurrentPropertyValue(NameProperty) as string))
                 {
-                    site=BrowserMediaSites.FromAddress(element.GetCurrentPropertyValue(ValueProperty) as string);
-                    if(titleMatches)break;
+                    var observed=BrowserMediaSites.FromAddress(element.GetCurrentPropertyValue(ValueProperty) as string);
+                    if(observed!=BrowserMediaSite.Unknown)site=observed;
                 }
                 for(var child=walker.GetFirstChildElement(element);child!=null;child=walker.GetNextSiblingElement(child))
                 {
                     if(Environment.TickCount64>=request.Deadline)return null;
                     if(pending.Count>=300){truncated=true;break;}
-                    pending.Enqueue((child,node.Depth+1));
+                    pending.Enqueue((child,node.Depth+1,tab));
                 }
             }
-            if(site==BrowserMediaSite.Unknown||Environment.TickCount64>=request.Deadline)return null;
-            var singleWindow=false;
-            if(!titleMatches&&!truncated&&visited<=300&&(foreground||previousMusic))
-                singleWindow=IsOnlyBrowserWindow(window,processName);
-            var matched=BrowserMediaSites.CanUseWindow(titleMatches,foreground&&window==Native.GetForegroundWindow(),previousMusic,
-                singleWindow,tabs,audibleTabs,selectedAudible);
-            var evidence=new Evidence(site,window,pid,caption,request.Source);
-            if(matched&&IsCurrent(evidence))return evidence;
+            var foreground=window.Handle==request.Foreground&&window.Handle==Native.GetForegroundWindow();
+            return new(window,request.Source,new(site,titleMatches,foreground,previousMusic,tabs.Count,
+                tabs.Count(tab=>tab.Audible),tabs.Any(tab=>tab.Selected&&tab.Audible),!truncated&&visited<=300&&tabs.Count>0));
         }
         catch(Exception ex) when(ex is COMException or InvalidOperationException or
             UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception){}
         return null;
-    }
-
-    private static bool AudioPlaying(string? label)=>
-        label!=null&&(label.EndsWith(" - Audio playing",StringComparison.OrdinalIgnoreCase)||label=="Audio playing"||
-        label.EndsWith("正在播放音频",StringComparison.Ordinal)||label.EndsWith("正在播放音訊",StringComparison.Ordinal));
-
-    private static bool IsOnlyBrowserWindow(nint hwnd,string processName)
-    {
-        var processes=Process.GetProcessesByName(processName);
-        try
-        {
-            var pids=processes.Select(process=>(uint)process.Id).ToHashSet();
-            var expectedClass=new StringBuilder(80);
-            if(Native.GetClassName(hwnd,expectedClass,expectedClass.Capacity)==0)return false;
-            var windowClass=expectedClass.ToString();
-            var competing=false;
-            _=EnumWindows((candidate,_)=>
-            {
-                if(candidate==hwnd||!Native.IsWindowVisible(candidate)||GetWindowThreadProcessId(candidate,out var pid)==0||
-                   !pids.Contains(pid))return true;
-                var name=new StringBuilder(80);
-                _=Native.GetClassName(candidate,name,name.Capacity);
-                if(name.ToString()!=windowClass)return true;
-                competing=true;
-                return false;
-            },0);
-            return !competing;
-        }
-        finally{foreach(var process in processes)process.Dispose();}
     }
 
     private static bool IsAddressBar(string? id,string? name)=>
