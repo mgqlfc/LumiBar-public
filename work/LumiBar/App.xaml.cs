@@ -16,6 +16,7 @@ public partial class App : Application
     internal HoverPreviewWindow WeatherHover=null!,MusicHover=null!; internal string MediaStatus=""; internal Forecast? Forecast;internal Track? Track;internal List<LyricLine> Lines=[];internal string LyricsStatus="播放一首歌，歌词会显示在这里";internal string WeatherStatus="选择一个城市，开始查看天气";
     internal static bool FrontendBackend=>Environment.GetCommandLineArgs().Contains("--frontend-backend");internal volatile bool Exiting;private FrontendApi? _frontendApi;private TrayIcon? _tray;private OutsideClickWatcher? _outsideClicks;private DispatcherQueueTimer? _timer;private bool _mediaBusy,_weatherBusy;private DateTime _lastMedia,_lastAudio,_lastTheme,_missingSince;private string _theme="";private CancellationTokenSource? _lyricsCts;private long _mediaCommandRevision;private bool _quitPending;private int _weatherGeneration,_activeWeatherGeneration=-1;private readonly LatestRequest<Forecast> _weatherRequests=new();private readonly RefreshSchedule _weatherSchedule=new();private Mutex? _mutex;private WindowMotion _motion=new();private TaskbarWatcher? _watcher;private DateTime _lastLayout;private bool _layoutPending;
     internal City? LocatedCity {get;private set;}
+    private readonly CapsuleMotion _capsuleMotion=new();
     private DispatcherQueue? _uiDispatcher;
     private int _finishStarted;
     public App()
@@ -517,7 +518,7 @@ public partial class App : Application
             Reservation.SetWidth((warmWeather+warmMusic+(warmWeather>0&&warmMusic>0?warmGap:0)+(warmWeather+warmMusic>0?2*warmGap:0))/warmScale);
         }
         var hidden=!a.Visible||Prefs.HideInFullscreen&&Native.ForegroundCoversTaskbar(a);
-        if(hidden){WeatherHover.Cancel();MusicHover.Cancel();if(a.AutoHide&&!a.Visible){_motion.Forget(WeatherCapsule);_motion.Forget(MusicCapsule);WeatherCapsule.HideImmediately();MusicCapsule.HideImmediately();}else{WeatherCapsule.HideSurface();MusicCapsule.HideSurface();}SetSlots(new(new(null,"hidden"),new(null,"hidden"),"hidden"));if(RendererLeases.Current is {} invisible)RendererWindows.Hide(invisible);return;}
+        if(hidden){WeatherHover.Cancel();MusicHover.Cancel();_capsuleMotion.Forget(WeatherCapsule);_capsuleMotion.Forget(MusicCapsule);if(a.AutoHide&&!a.Visible){WeatherCapsule.HideImmediately();MusicCapsule.HideImmediately();}else{WeatherCapsule.HideSurface();MusicCapsule.HideSurface();}SetSlots(new(new(null,"hidden"),new(null,"hidden"),"hidden"));if(RendererLeases.Current is {} invisible)RendererWindows.Hide(invisible);return;}
         var sizes=RendererLeases.Current?.Sizes;var scale=a.Scale;int ww=Prefs.ShowWeather?(int)Math.Ceiling((sizes?.WeatherFullDip??WeatherCapsule.PreferredWeatherWidth(false))*scale):0,mw=(Track!=null||(!ExternalRendererActive&&MusicCapsule.Fading))&&Prefs.ShowMusic?(int)Math.Ceiling((sizes?.MusicFullDip??Prefs.MusicWidth)*scale):0,gap=(int)Math.Ceiling((sizes?.GapDip??Prefs.Gap)*scale);
         var plan=_reservedLayout.Calculate(bar,a.GeometryVerified?a.Left:a.Right,a.Right,slot,scale,ww,mw,gap,reservation?.ExplorerPid==a.ExplorerPid&&reservation.Compatible,sizes?.WeatherLiteDip??WeatherCapsule.PreferredWeatherWidth(true),sizes?.MusicLiteDip??48,a.GeometryVerified,a.ExplorerPid);
         var layoutTrace=$"geometry={a.GeometryStatus}; explorer={a.ExplorerPid}; bridge={reservation?.Status}; lite={plan.Capsules.Lite}; elevated={plan.Elevated}; right={plan.Right}";
@@ -541,16 +542,22 @@ public partial class App : Application
         var slots=SlotPlanner.Calculate(bar,plan.Right,gap,height,layout with{RequiresReservation=false},true,plan.Elevated?0:(int)Math.Round(CapsuleGeometry.TaskbarVerticalOffset*scale));SetSlots(slots);ActivePlacement=layout;
         if(ExternalRendererActive){var external=RendererLeases.Current!;if(slots.MusicSlot?.Rect==null)Native.ShowWindow((nint)external.MusicHwnd,0);if(slots.WeatherSlot?.Rect==null)Native.ShowWindow((nint)external.WeatherHwnd,0);return;}
         WeatherCapsule.SetLite(layout.Lite);MusicCapsule.SetLite(layout.Lite);
-        if(slots.WeatherSlot?.Rect is {} w){PlaceCapsule(WeatherCapsule,w,scale,a.AutoHide);}else {WeatherHover.Cancel();WeatherCapsule.HideSurface();}
-        if(slots.MusicSlot?.Rect is {} m){PlaceCapsule(MusicCapsule,m,scale,a.AutoHide);}else if(!MusicCapsule.Fading){MusicHover.Cancel();MusicCapsule.HideSurface();}
+        var frameStart=System.Diagnostics.Stopwatch.GetTimestamp();
+        if(slots.WeatherSlot?.Rect is {} w){PlaceCapsule(WeatherCapsule,w,scale,a.AutoHide,frameStart);}
+        else {_capsuleMotion.Forget(WeatherCapsule);WeatherHover.Cancel();WeatherCapsule.HideSurface();}
+        if(slots.MusicSlot?.Rect is {} m){PlaceCapsule(MusicCapsule,m,scale,a.AutoHide,frameStart);}
+        else if(!MusicCapsule.Fading){_capsuleMotion.Forget(MusicCapsule);MusicHover.Cancel();MusicCapsule.HideSurface();}
         if(WeatherWindow.IsOpen)PositionFlyout(WeatherWindow,WeatherWindow.PreferredWidth,WeatherWindow.PreferredHeight());if(MusicWindow.IsOpen)PositionFlyout(MusicWindow,420,650);
     }
-    private void PlaceCapsule(CapsuleWindow window,ScreenRect rect,double scale,bool followTaskbar=false)
+    private void PlaceCapsule(CapsuleWindow window,ScreenRect rect,double scale,bool followTaskbar,long frameStart)
     {
         var gutter=(int)Math.Round(CapsuleGeometry.Gutter*scale);
-        window.SetExtent((rect.Right-rect.Left)/scale,scale);
-        _motion.Target(window,rect.Left-gutter,rect.Top-gutter,rect.Right-rect.Left+gutter*2,(int)Math.Round(CapsuleGeometry.OuterHeight*scale),Prefs.Animations,followTaskbar);
-        if(!window.IsOpen)window.ShowSurface(false,!followTaskbar);
+        var left=rect.Left-gutter;
+        var top=rect.Top-gutter;
+        var width=rect.Right-rect.Left+(int)Math.Round(CapsuleGeometry.Gutter*2*scale);
+        var height=(int)Math.Round(CapsuleGeometry.OuterHeight*scale);
+        _capsuleMotion.Target(window,new(left,top,left+width,top+height),scale,Prefs.Animations,followTaskbar,frameStart);
+        if(!window.IsOpen&&!window.Fading)window.ShowSurface(false,!followTaskbar);
         if(Native.RestoreAboveTaskbar(window))Trace("taskbar-layer",$"Restored {window.Title} above taskbar without activation");
     }
     private void RestoreCapsuleLayers()
@@ -694,6 +701,7 @@ public partial class App : Application
         RunCleanup("lyrics",CancelLyricsLoad);
         RunCleanup("warnings",()=>_warningRequest?.Cancel());
         RunCleanup("location",()=>_locationCts?.Cancel());
+        RunCleanup("capsule-motion",_capsuleMotion.Dispose);
         RunCleanup("timer",()=>_timer?.Stop());
         RunCleanup("taskbar-watcher",()=>_watcher?.Dispose());
     }
@@ -723,6 +731,7 @@ public partial class App : Application
     {
         ReleaseBackgroundHandles();
         RunCleanup("occupancy",()=>Occupancy?.Dispose());
+        RunCleanup("capsule-motion",_capsuleMotion.Dispose);
         RunCleanup("motion",_motion.Dispose);
         RunCleanup("weather",_weatherRequests.Dispose);
         RunCleanup("tray",()=>_tray?.Dispose());
@@ -763,8 +772,3 @@ public partial class App : Application
         Directory.CreateDirectory(Preferences.DataPath);File.WriteAllLines(Path.Combine(Preferences.DataPath,"self-test.txt"),results);Environment.ExitCode=results.Any(x=>x.StartsWith("FAIL"))?1:0;
     }
 }
-
-
-
-
-

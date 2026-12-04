@@ -38,7 +38,7 @@ public partial class App
         var slot=Reservation.Snapshot.Slot;
         if(slot==null||ActivePlacement is not {} layout||(slot.Value.Right-slot.Value.Left)<layout.RequiredWidth-2)throw new FrontendApiException("reservation_not_ready","原生预留宽度尚未就绪。");
         lease.Active=true;RendererLeases.Renew(lease,Environment.TickCount64);
-        _motion.Forget(WeatherCapsule);_motion.Forget(MusicCapsule);
+        _capsuleMotion.Forget(WeatherCapsule);_capsuleMotion.Forget(MusicCapsule);
         WeatherHover.Cancel();MusicHover.Cancel();WeatherWindow.HideSurface();MusicWindow.HideSurface();
         WeatherCapsule.HideImmediately();MusicCapsule.HideImmediately();
         Layout();_frontendApi?.Notify("windows");

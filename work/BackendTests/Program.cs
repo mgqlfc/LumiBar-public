@@ -43,6 +43,69 @@ if(args.Contains("--online-lyric-qa"))
     Console.WriteLine($"LRCLIB candidates: {lrclib}; AMLL timed candidates: {amll}; partial: {partial}");
     return lrclib>0&&amll>0?0:1;
 }
+var capsuleEdgePixels=new CapsuleEdgePixels();
+foreach(var scale in new[]{1d,1.25,1.5,1.65625,2})
+{
+    var matches=true;
+    foreach(var dark in new[]{false,true})
+    foreach(var dip in new[]{45d,68,84,95,132,182,258,354,258,84})
+    foreach(var offset in new[]{0d,.23,.999})
+    {
+        var width=Math.Round(dip*scale)+offset;
+        var height=CapsuleGeometry.OuterHeight*scale;
+        var w=(int)Math.Ceiling(width);
+        var h=(int)Math.Ceiling(height);
+        var actual=new byte[w*h*4];
+        var original=new byte[actual.Length];
+        capsuleEdgePixels.Draw(actual,width,height,scale,dark);
+        CapsuleEdgePixels.Rasterize(original,w,h,width,height,scale,dark);
+        matches&=actual.AsSpan().SequenceEqual(original);
+    }
+    Check(matches,$"Capsule edges retain the original per-pixel highlight and shadow at scale {scale}");
+}
+var cachedEdgePixels=new CapsuleEdgePixels();
+var cachedHeight=(int)Math.Round(CapsuleGeometry.OuterHeight*1.65625);
+foreach(var width in new[]{409,280,200,172,131,120,115,113})
+{
+    var buffer=new byte[width*cachedHeight*4];
+    cachedEdgePixels.Draw(buffer,width,cachedHeight,1.65625,true);
+}
+Check(cachedEdgePixels.RasterizeCount==1,"Exact integer capsule edge sequence at 1.65625x rasterizes the end strip once");
+var edgeAtLayoutWidth=new CapsuleEdgePixels();
+const double nativeDpi=1.65625;
+var layoutHeight=(float)(89/nativeDpi)*nativeDpi;
+var layoutMatches=true;
+foreach(var dark in new[]{false,true})
+foreach(var pixelWidth in Enumerable.Range(110,55).Concat(Enumerable.Range(200,20)).Concat(Enumerable.Range(420,15)))
+{
+    var width=(float)(pixelWidth/nativeDpi)*nativeDpi;
+    var w=(int)Math.Ceiling(width);
+    var h=(int)Math.Ceiling(layoutHeight);
+    var exact=new byte[w*h*4];
+    var cached=new byte[exact.Length];
+    CapsuleEdgePixels.Rasterize(exact,w,h,width,layoutHeight,nativeDpi,dark);
+    edgeAtLayoutWidth.Draw(cached,width,layoutHeight,nativeDpi,dark);
+    layoutMatches&=exact.AsSpan().SequenceEqual(cached);
+}
+Check(layoutMatches,"Fractional WinUI layout keeps the complete legacy shadow and highlight pixels");
+var warmedFractionalStrips=edgeAtLayoutWidth.RasterizeCount;
+foreach(var pixelWidth in Enumerable.Range(110,55).Concat(Enumerable.Range(200,20)).Concat(Enumerable.Range(420,15)))
+{
+    var width=(float)(pixelWidth/nativeDpi)*nativeDpi;
+    var w=(int)Math.Ceiling(width);
+    var h=(int)Math.Ceiling(layoutHeight);
+    edgeAtLayoutWidth.Draw(new byte[w*h*4],width,layoutHeight,nativeDpi,true);
+}
+Check(edgeAtLayoutWidth.RasterizeCount==warmedFractionalStrips,
+    "A second fractional capsule transition reuses every exact coverage phase");
+var roundedGapInvariant=true;
+for(var i=0;i<=20;i++)
+{
+    var ease=i/20d;
+    int At(int start,int end)=>(int)Math.Round(start+(end-start)*ease,MidpointRounding.AwayFromZero);
+    roundedGapInvariant&=At(1100+137,1000+137)==At(1100,1000)+137&&At(1000+1,1001+1)==At(1000,1001)+1;
+}
+Check(roundedGapInvariant,"MidpointRounding.AwayFromZero preserves translation-invariant edge gaps");
 foreach(var light in new[]{true,false}){
     var values=Enumerable.Range(0,61).Select(i=>GlassDensity.WashOpacity(.35+i*.01,light)).ToArray();
     Check(values[0]==0&&values.All(v=>v>=0&&v<1)&&values.Zip(values.Skip(1)).All(p=>p.First<=p.Second),$"Glass density changes monotonically inside a fixed acrylic material ({light})");

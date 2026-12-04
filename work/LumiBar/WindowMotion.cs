@@ -62,8 +62,9 @@ internal sealed class WindowMotion : IDisposable
             foreach(var s in _states.Values.Where(s=>s.Active))
             {
                 var elapsed=Stopwatch.GetElapsedTime(s.Start).TotalMilliseconds;var t=Math.Clamp(elapsed/(s.Resize?320:220),0,1);var ease=s.Resize?t*t*(3-2*t):1-Math.Pow(1-t,3);s.X=s.FromX+(s.ToX-s.FromX)*ease;s.Y=s.FromY+(s.ToY-s.FromY)*ease;
-                s.CurrentWidth=s.FromWidth+(s.Width-s.FromWidth)*ease;
-                s.CurrentHeight=s.FromHeight+(s.Height-s.FromHeight)*ease;
+                // Capsule artwork and its acrylic mask share a fixed slot extent.
+                s.CurrentWidth=s.Resize?s.FromWidth+(s.Width-s.FromWidth)*ease:s.Width;
+                s.CurrentHeight=s.Resize?s.FromHeight+(s.Height-s.FromHeight)*ease:s.Height;
                 Native.SetWindowPos(s.Handle,0,(int)Math.Round(s.X),(int)Math.Round(s.Y),(int)Math.Round(s.CurrentWidth),(int)Math.Round(s.CurrentHeight),0x10|0x4|0x4000);if(t>=1)s.Active=false;
             }
         }

@@ -16,6 +16,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
         Body.IsHitTestVisible=true;
         Root.PointerEntered+=(_,_)=>{++_request;if(RecoverableFade&&_owner is {} owner&&(!_music||App.Instance.Track!=null))ShowAt(owner);};
         Root.PointerExited+=(_,_)=>LeaveOwner();
+        Root.ActualThemeChanged+=(_,_)=>{if(IsOpen)Render();};
         SurfaceVisibilityChanged+=open=>{if(!open){++_request;++_renderRevision;}};
         var h=WinRT.Interop.WindowNative.GetWindowHandle(this);Native.SetWindowLong(h,-20,(nint)((long)Native.GetWindowLong(h,-20)|0x08000000L));
         if(music)
@@ -86,7 +87,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
     }
     private void ShowAtCore(CapsuleWindow owner)
     {
-        if(_music&&!owner.IsLite){Cancel();return;}
+        if((_music&&!owner.IsLite)||(_music?App.Instance.MusicWindow.IsOpen:App.Instance.WeatherWindow.IsOpen)){Cancel();return;}
         var handle=WinRT.Interop.WindowNative.GetWindowHandle(owner);
         if(!Native.GetWindowRect(handle,out var rect))return;
         var display=Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(owner.AppWindow.Id,Microsoft.UI.Windowing.DisplayAreaFallback.Primary);
@@ -176,7 +177,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
                 var path=Ui.SymbolPath(geometry);
                 path.StrokeThickness=1.6;
                 path.StrokeStartLineCap=path.StrokeEndLineCap=PenLineCap.Round;
-                path.Stroke=Ui.AccentBrush();
+                path.Stroke=AccentTheme.ReadableInk(Root.ActualTheme==ElementTheme.Dark);
                 return new Viewbox{Child=path,Width=13,Height=13,VerticalAlignment=VerticalAlignment.Center};
             }
 
@@ -233,5 +234,3 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
         if(revision==_renderRevision&&App.Instance.Track?.Key==key)target.Source=bitmap;
     }
 }
-
-

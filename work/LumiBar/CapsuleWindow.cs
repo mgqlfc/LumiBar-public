@@ -180,8 +180,8 @@ internal sealed class MusicCapsuleContent:Grid
 }
 internal sealed class CapsuleWindow:SurfaceWindow
 {
-    private readonly WeatherAtmosphere? _weatherLight;private readonly bool _music;private readonly MusicCapsuleContent? _musicContent;private readonly WeatherGlyph _glyph=new(size:26);private readonly TextBlock _temperature=Ui.Text("",15),_rainValue=Ui.Text("",11,.85);private readonly StackPanel _weatherRow=Ui.Row(4),_rainGroup=Ui.Row(2);private readonly Viewbox _weatherArt=new(){Width=24,Height=24};private readonly Border _surface=new(){CornerRadius=new CornerRadius(CapsuleGeometry.Radius),IsHitTestVisible=false};private bool _present,_lite,_pointer;internal bool Fading;internal bool IsLite=>_lite;internal bool WantsHover=>_pointer&&(!_music||_lite&&App.Instance.Track!=null);private HoverPreviewWindow Preview=>_music?App.Instance.MusicHover:App.Instance.WeatherHover;
-    internal CapsuleWindow(bool music):base(music?"LumiBar · 音乐胶囊":"LumiBar · 天气胶囊",true){_music=music;_surface.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);_surface.Height=CapsuleGeometry.Height;_surface.VerticalAlignment=VerticalAlignment.Center;_surface.UseLayoutRounding=false;Root.Children.Insert(0,_surface);Root.Children.Add(new CapsuleEdge());Root.ActualThemeChanged+=(_,_)=>Surface();Surface();Body.PointerEntered+=(_,_)=>{_pointer=true;if(WantsHover)Preview.Request(this);};Body.PointerExited+=(_,_)=>{_pointer=false;Preview.LeaveOwner();};Body.PointerPressed+=(_,_)=>Preview.Cancel();if(music){_musicContent=new();SurfaceVisibilityChanged+=open=>_musicContent.SetActive(open);Body.Children.Add(_musicContent);}else{_weatherLight=new WeatherAtmosphere(LightHost,true);SurfaceVisibilityChanged+=open=>_weatherLight.SetActive(open);var row=_weatherRow;row.HorizontalAlignment=HorizontalAlignment.Center;row.VerticalAlignment=VerticalAlignment.Center;row.Height=28;_temperature.TextWrapping=_rainValue.TextWrapping=TextWrapping.NoWrap;_temperature.Height=20;_temperature.LineHeight=20;_temperature.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_rainValue.Height=16;_rainValue.LineHeight=16;_rainValue.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_weatherArt.Child=_glyph;row.Children.Add(_weatherArt);row.Children.Add(_temperature);_rainGroup.Margin=new Thickness(4,0,0,0);_rainGroup.Children.Add(new WeatherGlyph(61,true,14));_rainGroup.Children.Add(_rainValue);row.Children.Add(_rainGroup);_temperature.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var button=new Button{Content=row,Padding=new Thickness(3,0,3,0),BorderThickness=new Thickness(0),Background=Ui.Brush(Colors.Transparent),CornerRadius=new CornerRadius(CapsuleGeometry.Radius),HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,Height=34,MinHeight=0,HorizontalAlignment=HorizontalAlignment.Stretch};PopupToggle.Bind(button,()=>App.Instance.WeatherWindow,()=>App.Instance.OpenWeather());Body.Children.Add(button);}Refresh();}
+    private readonly WeatherAtmosphere? _weatherLight;private readonly bool _music;private readonly MusicCapsuleContent? _musicContent;private readonly WeatherGlyph _glyph=new(size:26);private readonly TextBlock _temperature=Ui.Text("",15),_rainValue=Ui.Text("",11,.85);private readonly StackPanel _weatherRow=Ui.Row(4),_rainGroup=Ui.Row(2);private readonly Viewbox _weatherArt=new(){Width=24,Height=24};private readonly Border _surface=new(){CornerRadius=new CornerRadius(CapsuleGeometry.Radius),IsHitTestVisible=false};private bool _present,_lite,_pointer;internal bool Fading;internal bool IsLite=>_lite;internal bool WantsHover=>_pointer&&!(_music?App.Instance.MusicWindow.IsOpen:App.Instance.WeatherWindow.IsOpen)&&(!_music||_lite&&App.Instance.Track!=null);private HoverPreviewWindow Preview=>_music?App.Instance.MusicHover:App.Instance.WeatherHover;
+    internal CapsuleWindow(bool music):base(music?"LumiBar · 音乐胶囊":"LumiBar · 天气胶囊",true){_music=music;_surface.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);_surface.Height=CapsuleGeometry.Height;_surface.VerticalAlignment=VerticalAlignment.Center;_surface.UseLayoutRounding=false;Root.Children.Insert(0,_surface);Root.Children.Add(new CapsuleEdge());Root.ActualThemeChanged+=(_,_)=>Surface();Surface();Body.PointerEntered+=(_,_)=>{_pointer=true;if(_music)App.Instance.WeatherHover.Cancel();if(WantsHover)Preview.Request(this);};Body.PointerExited+=(_,_)=>{_pointer=false;Preview.LeaveOwner();};Body.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,_)=>{if(_music?App.Instance.MusicWindow.IsOpen:App.Instance.WeatherWindow.IsOpen)Preview.Cancel();}),true);if(music){_musicContent=new();SurfaceVisibilityChanged+=open=>_musicContent.SetActive(open);Body.Children.Add(_musicContent);}else{_weatherLight=new WeatherAtmosphere(LightHost,true);SurfaceVisibilityChanged+=open=>_weatherLight.SetActive(open);var row=_weatherRow;row.HorizontalAlignment=HorizontalAlignment.Center;row.VerticalAlignment=VerticalAlignment.Center;row.Height=28;_temperature.TextWrapping=_rainValue.TextWrapping=TextWrapping.NoWrap;_temperature.Height=20;_temperature.LineHeight=20;_temperature.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_rainValue.Height=16;_rainValue.LineHeight=16;_rainValue.LineStackingStrategy=LineStackingStrategy.BlockLineHeight;_weatherArt.Child=_glyph;row.Children.Add(_weatherArt);row.Children.Add(_temperature);_rainGroup.Margin=new Thickness(4,0,0,0);_rainGroup.Children.Add(new WeatherGlyph(61,true,14));_rainGroup.Children.Add(_rainValue);row.Children.Add(_rainGroup);_temperature.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;var button=new Button{Content=row,Padding=new Thickness(3,0,3,0),BorderThickness=new Thickness(0),Background=Ui.Brush(Colors.Transparent),CornerRadius=new CornerRadius(CapsuleGeometry.Radius),HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,Height=34,MinHeight=0,HorizontalAlignment=HorizontalAlignment.Stretch};PopupToggle.Bind(button,()=>App.Instance.WeatherWindow,()=>App.Instance.OpenWeather());Body.Children.Add(button);}Refresh();}
     private void Surface()=>_surface.Background=Ui.Brush(Root.ActualTheme==ElementTheme.Light?ColorHelper.FromArgb(55,240,246,255):ColorHelper.FromArgb(30,188,199,224));
     internal void Refresh()
     {
@@ -200,14 +200,26 @@ internal sealed class CapsuleWindow:SurfaceWindow
     internal void SetExtent(double width,double? knownScale=null)
     {
         var scale=knownScale??Native.ReadTaskbar()?.Scale??1;
-        var w=Math.Round((width+CapsuleGeometry.Gutter*2)*scale)/scale;
-        var h=Math.Round(CapsuleGeometry.OuterHeight*scale)/scale;
+        SetPixelExtent((int)Math.Round((width+CapsuleGeometry.Gutter*2)*scale),
+            (int)Math.Round(CapsuleGeometry.OuterHeight*scale),scale);
+    }
+
+    internal void SetPixelExtent(int width,int height,double scale)
+    {
+        var w=width/scale;
+        var h=height/scale;
         if(_extent==(w,h,scale))return;
         var dpiChanged=_extent?.Scale!=scale;
         _extent=(w,h,scale);
         Root.UseLayoutRounding=false;
-        // The live client width follows the HWND, including during a slot resize.
-        if(dpiChanged)Native.RefreshChrome(this);
+        Root.Width=w;
+        Root.Height=h;
+        if(dpiChanged)
+        {
+            (SystemBackdrop as GlassBackdrop)?.RefreshScale();
+            Native.RefreshChrome(this);
+            Native.RoundCapsule(this,width,height);
+        }
     }
     internal double PreferredWeatherWidth(bool? liteMode=null)
     {
@@ -228,13 +240,15 @@ internal sealed class CapsuleWindow:SurfaceWindow
         try{if(visible)_musicContent?.SetActive(true);}
         catch(Exception ex){App.Log("capsule-motion",ex);}
         if(_present==visible)return;
+        var wasFading=Fading;
         _present=visible;
         var revision=++_presentRevision;
         Fading=!visible;
+        if(visible&&wasFading)_musicContent?.Refresh();
         try
         {
             Ui.Fade(Root,visible?1:0,App.Instance.Prefs.Animations);
-            if(!visible)await Task.Delay(320);
+            if(!visible&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled)await Task.Delay(320);
         }
         catch(Exception ex){App.Log("capsule-fade",ex);}
         finally
@@ -248,6 +262,3 @@ internal sealed class CapsuleWindow:SurfaceWindow
         }
     }
 }
-
-
-

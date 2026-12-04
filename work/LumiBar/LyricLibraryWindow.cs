@@ -267,6 +267,11 @@ internal sealed partial class LyricLibraryWindow : Window
         Activated+=(_,e)=>
         {
             _foreground=e.WindowActivationState!=WindowActivationState.Deactivated;
+            if(_foreground)
+            {
+                if(Owner.SettingsWindow.IsOpen)Owner.SettingsWindow.YieldTopmost();
+                if(Owner.MusicWindow.IsOpen)Owner.MusicWindow.YieldTopmost();
+            }
             UpdatePlayback();
             if(_foreground&&_followEnabled)RevealActiveLine();
         };

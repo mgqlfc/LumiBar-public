@@ -76,6 +76,7 @@ internal sealed partial class GlassBackdrop : SystemBackdrop
         var density=_configuration.IsHighContrast?0:GlassDensity.WashOpacity(App.Instance.Prefs.GlassOpacity,light);
         if(Math.Abs(_densityWash.Opacity-density)>1e-8)_densityWash.Opacity=density;
     }
+    internal void RefreshScale(){Refresh();ApplyMask();}
     private void ResizeMask(object sender,SizeChangedEventArgs args){GlassDiagnostics.Size();ApplyMask();}
     internal void Show()
     {

@@ -428,20 +428,80 @@ public partial class App
             var unavailable=await View("no available lyrics",9);
             Record("lyrics loading or empty data keep title and artist visible",
                 Has(unavailable.Text,"title",title)&&Has(unavailable.Text,"artist",artist)&&!unavailable.Dots,unavailable);
-            using var motion=new WindowMotion();
-            var startWidth=(int)Math.Round(258*scale);
-            var endWidth=(int)Math.Round(170*scale);
-            var outerHeight=(int)Math.Round(CapsuleGeometry.OuterHeight*scale);
-            motion.Target(MusicCapsule,280,220,startWidth,outerHeight,false);
-            var widths=new List<int>();
-            motion.Target(MusicCapsule,280+startWidth-endWidth,220,endWidth,outerHeight,true);
-            for(var sample=0;sample<12;sample++)
+            using var motion=new CapsuleMotion();
+            var capsules=new[]{
+                (Window:MusicCapsule,Full:Pixels(258),Lite:Pixels(68)),
+                (Window:WeatherCapsule,Full:Pixels(132),Lite:Pixels(84))};
+            int Pixels(double dip)=>(int)Math.Round(dip*scale);
+            var height=Pixels(CapsuleGeometry.OuterHeight);
+            var outerGap=Pixels(8-CapsuleGeometry.Gutter*2);
+            const int right=790,top=300;
+            void Place(bool lite,bool animate,bool followVertical=false,int topOffset=0)
             {
-                await Task.Delay(24);
-                if(Native.GetWindowRect(handle,out var rect))widths.Add(rect.Width);
+                var started=System.Diagnostics.Stopwatch.GetTimestamp();
+                var weatherWidth=lite?capsules[1].Lite:capsules[1].Full;
+                var anchor=right-weatherWidth-outerGap;
+                foreach(var (window,full,compact) in capsules)
+                {
+                    var width=lite?compact:full;
+                    var end=window==WeatherCapsule?right:anchor;
+                    window.SetLite(lite);
+                    motion.Target(window,new(end-width,top+topOffset,end,top+topOffset+height),scale,animate,followVertical,started);
+                    window.ShowSurface(false,false);
+                }
             }
-            Record("native capsule width interpolates alongside its position",
-                widths.Count>0&&widths[^1]==endWidth&&widths.Any(width=>width> endWidth&&width<startWidth),widths);
+            Native.Rect Bounds(CapsuleWindow capsule)
+            {
+                Native.GetWindowRect(WinRT.Interop.WindowNative.GetWindowHandle(capsule),out var rect);
+                return rect;
+            }
+            bool HasOriginalShape(CapsuleWindow capsule,Native.Rect rect)
+            {
+                const double tolerance=.1;
+                var origin=capsule.LightHost.TransformToVisual(capsule.Root).TransformPoint(new(0,0));
+                return Math.Abs(capsule.Root.ActualWidth*scale-rect.Width)<tolerance&&
+                    Math.Abs(capsule.Root.ActualHeight*scale-rect.Height)<tolerance&&
+                    Math.Abs(capsule.LightHost.ActualHeight-CapsuleGeometry.Height)<tolerance&&
+                    Math.Abs(capsule.LightHost.ActualWidth+CapsuleGeometry.Gutter*2-capsule.Root.ActualWidth)<tolerance&&
+                    Math.Abs(origin.X-CapsuleGeometry.Gutter)<tolerance&&
+                    Math.Abs(origin.Y-(capsule.Root.ActualHeight-CapsuleGeometry.Height)/2)<tolerance;
+            }
+            bool Resting(bool lite)=>capsules.All(c=>
+            {
+                var rect=Bounds(c.Window);
+                return rect.Width==(lite?c.Lite:c.Full)&&HasOriginalShape(c.Window,rect);
+            });
+            Place(false,false);
+            await Task.Delay(120);
+            var fullShape=Resting(false);
+            var frames=new List<(int Music,int Weather,int Gap,bool Aligned,double Time)>();
+            Place(true,true);
+            var phaseClock=System.Diagnostics.Stopwatch.StartNew();
+            while(phaseClock.ElapsedMilliseconds<310)
+            {
+                await Task.Delay(12);
+                var music=Bounds(MusicCapsule);
+                var weather=Bounds(WeatherCapsule);
+                frames.Add((music.Width,weather.Width,weather.Left-music.Right,
+                    HasOriginalShape(MusicCapsule,music)&&HasOriginalShape(WeatherCapsule,weather),phaseClock.Elapsed.TotalMilliseconds));
+            }
+            var liteShape=Resting(true);
+            var intermediate=capsules.All(c=>frames.Select(f=>c.Window==MusicCapsule?f.Music:f.Weather)
+                .Distinct().Count(width=>width>c.Lite&&width<c.Full)>2);
+            var steadyGap=frames.All(f=>Math.Abs(f.Gap-outerGap)<=1);
+            Record("both capsules preserve their original outline and gap on intermediate native frames",
+                fullShape&&liteShape&&intermediate&&steadyGap&&frames.All(f=>f.Aligned),
+                new{fullShape,liteShape,intermediate,steadyGap,frames});
+            Place(false,true);
+            await Task.Delay(85);
+            Place(true,true);
+            await Task.Delay(85);
+            Place(false,true,true,12);
+            await Task.Delay(290);
+            var restarted=Resting(false);
+            var followed=capsules.All(c=>Bounds(c.Window).Top==top+12);
+            Record("both capsules recover the original full shape after reversed targets and an auto-hide vertical move",
+                restarted&&followed,new{restarted,followed});
         }
         catch(Exception ex)
         {

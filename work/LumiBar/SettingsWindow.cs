@@ -299,7 +299,7 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             {
                 host.Children.Add(Ui.Text(string.IsNullOrWhiteSpace(frontend.Version)?frontend.Name:$"{frontend.Name} · {frontend.Version}",15));
                 if(frontend.Error!=null){host.Children.Add(Ui.Text(frontend.Error,12,.7));continue;}
-                var action=new Button{Content=Ui.Text("打开界面"),HorizontalAlignment=HorizontalAlignment.Left};
+                var action=SettingsButton("打开界面");
                 var status=Ui.Text("",12,.8);
                 action.Click+=async(_,_)=>
                 {
@@ -396,8 +396,9 @@ internal sealed partial class SettingsWindow:SurfaceWindow
         var input=new TextBox{Text=_weatherProxyDraft??app.Prefs.WeatherProxyUrl,PlaceholderText="https://服务器/lumibar-weather/"};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input,"天气服务地址");group.Children.Add(input);
         AttachSettingsEscape(input);
-        input.TextChanged+=(_,_)=>_weatherProxyDraft=input.Text==app.Prefs.WeatherProxyUrl?null:input.Text;
-        var status=Ui.Text("连接成功后保存服务地址。",11,.7);
+        string ProxyHint()=>_weatherProxyDraft!=null?"未保存 · 连接成功后将替换当前地址。":"连接成功后保存服务地址。";
+        var status=Ui.Text(ProxyHint(),11,.7);
+        input.TextChanged+=(_,_)=>{_weatherProxyDraft=input.Text==app.Prefs.WeatherProxyUrl?null:input.Text;if(_weatherHealthRequest==null)status.Text=ProxyHint();};
         var apply=SettingsButton("保存并连接");var reset=SettingsButton("恢复默认");
         var page=_pageRevision;
         async Task Connect(string? url)
@@ -435,7 +436,15 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             }
             finally
             {
-                if(Current())input.IsEnabled=apply.IsEnabled=reset.IsEnabled=true;
+                if(page==_pageRevision)
+                {
+                    if(!Current())
+                    {
+                        _weatherHealthInterrupted=true;
+                        status.Text=_weatherProxyDraft!=null?"未保存 · 请重新连接以保存地址。":"连接已中断 · 仍使用原地址。";
+                    }
+                    input.IsEnabled=apply.IsEnabled=reset.IsEnabled=true;
+                }
                 if(ReferenceEquals(_weatherHealthRequest,request))_weatherHealthRequest=null;
             }
         }
@@ -509,12 +518,14 @@ internal sealed partial class SettingsWindow:SurfaceWindow
             suggestionsRequested=true;Suggest(true);
             if(input.IsSuggestionListOpen)e.Handled=true;
         }),true);
+        var currentValue=selected;
         AttachSettingsEscape(input,()=>suggestionsRequested=false);
-        void Apply(string family){if(!CanCommitControl(input,page))return;update(family);input.Text=Display(family);App.Instance.Save();input.IsSuggestionListOpen=false;Feedback("");}
+        void Apply(string family){if(!CanCommitControl(input,page))return;var changed=!string.Equals(currentValue,family,StringComparison.OrdinalIgnoreCase);currentValue=family;input.Text=Display(family);input.IsSuggestionListOpen=false;Feedback("");if(!changed)return;update(family);App.Instance.Save();}
         input.SuggestionChosen+=(_,e)=>{if(e.SelectedItem is InstalledFont font){++attempt;Apply(font.Family);}};
         input.QuerySubmitted+=async(_,e)=>
         {
             if(!CanCommitControl(input,page))return;
+            if(e.ChosenSuggestion is InstalledFont)return;
             var requested=e.QueryText.Trim();
             if(requested.Length==0)return;
             var query=++attempt;
@@ -530,7 +541,7 @@ internal sealed partial class SettingsWindow:SurfaceWindow
         };
         group.Children.Add(input);group.Children.Add(status);
         var reset=SettingsButton($"恢复默认：{defaultName}");
-        reset.Click+=(_,_)=>{++attempt;update(null);input.Text="";input.IsSuggestionListOpen=false;Feedback("");App.Instance.Save();};
+        reset.Click+=(_,_)=>{++attempt;currentValue=null;update(null);input.Text="";input.IsSuggestionListOpen=false;Feedback("");App.Instance.Save();};
         group.Children.Add(reset);_page.Children.Add(group);
     }
     private void ClearFontFocus(object sender,Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)

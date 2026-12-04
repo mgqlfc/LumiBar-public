@@ -153,7 +153,7 @@ internal sealed class MusicWindow:SurfaceWindow
         Item("选择歌词来源…",ChooseLyricSource,track=>track!=null);
         Item("歌词管理",()=>App.Instance.OpenLyricLibrary(true));
         Item("系统音量…",()=>DispatcherQueue.TryEnqueue(()=>ShowSystemVolume(button)));
-        menu.Opened+=(_,_)=>{timingKey=App.Instance.Track?.Key;sync.IsEnabled=timingKey!=null;var offset=App.Instance.CurrentLyricsOffset;sync.Text=offset==0?"本曲歌词同步 · 原始时间":$"本曲歌词同步 · {(offset>0?"提前":"延后")} {Math.Abs(offset):0.##} 秒";};
+        menu.Opening+=(_,_)=>{timingKey=App.Instance.Track?.Key;sync.IsEnabled=timingKey!=null;var offset=App.Instance.CurrentLyricsOffset;sync.Text=offset==0?"本曲歌词同步 · 原始时间":$"本曲歌词同步 · {(offset>0?"提前":"延后")} {Math.Abs(offset):0.##} 秒";};
         Item("从头播放",()=>_=App.Instance.SeekPlayback(0),CanSeek);Item("音乐设置",App.Instance.OpenSettings);menu.Items.Add(new MenuFlyoutSeparator());Item("关闭音乐浮窗",HideSurface);return button;
     }
 
@@ -460,8 +460,3 @@ internal sealed class MusicWindow:SurfaceWindow
         _spectrum.Update(App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,color);
     }
 }
-
-
-
-
-

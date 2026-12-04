@@ -6,4 +6,8 @@
   <ItemGroup><Compile Include="../LumiBar/OnlineLyricCatalog.cs" Link="OnlineLyricCatalog.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../LumiBar/ExternalFrontendCatalog.cs" Link="ExternalFrontendCatalog.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../outputs/Antigravity前端接入包/PluginMenusExample.cs" Link="PluginMenusExample.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="../LumiBar/CapsuleGeometry.cs" Link="CapsuleGeometry.cs" />
+    <Compile Include="../LumiBar/CapsuleEdgePixels.cs" Link="CapsuleEdgePixels.cs" />
+  </ItemGroup>
 </Project>
