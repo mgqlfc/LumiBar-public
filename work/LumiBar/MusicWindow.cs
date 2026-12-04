@@ -36,7 +36,13 @@ internal sealed class MusicWindow:SurfaceWindow
             await CommitSeek(_seek.Value,target);
         };
         foreach(var key in new[]{"SliderTrackValueFill","SliderTrackValueFillPointerOver","SliderTrackValueFillPressed","SliderThumbBackground","SliderThumbBackgroundPointerOver","SliderThumbBackgroundPressed"})_seek.Resources[key]=_progressColor;
-        Root.ActualThemeChanged+=(_,_)=>UpdateProgressColor();
+        Root.ActualThemeChanged+=(_,_)=>
+        {
+            UpdateProgressColor();
+            if(IsOpen&&_active>=-1)
+                ApplyLyricFocus(_active,App.Instance.Lines.Any(line=>double.IsFinite(line.Seconds)),
+                    _visibleCountdown!=null,animate:false);
+        };
         _lyricsHost=new(_scroll);_lyricsHost.SetFontSize(App.Instance.Prefs.LyricsFontSize);LightHost.Children.Add(_atmosphere);Body.Padding=new Thickness(22,14,22,16);Body.RowDefinitions.Add(new(){Height=GridLength.Auto});Body.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});Body.RowDefinitions.Add(new(){Height=GridLength.Auto});
         var header=new Grid{ColumnSpacing=8};header.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});header.ColumnDefinitions.Add(new(){Width=GridLength.Auto});header.ColumnDefinitions.Add(new(){Width=GridLength.Auto});_status.TextWrapping=TextWrapping.NoWrap;_status.TextTrimming=TextTrimming.CharacterEllipsis;_status.Margin=new Thickness(0);_status.FontWeight=Microsoft.UI.Text.FontWeights.Medium;
         _lyricSourceButton=new Button{Content=_status,HorizontalAlignment=HorizontalAlignment.Stretch,
@@ -47,6 +53,7 @@ internal sealed class MusicWindow:SurfaceWindow
         Ui.SoftAccentHover(_lyricSourceButton);Ui.PressFeedback(_lyricSourceButton);header.Children.Add(_lyricSourceButton);
         var timing=Ui.Row(2);_lyricsSlower=TimingButton("歌词慢 0.2 秒",-TimingStep);_lyricsFaster=TimingButton("歌词快 0.2 秒",TimingStep);timing.Children.Add(_lyricsSlower);timing.Children.Add(_lyricsFaster);Grid.SetColumn(timing,1);header.Children.Add(timing);_moreButton=CreateMoreButton();Grid.SetColumn(_moreButton,2);header.Children.Add(_moreButton);Body.Children.Add(header);
         _lyrics.Padding=new Thickness(12,16,8,16);_scroll.Margin=new Thickness(0);_scroll.SizeChanged+=(_,_)=>{_active=-2;UpdatePosition();};_scroll.Content=_lyrics;_scroll.VerticalScrollBarVisibility=ScrollBarVisibility.Hidden;_scroll.HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled;_scroll.HorizontalScrollMode=ScrollMode.Disabled;_scroll.HorizontalContentAlignment=HorizontalAlignment.Stretch;Grid.SetRow(_lyricsHost,1);Body.Children.Add(_lyricsHost);
+        _spectrum.Margin=new Thickness(2,0,2,84);Grid.SetRowSpan(_spectrum,3);Body.Children.Add(_spectrum);
         var footer=Ui.Stack(6);
         _mediaNotice.Visibility=Visibility.Collapsed;
         _mediaNotice.MaxLines=2;
@@ -56,9 +63,7 @@ internal sealed class MusicWindow:SurfaceWindow
         _title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;_title.TextWrapping=TextWrapping.NoWrap;_artist.TextTrimming=TextTrimming.CharacterEllipsis;_artist.TextWrapping=TextWrapping.NoWrap;var names=Ui.Stack(4);_titleMarquee=new(_title);_titleMarquee.SetActive(false);names.Children.Add(_titleMarquee);_artist.Margin=_albumName.Margin=new Thickness(8,0,0,0);names.Children.Add(_artist);_albumName.TextWrapping=TextWrapping.NoWrap;_albumName.TextTrimming=TextTrimming.CharacterEllipsis;names.Children.Add(_albumName);Grid.SetColumn(names,1);bottom.Children.Add(names);
         var controls=Ui.Row(2);_previous=Ui.IconButton("\uE892","上一首",async(_,_)=>await App.Instance.PreviousTrack());_play=Ui.IconButton("\uE768","播放 / 暂停",async(_,_)=>await App.Instance.TogglePlayback());_next=Ui.IconButton("\uE893","下一首",async(_,_)=>await App.Instance.NextTrack());_play.Width=42;_play.Height=42;_play.CornerRadius=new CornerRadius(21);_play.Background=Ui.Brush(ColorHelper.FromArgb(42,192,195,220));controls.Children.Add(_previous);controls.Children.Add(_play);controls.Children.Add(_next);Grid.SetColumn(controls,2);bottom.Children.Add(controls);footer.Children.Add(bottom);
         var progress=new Grid{ColumnSpacing=12};progress.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});progress.ColumnDefinitions.Add(new(){Width=GridLength.Auto});progress.Children.Add(_seek);Grid.SetColumn(_time,1);progress.Children.Add(_time);footer.Children.Add(progress);Grid.SetRow(footer,2);Body.Children.Add(footer);
-        // Keep the subtle spectrum in front of the lyrics, beneath the controls.
-        // Compensate for Body.Padding to retain the spectrum's old root bounds.
-        _spectrum.Margin=new Thickness(2,0,2,84);Grid.SetRowSpan(_spectrum,3);Body.Children.Add(_spectrum);
+        // Paint the spectrum in front of the lyrics and behind the controls.
         Canvas.SetZIndex(_lyricsHost,0);Canvas.SetZIndex(_spectrum,1);Canvas.SetZIndex(header,2);Canvas.SetZIndex(footer,2);
         _seek.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,_)=>BeginSeek()),true);
         _seek.AddHandler(UIElement.PointerReleasedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler(async(_,_)=>await FinishSeek()),true);
@@ -432,13 +437,7 @@ internal sealed class MusicWindow:SurfaceWindow
         if(index!=_active||!ReferenceEquals(cue,priorCue))
         {
             _active=index;_needsCenter=true;
-            for(int i=0;i<_lineViews.Count;i++)
-            {
-                // Layout decides how many lines fit. Never collapse the surrounding
-                // lyrics: small fonts and short lines can use the entire viewport.
-                _lineViews[i].Opacity=1;var opacity=!timed?.82:i==index&&cue==null?1:_allLyrics?.78:Math.Abs(i-Math.Max(0,index))<=2?.78:.42;Ui.Fade(_lineViews[i],opacity,a.Prefs.Animations,.52);
-                _lineViews[i].Visibility=Visibility.Visible;
-            }
+            ApplyLyricFocus(index,timed,cue!=null,a.Prefs.Animations);
         }
         FrameworkElement? focus=cue;
         if(focus==null&&index>=0&&index<_lineViews.Count)focus=_lineViews[index];
@@ -450,13 +449,42 @@ internal sealed class MusicWindow:SurfaceWindow
             if(_lyricsHost.ScrollTo(target,a.Prefs.Animations&&smoothFollow)||Math.Abs(_scroll.VerticalOffset-target)<1)_needsCenter=false;
         }
     }
-    internal void UpdateSpectrum()
+    private void ApplyLyricFocus(int index,bool timed,bool countdown,bool animate)
+    {
+        var light=Root.ActualTheme==ElementTheme.Light;
+        for(var i=0;i<_lineViews.Count;i++)
+        {
+            var row=_lineViews[i];
+            double opacity;
+            if(!timed)opacity=.82;
+            else if(i==index&&!countdown)opacity=1;
+            else if(_allLyrics)opacity=.78;
+            else
+            {
+                var distance=Math.Min(3,Math.Abs(i-Math.Max(0,index)));
+                opacity=(light?.66:.74)-.04*distance;
+            }
+            row.Opacity=1;
+            Ui.Fade(row,opacity,animate,.52);
+            row.Visibility=Visibility.Visible;
+        }
+    }
+
+    internal void UpdateSpectrum(float[]? levels=null)
     {
         if(!IsOpen||!App.Instance.Prefs.Spectrum)return;
         var dark=Root.ActualTheme==ElementTheme.Dark;
         var sample=App.Instance.Track?.Accent??Ui.Teal;
         var (r,g,b)=AlbumLightColor.Soften(sample.R,sample.G,sample.B,!dark,App.Instance.Prefs.CoverSaturation);
+        var opacity=dark?.22:.34;
+        if(_spectrum.Opacity!=opacity)_spectrum.Opacity=opacity;
+        if(!dark)
+        {
+            // Pastel album colors need a little more ink against light glass.
+            static byte Ink(byte channel)=>(byte)Math.Round(channel*.89);
+            (r,g,b)=(Ink(r),Ink(g),Ink(b));
+        }
         var color=ColorHelper.FromArgb(255,r,g,b);
-        _spectrum.Update(App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,color);
+        _spectrum.Update(levels??App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,color);
     }
 }

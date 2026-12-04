@@ -36,6 +36,10 @@ public partial class App
         var firstText=string.Concat(firstWords.Select(word=>word.Text));
         var lines=new List<LyricLine>
         {
+            new(0,$"{title} - {artist}"),
+            new(.5,$"歌名：{title}"),
+            new(1.2,"作曲：LumiBar Ensemble"),
+            new(3.5,"Composed by: The Silver Lake Orchestra"),
             new(7,firstText,firstWords,13,translation),
             new(23,interludeOriginal,VocalEnd:27),
             new(31,following,Translation:"星光守在最古老的桥上")
@@ -97,7 +101,6 @@ public partial class App
                     var position=clock.Elapsed.TotalSeconds%36;
                     Track=track with{Position=position};
                     MusicCapsule.UpdateLyrics();
-                    if(MusicWindow.IsOpen)MusicWindow.UpdatePosition();
                     if(MusicWindow.IsOpen)MusicWindow.UpdatePosition();
                     PlaySpectrum();
                     await Task.Delay(33);
@@ -177,16 +180,76 @@ public partial class App
                 texts.Any(item=>item.Tag=="capsule-"+tag&&value.StartsWith(item.Text,StringComparison.Ordinal));
             static string? Ink(InspectionText[] texts,string tag)=>texts.FirstOrDefault(t=>t.Tag=="capsule-"+tag)?.Ink;
             static double Sweep(InspectionText[] texts)=>texts.FirstOrDefault(t=>t.Tag=="capsule-original")?.HighlightedWidth??0;
-            var intro=await View("intro",2);
-            Record("intro shows the upcoming lyric and its translation with three dots",
-                intro.Dots&&Begins(intro.Text,"original",firstText)&&Begins(intro.Text,"secondary",translation)&&
-                intro.DotsLeft<intro.Text.First(t=>t.Tag=="capsule-original").Left,intro);
-            var introLater=await WaitInCountdown("late intro",2,5.4);
-            Record("both overflowing lyrics stay at the start in the intro while the fixed dots advance",
-                introLater.Dots&&intro.DotsLeft==introLater.DotsLeft&&introLater.DotFill>intro.DotFill&&
-                PagesFit(intro.Text)&&PagesFit(introLater.Text)&&
-                LyricTexts(intro.Text).SequenceEqual(LyricTexts(introLater.Text)),
+            Lines=[];
+            var waitingForLyrics=await View("prelude while the lyric file loads",2);
+            Lines=lines;
+            var intro=await View("intro with title, artist, and credits in the lyric file",2);
+            var introLater=await WaitInCountdown("late intro",2,6.95);
+            static double TitleSweep(InspectionText[] rows)=>rows.FirstOrDefault(t=>t.Tag=="capsule-title")?.HighlightedWidth??0;
+            Record("loading lyrics keeps the original metadata rows in place during the intro",
+                IsMetadata(waitingForLyrics.Text)&&IsMetadata(intro.Text)&&!intro.Dots&&
+                TitleSweep(waitingForLyrics.Text)==0&&TitleSweep(intro.Text)>0&&
+                Row(waitingForLyrics.Text,"title").Top==Row(intro.Text,"title").Top&&
+                Row(waitingForLyrics.Text,"artist").Left==Row(intro.Text,"artist").Left,
+                new{waitingForLyrics,intro});
+            Record("composer and song headers never replace the title and only its karaoke color advances",
+                IsMetadata(introLater.Text)&&!introLater.Dots&&TitleSweep(introLater.Text)>TitleSweep(intro.Text)&&
+                TitleSweep(introLater.Text)>=Row(introLater.Text,"title").GlyphWidth*.95&&
+                Ink(intro.Text,"title")!=Row(intro.Text,"title").SungInk&&
+                Row(intro.Text,"artist").HighlightedWidth==0&&Row(introLater.Text,"artist").HighlightedWidth==0,
                 new{intro,introLater});
+
+            var firstVocal=await View("exact first sung word start",7);
+            Record("the first actual lyric replaces the nearly complete title at its timestamp",
+                !firstVocal.Dots&&Begins(firstVocal.Text,"original",firstText)&&
+                Begins(firstVocal.Text,"secondary",translation)&&!Has(firstVocal.Text,"title",title),firstVocal);
+            var rewind=await View("rewind into intro",2.5);
+            var pauseIntro=await View("paused during intro",2.5,playing:false);
+            var liteIntro=await View("Lite during intro",2.5,lite:true);
+            Record("seeking backwards restores the sweep and pause or Lite clears it",
+                IsMetadata(rewind.Text)&&!rewind.Dots&&TitleSweep(rewind.Text)>0&&
+                IsMetadata(pauseIntro.Text)&&TitleSweep(pauseIntro.Text)==0&&!pauseIntro.Dots&&
+                !liteIntro.Dots&&liteIntro.Text.Length==0,new{rewind,pauseIntro,liteIntro});
+
+            var originalTrack=track;
+            const string longTitle="A very long opening title with 灯光穿过夜色 and several more words at the other end";
+            track=track with{Title=longTitle};
+            Lines=[];
+            var unpaintedTitle=await View("overflowing title before lyrics are found",.6);
+            await Task.Delay(2250);
+            Lines=lines.Skip(4).ToList();
+            MusicCapsule.UpdateLyrics();
+            await Task.Delay(40);
+            var paintedTitle=Snapshot("late lyrics take over an already moving title without a blank or reset");
+            Record("late-arriving lyrics keep the moving title visible and ease into karaoke",
+                Has(unpaintedTitle.Text,"title",longTitle)&&Has(paintedTitle.Text,"title",longTitle)&&
+                TitleSweep(paintedTitle.Text)>0&&!paintedTitle.Dots&&
+                (!Prefs.Animations||!Ui.SystemAnimationsEnabled||
+                    Row(unpaintedTitle.Text,"title").AutoScroll&&Row(paintedTitle.Text,"title").Follow>.05),
+                new{unpaintedTitle,paintedTitle});
+            var longTitleStart=await View("long intro title as the sweep starts",.6);
+            var longTitleEnd=await WaitInCountdown("long intro title follows the color fill",.6,6.5);
+            var earlyTitle=Row(longTitleStart.Text,"title");
+            var lateTitle=Row(longTitleEnd.Text,"title");
+            Record("an overflowing title is continuous and follows the sung color toward the end",
+                !longTitleStart.Dots&&!longTitleEnd.Dots&&earlyTitle.Text==longTitle&&lateTitle.Text==longTitle&&
+                lateTitle.GlyphWidth>lateTitle.ViewportWidth&&TitleSweep(longTitleEnd.Text)>TitleSweep(longTitleStart.Text)&&
+                (!Prefs.Animations||!Ui.SystemAnimationsEnabled||lateTitle.Follow>earlyTitle.Follow+5),
+                new{longTitleStart,longTitleEnd});
+            track=originalTrack;
+            Lines=
+            [
+                new(0,"作曲：测试"),
+                new(2,"Now we sing",[new(2,4,"Now we sing")]),
+                new(6,"Next")
+            ];
+            var shortIntro=await View("two second intro",1);
+            var shortFirstVocal=await View("two second intro at the first word",2);
+            Record("a two second prelude keeps the regular title before switching directly to the first vocal",
+                IsMetadata(shortIntro.Text)&&TitleSweep(shortIntro.Text)==0&&!shortIntro.Dots&&
+                Has(shortFirstVocal.Text,"original","Now we sing")&&!shortFirstVocal.Dots,
+                new{shortIntro,shortFirstVocal});
+            Lines=lines;
 
             var singing=await View("singing",7.8);
             Record("the two rows use the music capsule typography and separate cover colors",
@@ -212,13 +275,21 @@ public partial class App
             var nextOriginal=await View("next original clause, same translation",9.6);
             Record("an original segment switch keeps the translation in place",
                 Has(nextOriginal.Text,"original",firstWords[1].Text)&&
-                Has(nextOriginal.Text,"secondary",translationFirst)&&Has(singing.Text,"secondary",translationFirst)&&
+                Has(nextOriginal.Text,"secondary",translation)&&Has(singing.Text,"secondary",translation)&&
                 Math.Abs((Row(nextOriginal.Text,"secondary").Top??100)-(Row(singing.Text,"secondary").Top??-100))<.5,
                 new{singing,nextOriginal});
-            Record("a long translation advances within its own row as the lyric progresses",
-                Has(lateSinging.Text,"secondary",translationSecond)&&
-                Math.Abs((Row(lateSinging.Text,"secondary").Top??100)-(Row(singing.Text,"secondary").Top??-100))<.5&&
-                PagesFit(lateSinging.Text),lateSinging);
+            var translationEnd=await View("last translated word just before the interlude starts",12.999);
+            var initialTranslation=Row(singing.Text,"secondary");
+            var lateTranslation=Row(lateSinging.Text,"secondary");
+            var endTranslation=Row(translationEnd.Text,"secondary");
+            Record("a long one-to-one translation stays in place vertically and reaches its right edge at the final word",
+                initialTranslation.Text==translation&&lateTranslation.Text==translation&&endTranslation.Text==translation&&
+                lateTranslation.GlyphWidth>lateTranslation.ViewportWidth&&
+                Math.Abs((lateTranslation.Top??100)-(initialTranslation.Top??-100))<.5&&
+                !lateTranslation.AutoScroll&&
+                (!Prefs.Animations||!Ui.SystemAnimationsEnabled||initialTranslation.Progress<.2&&
+                    lateTranslation.Progress is >.90 and <.99&&endTranslation.Progress>=.999),
+                new{initialTranslation,lateTranslation,endTranslation});
             Record("dark mode sung overlay is brighter than the previous cover blend",
                 SungBrightness(singing.Text) is {} darkSung&&darkSung>Luma(245,220,225)+8,singing);
 
@@ -236,6 +307,38 @@ public partial class App
             Record("the following row uses the waiting lyric color",
                 !next.Dots&&Begins(next.Text,"original",interludeOriginal)&&
                 Ink(next.Text,"secondary") is {} waitingInk&&waitingInk==Ink(singing.Text,"original"),next);
+            Lines=
+            [
+                new(4,"First sung line",Words:[new(4,7,"First sung line")],VocalEnd:7,Translation:translation,TranslationSource:"fixture"),
+                new(7,"Second sung line",Words:[new(7,12,"Second sung line")],VocalEnd:12,Translation:translation,TranslationSource:"fixture"),
+                new(14,"Short translated line",VocalEnd:18,Translation:"短译文")
+            ];
+            var beforeSecond=await View("shared translation during its first original",6.8);
+            TextBlock SharedTranslation()=>VisibleTree(MusicCapsule.Body).OfType<TextBlock>()
+                .Single(text=>Equals(text.Tag,"capsule-secondary")&&text.Text==translation);
+            var sharedRow=SharedTranslation();
+            Track=track with{Position=7.2};
+            MusicCapsule.UpdateLyrics();
+            await Task.Delay(30);
+            var sameTranslationRow=ReferenceEquals(sharedRow,SharedTranslation());
+            var afterSecond=Snapshot("same translation surface while the second original appears");
+            var beforeLastWord=await View("shared translation before the last word ends",11.75);
+            var sharedEnd=await View("shared translation at the last word end",12);
+            var shortEarly=await View("short translation early",14.25);
+            var shortLate=await View("short translation late",17.75);
+            Record("a shared translation keeps the same visible row and continues across both originals",
+                sameTranslationRow&&Has(beforeSecond.Text,"original","First sung line")&&
+                Has(afterSecond.Text,"original","Second sung line")&&Has(afterSecond.Text,"secondary",translation)&&
+                (!Prefs.Animations||!Ui.SystemAnimationsEnabled||
+                    Row(afterSecond.Text,"secondary").Progress>Row(beforeSecond.Text,"secondary").Progress&&
+                    Row(beforeLastWord.Text,"secondary").Progress is >.94 and <.99&&
+                    Row(sharedEnd.Text,"secondary").Progress>=.999),
+                new{beforeSecond,afterSecond,beforeLastWord,sharedEnd,sameTranslationRow});
+            Record("a translation that fits the capsule never slides",
+                Has(shortEarly.Text,"secondary","短译文")&&Has(shortLate.Text,"secondary","短译文")&&
+                Row(shortEarly.Text,"secondary") is {Progress:0,AutoScroll:false}&&
+                Row(shortLate.Text,"secondary") is {Progress:0,AutoScroll:false},new{shortEarly,shortLate});
+            Lines=lines;
             var seekBack=await View("backward seek",7.4);
             Record("seeking backward returns to the earlier translated lyric",
                 !seekBack.Dots&&Begins(seekBack.Text,"original",firstText)&&Begins(seekBack.Text,"secondary",translation),seekBack);
@@ -248,7 +351,8 @@ public partial class App
             Record("dark spectrum uses the same tone when playback pauses",
                 pausedSpectrum is >.27 and <.29,new{pausedSpectrum});
             Record("long lyrics fit their viewport while metadata retains its normal marquee",
-                PagesFit(singing.Text)&&paused.Text.Any(t=>t.Tag=="capsule-artist"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth),
+                Row(singing.Text,"original").GlyphWidth<=Row(singing.Text,"original").ViewportWidth+.5&&
+                paused.Text.Any(t=>t.Tag=="capsule-artist"&&t.ViewportWidth>0&&t.GlyphWidth>t.ViewportWidth),
                 new{singing=singing.Text,paused=paused.Text});
             var lite=await View("lite",24,lite:true);
             Record("Lite hides lyric labels, countdown and spectrum",
@@ -292,6 +396,69 @@ public partial class App
 
             bool IsMetadata(InspectionText[] rows)=>Has(rows,"title",title)&&Has(rows,"artist",artist)&&
                 !rows.Any(t=>t.Tag is "capsule-original" or "capsule-secondary");
+
+            var focusRows=Enumerable.Range(0,7).Select(i=>
+            {
+                double start=i*6;
+                var text=$"Test line {i+1}";
+                return new LyricLine(start,text,[new(start,start+5,text)],start+5,Translation:$"测试译文 {i+1}");
+            }).ToList();
+            Lines=focusRows;
+            Track=track with{Position=18.5};
+            var userMotion=Prefs.Animations;
+            Prefs.Animations=false;
+            MusicWindow.RenderTrack(Track);
+            OpenMusic();
+            await Task.Delay(150);
+            var rowField=typeof(MusicWindow).GetField("_lineViews",BindingFlags.Instance|BindingFlags.NonPublic)
+                ??throw new InvalidOperationException("Music flyout lyric rows unavailable");
+            double[] RowOpacities()=>((List<FrameworkElement>)rowField.GetValue(MusicWindow)!)
+                .Select(row=>(double)ElementCompositionPreview.GetElementVisual(row).Opacity).ToArray();
+            MusicWindow.UpdatePosition();
+            var darkFocus=RowOpacities();
+            var flyoutSpectrum=VisibleTree(MusicWindow.Body).OfType<SpectrumBackdrop>().Single();
+            MusicWindow.UpdateSpectrum(peaks);
+            var darkSpectrumOpacity=flyoutSpectrum.Opacity;
+            Prefs.Theme="Light";
+            ApplyTheme(true);
+            await Task.Delay(150);
+            var lightFocus=RowOpacities();
+            MusicWindow.UpdateSpectrum(peaks);
+            var lightSpectrumOpacity=flyoutSpectrum.Opacity;
+            bool Near(double a,double b)=>Math.Abs(a-b)<.004;
+            Record("expanded karaoke separates the sung row from its neighbors with a gentle falloff in both themes",
+                darkFocus.Length==7&&lightFocus.Length==7&&Near(darkFocus[3],1)&&Near(lightFocus[3],1)&&
+                Near(darkFocus[2],.70)&&Near(lightFocus[2],.62)&&
+                Near(lightFocus[2],lightFocus[4])&&Near(lightFocus[1],lightFocus[5])&&
+                Near(lightFocus[0],.54)&&Near(lightFocus[6],lightFocus[0])&&Near(darkFocus[0],.62),
+                new{darkFocus,lightFocus});
+            var host=VisibleTree(MusicWindow.Root).OfType<FadingLyricsHost>().Single();
+            var mask=typeof(FadingLyricsHost).GetField("_mask",BindingFlags.Instance|BindingFlags.NonPublic)
+                ?.GetValue(host) as CompositionLinearGradientBrush
+                ??throw new InvalidOperationException("Music flyout lyric mask unavailable");
+            var fade=mask.ColorStops.Select(stop=>new{stop.Offset,stop.Color.A}).ToArray();
+            Record("only the top and bottom masks soften further while the clear center keeps its strength",
+                fade.Length==14&&fade[0].A==0&&fade[^1].A==0&&fade[1].A==122&&fade[^2].A==122&&
+                fade[2].A==153&&fade[^3].A==153&&fade[5].A==244&&fade[8].A==244&&
+                fade[6].A==255&&fade[7].A==255&&fade[1].Offset*host.ActualHeight<=7.1&&
+                (1-fade[^2].Offset)*host.ActualHeight<=7.1&&
+                fade.Zip(fade.Skip(1),(a,b)=>a.Offset<=b.Offset).All(ordered=>ordered),
+                new{host.ActualHeight,fade});
+            var layers=MusicWindow.Body.Children.ToList();
+            var hasFlyoutBars=ElementCompositionPreview.GetElementChildVisual(flyoutSpectrum) is ShapeVisual flyoutBars&&
+                flyoutBars.Shapes.OfType<CompositionSpriteShape>().Any(bar=>
+                    bar.Geometry is CompositionRoundedRectangleGeometry shape&&shape.Size.Y>0);
+            Record("the stronger light theme spectrum paints over lyrics but stays behind the playback controls",
+                Near(darkSpectrumOpacity,.22)&&Near(lightSpectrumOpacity,.34)&&hasFlyoutBars&&!flyoutSpectrum.IsHitTestVisible&&
+                layers.IndexOf(flyoutSpectrum)==layers.IndexOf(host)+1&&
+                Canvas.GetZIndex(flyoutSpectrum)>Canvas.GetZIndex(host)&&layers.IndexOf(flyoutSpectrum)<layers.Count-1,
+                new{darkSpectrumOpacity,lightSpectrumOpacity,hasFlyoutBars});
+            MusicWindow.HideImmediately();
+            Lines=lines;
+            Track=track;
+            Prefs.Theme="Dark";
+            Prefs.Animations=userMotion;
+            ApplyTheme(true);
 
             var normalPalette=track;
             track=track with{Accent=Color.FromArgb(255,0,0,176),SecondaryAccent=Color.FromArgb(255,176,0,0)};

@@ -9,6 +9,10 @@ namespace LumiBar;
 // The original ScrollViewer still owns layout, accessibility and wheel/touch input.
 internal sealed class FadingLyricsHost:Grid
 {
+    private const int FadeSamples=6;
+    private const double FadeEdgeOpacity=.60;
+    private const double EdgeSoftening=.12;
+    private const double FadeEdgeWidth=7;
     private readonly ScrollViewer _scroll;
     private CompositionVisualSurface? _surface;
     private SpriteVisual? _output;
@@ -33,8 +37,17 @@ internal sealed class FadingLyricsHost:Grid
     internal void SetFocusSpan(double top,double height){_focusTop=top;_focusHeight=height;UpdateFadeMask();}
     private void UpdateFadeMask()
     {
-        if(_mask==null)return;var stops=LyricFade.ForFocus(ActualHeight,_focusTop,_focusHeight);
-        for(var i=0;i<6;i++){var t=i/5d;_mask.ColorStops[i].Offset=(float)(stops.UpperClear*t);_mask.ColorStops[6+i].Offset=(float)(stops.LowerClear+(1-stops.LowerClear)*t);}
+        if(_mask==null||ActualHeight<=0)return;
+        var stops=LyricFade.ForFocus(ActualHeight,_focusTop,_focusHeight);
+        var edge=FadeEdgeWidth/ActualHeight;
+        var upperEdge=Math.Min(edge,stops.UpperClear/3);
+        var lowerEdge=1-Math.Min(edge,(1-stops.LowerClear)/3);
+        for(var i=0;i<FadeSamples;i++)
+        {
+            var t=i/(FadeSamples-1d);
+            _mask.ColorStops[1+i].Offset=(float)(upperEdge+(stops.UpperClear-upperEdge)*t);
+            _mask.ColorStops[1+FadeSamples+i].Offset=(float)(stops.LowerClear+(lowerEdge-stops.LowerClear)*t);
+        }
     }
     private double DisplayOffset(){var t=_duration<=0?1:Math.Clamp((Environment.TickCount64-_started)/_duration,0,1);return _from+(_to-_from)*(t*t*(3-2*t));}
     internal bool ScrollTo(double target,bool animate)
@@ -69,8 +82,14 @@ internal sealed class FadingLyricsHost:Grid
             var brush=_brush=c.CreateSurfaceBrush(_surface);brush.Stretch=CompositionStretch.None;
             brush.HorizontalAlignmentRatio=brush.VerticalAlignmentRatio=0;
             var mask=_mask=c.CreateLinearGradientBrush();mask.StartPoint=new(0,0);mask.EndPoint=new(0,1);
-            for(var i=0;i<6;i++){var t=i/5d;var alpha=(byte)Math.Round(255*t*t*(3-2*t));mask.ColorStops.Add(c.CreateColorGradientStop((float)(.26*t),ColorHelper.FromArgb(alpha,255,255,255)));}
-            for(var i=0;i<6;i++){var t=i/5d;var alpha=(byte)Math.Round(255*(1-t*t*(3-2*t)));mask.ColorStops.Add(c.CreateColorGradientStop((float)(.59+.41*t),ColorHelper.FromArgb(alpha,255,255,255)));}
+            // Reserve full transparency for the last few pixels where glyphs
+            // can cross the clipping edge. Keep the rest of the line readable.
+            mask.ColorStops.Add(c.CreateColorGradientStop(0,ColorHelper.FromArgb(0,255,255,255)));
+            for(var i=0;i<FadeSamples;i++)
+                mask.ColorStops.Add(c.CreateColorGradientStop(0,FadeColor(i/(FadeSamples-1d))));
+            for(var i=0;i<FadeSamples;i++)
+                mask.ColorStops.Add(c.CreateColorGradientStop(1,FadeColor(1-i/(FadeSamples-1d))));
+            mask.ColorStops.Add(c.CreateColorGradientStop(1,ColorHelper.FromArgb(0,255,255,255)));
             var masked=c.CreateMaskBrush();masked.Source=brush;masked.Mask=mask;
             _output=c.CreateSpriteVisual();_output.Brush=masked;
             ElementCompositionPreview.SetElementChildVisual(this,_output);
@@ -86,6 +105,12 @@ internal sealed class FadingLyricsHost:Grid
         _output.Size=size;
         UpdateFadeMask();
     }
+
+    private static Windows.UI.Color FadeColor(double t)
+    {
+        // Reduce contrast most at the edge without dimming the clear center.
+        var edgeDistance=Math.Max(0,1-2*t);
+        var opacity=FadeEdgeOpacity+(1-FadeEdgeOpacity)*t*t*(3-2*t)-EdgeSoftening*edgeDistance*edgeDistance;
+        return ColorHelper.FromArgb((byte)Math.Round(255*opacity),255,255,255);
+    }
 }
-
-

@@ -175,7 +175,7 @@ internal static class LibraryPortRegression
         ]);
         check(timeline.Read(2,0,45) is {Original:"Hello 🌙 tomorrow",Secondary:"你好 明天",IsTranslation:true,
                 Countdown:.5,IsIntro:true,Sweep:{Start:0,End:0,Fraction:0}},
-            "Capsule intro previews original and translation without revealing any sung glyph");
+            "Capsule intro reports song-title sweep progress and preserves the upcoming lyric data");
         check(timeline.Read(5.5,0,45) is {Original:"Hello 🌙 tomorrow",Sweep:{Start:6,End:8,Fraction:.5}}&&
             timeline.Read(4.25,0,45) is {Sweep:{Start:0,End:5,Fraction:.25}},
             "Capsule word sweep tracks UTF-16 ranges and follows a backward seek");
@@ -189,6 +189,131 @@ internal static class LibraryPortRegression
             "Unsynced lyrics leave the capsule metadata visible");
         check(timeline.Read(5.5,0,45) is {LineProgress:.5}&&timeline.Read(9,0,45) is {LineProgress:0},
             "Capsule segments use vocal duration and stay on their first phrase in gaps");
+        var headerTimeline=new CapsuleLyricTimeline(
+        [
+            new(0,"[ti:月光 - 现场版]\n作曲人：任青"),
+            new(.15,"月光 - 现场版 — 任青"),
+            new(.25,"月光 - 现场版"),
+            new(.3,"任青"),
+            new(.4,"夜航"),
+            new(.5,"Words and music by 任青"),
+            new(.75,"你说：我们回家"),
+            new(5,"再唱一遍")
+        ],"月光 - 现场版","任青","夜航");
+        check(headerTimeline.Read(.375,0,45) is {IsIntro:true,Countdown:null,Original:"你说：我们回家"}&&
+            headerTimeline.Read(.75,0,45) is {IsIntro:false,Countdown:null,Original:"你说：我们回家",Secondary:"再唱一遍"},
+            "Short capsule intro skips named credits, embedded LRC tags, and corroborated title, artist and album");
+        var groupedTimeline=new CapsuleLyricTimeline(
+            Lrc.Parse("[00:00.20]作曲人：任青\n[00:00.20]你说：我们回家\n[00:02.20]再唱一遍"),
+            "月光","任青");
+        check(groupedTimeline.Read(.1,0,45) is {IsIntro:true,Countdown:null,Original:"你说：我们回家"}&&
+            groupedTimeline.Read(.2,0,45) is {IsIntro:false,Original:"你说：我们回家"},
+            "Same-timestamp LRC headers do not remove the vocal text joined to their row");
+        var realTitle=new CapsuleLyricTimeline([
+            new(0,"作曲人：任青"),new(.8,"月光"),new(5,"第二行")
+        ],"月光","任青");
+        check(realTitle.Read(.4,0,45) is {IsIntro:true,Countdown:null,Original:"月光"}&&
+            realTitle.Read(.8,0,45) is {IsIntro:false,Original:"月光"},
+            "A first vocal that happens to be the song title survives an earlier composer credit");
+        var titleWithWords=new CapsuleLyricTimeline([
+            new(0,"月光",[new(.6,.9,"月光")]),new(.7,"作曲人：任青"),new(4,"第二行")
+        ],"月光","任青");
+        check(titleWithWords.Read(.3,0,45) is {IsIntro:true,Countdown:null,Original:"月光"}&&
+            titleWithWords.Read(.6,0,45) is {IsIntro:false,Original:"月光",Sweep:{Start:0,End:2,Fraction:0}},
+            "Word timing protects a sung title next to a metadata line and starts at the first word");
+        var shiftedVocal=new CapsuleLyricTimeline([
+            new(3,"Opening",[new(double.NaN,double.NaN,""),new(4,5,"Opening")]),new(9,"After")
+        ]);
+        check(shiftedVocal.Read(1.5,1,45) is {IsIntro:true,Countdown:.5}&&
+            shiftedVocal.Read(3,1,45) is {IsIntro:false,Original:"Opening",Sweep:{Fraction:0}}&&
+            shiftedVocal.Read(2.5,-1,45) is {IsIntro:true,Countdown:.5},
+            "Intro follows the first valid word and the per-track offset in both directions");
+        check(shiftedVocal.Read(-1,1,45) is {IsIntro:true,Countdown:0}&&
+            shiftedVocal.Read(1,0,4)==null&&shiftedVocal.Read(double.NaN,0,45)==null&&
+            new CapsuleLyricTimeline([new(0,"Song: 月光"),new(1,"作曲人：任青")],"月光","任青").Read(.5,0,45)==null,
+            "Invalid, unreachable or credits-only timelines do not expose a false capsule countdown");
+        var labelWithVowels=new CapsuleLyricTimeline([
+            new(0,"Composer: Somebody",[new(0,.2,"Composer: Somebody")]),
+            new(2,"Artist: We sing",[new(2,2.5,"Artist: We sing")]),new(8,"Outro")
+        ]);
+        check(labelWithVowels.Read(1,0,20) is {IsIntro:true,Countdown:null,Original:"Artist: We sing"}&&
+            labelWithVowels.Read(2,0,20) is {IsIntro:false,Original:"Artist: We sing"},
+            "Explicit credits are removed even with provider word timing, but ambiguous labels with vocal evidence survive");
+        check(labelWithVowels.Read(1,-.1,20) is {IsIntro:true,Countdown:>0}&&
+            labelWithVowels.Read(1,.1,20) is {IsIntro:true,Countdown:null}&&
+            labelWithVowels.Read(1.9,.1,20) is {IsIntro:false,Countdown:null,Original:"Artist: We sing"},
+            "A title countdown requires more than two seconds after applying the song offset");
+        var fractionalStart=new CapsuleLyricTimeline([new(4.001,"Opening")]);
+        check(fractionalStart.Read(1,2.001,20) is {IsIntro:true,Countdown:null}&&
+            fractionalStart.Read(1,2,20) is {IsIntro:true,Countdown:>0},
+            "Floating point subtraction does not sweep at exactly two seconds");
+        var strayWord=new CapsuleLyricTimeline([new(4,"Opening",[new(0,1,"Opening")]),new(7,"After")]);
+        check(strayWord.Read(2,0,12) is {IsIntro:true,Countdown:.5}&&strayWord.Read(4,0,12) is {IsIntro:false},
+            "A stray zero-time word does not prematurely replace the song-title countdown");
+        var englishVocal=new CapsuleLyricTimeline([
+            new(0,"Composer: Ellis"),new(8,"Written by a broken mind"),new(15,"A new page")
+        ]);
+        check(englishVocal.Read(4,0,23) is {IsIntro:true,Countdown:.5,Original:"Written by a broken mind"}&&
+            new CapsuleLyricTimeline([new(0,"Music by the river"),new(5,"A new page")]).Read(0,0,20)
+                is {IsIntro:false,Original:"Music by the river"},
+            "An unlabelled English phrase with no nearby credits stays a possible first vocal even at zero");
+        var contextualByline=new CapsuleLyricTimeline([
+            new(.4,"Composed by Jules"),new(.5,"作词：任青"),new(6,"At the first light")
+        ]);
+        check(contextualByline.Read(3,0,20) is {IsIntro:true,Countdown:.5,Original:"At the first light"},
+            "An unlabelled byline adjacent to an explicit credit is treated as header text");
+        var oneTranslation=new CapsuleLyricTimeline([
+            new(1,"First words",[new(2,3,"First"),new(3,6," words")],Translation:"一条完整的译文",ParagraphEnd:9),
+            new(12,"Next")
+        ]);
+        check(oneTranslation.Read(1.5,0,20) is {IsIntro:true,Countdown:null,TranslationGroup:0,TranslationProgress:0}&&
+            oneTranslation.Read(4,0,20) is {TranslationGroup:0,TranslationProgress:.5}&&
+            oneTranslation.Read(6,0,20) is {TranslationGroup:0,TranslationProgress:1}&&
+            oneTranslation.Read(11,0,20) is {TranslationGroup:0,TranslationProgress:1},
+            "One translated row travels from its first word to its last word and stays at the end");
+        var mergedTranslation=new CapsuleLyricTimeline([
+            new(4,"First half. Second half.",[new(4,7,"First half."),new(8,12," Second half.")],
+                VocalEnd:12,Translation:"两半已经合在同一首原歌词里",ParagraphEnd:14),
+            new(15,"Next")
+        ]);
+        check(mergedTranslation.Read(8,0,20) is {TranslationGroup:0,TranslationProgress:.5}&&
+            mergedTranslation.Read(10,0,20) is {TranslationGroup:0,TranslationProgress:.75}&&
+            mergedTranslation.Read(12,0,20) is {TranslationGroup:0,TranslationProgress:1},
+            "A merged original row uses the entire vocal span without restarting its translation on the second phrase");
+        var sharedTranslation=new CapsuleLyricTimeline([
+            new(4,"Quieter words",VocalEnd:7,Translation:"两行原文共用的那一条很长的译文",TranslationSource:"Provider"),
+            new(8,"Then louder",VocalEnd:12,Translation:"两行原文共用的那一条很长的译文",TranslationSource:"Provider"),
+            new(15,"Next original without translation")
+        ]);
+        check(sharedTranslation.Read(6,0,20) is {Index:0,TranslationGroup:0,TranslationProgress:.25}&&
+            sharedTranslation.Read(8,0,20) is {Index:1,TranslationGroup:0,TranslationProgress:.5}&&
+            sharedTranslation.Read(12,0,20) is {Index:1,TranslationGroup:0,TranslationProgress:1}&&
+            sharedTranslation.Read(15,0,20) is {Index:2,TranslationGroup:null,TranslationProgress:null},
+            "Adjacent originals with the same translation and source share one forward travel window");
+        var separateSource=new CapsuleLyricTimeline([
+            new(4,"First",VocalEnd:7,Translation:"内容相同",TranslationSource:"Provider A"),
+            new(8,"Second",VocalEnd:12,Translation:"内容相同",TranslationSource:"Provider B"),
+            new(13,"Third",Translation:"内容相同")
+        ]);
+        check(separateSource.Read(8,0,20) is {TranslationGroup:1,TranslationProgress:0}&&
+            separateSource.Read(13,0,20) is {TranslationGroup:2,TranslationProgress:0},
+            "Different or only partially known translation sources keep independent travel windows");
+        var gapTranslation=new CapsuleLyricTimeline([
+            new(4,"First",VocalEnd:7,Translation:"内容相同"),
+            new(12,"Second",VocalEnd:15,Translation:"内容相同")
+        ]);
+        check(gapTranslation.Read(10,0,20) is {IsIntro:false,Countdown:.6,Index:1,TranslationGroup:1,TranslationProgress:0}&&
+            gapTranslation.Read(15,0,20) is {Countdown:null,Index:1,TranslationGroup:1,TranslationProgress:1},
+            "The existing three-dot interlude previews the next translation with its travel at the beginning");
+        var paragraphTranslation=new CapsuleLyricTimeline([
+            new(2,"Plain timed original",Translation:"缺逐字时该用段尾",ParagraphEnd:6),
+            new(8,"Another original",Translation:"缺段尾时该走到下一行"),
+            new(14,"Next")
+        ]);
+        check(paragraphTranslation.Read(4,0,20) is {TranslationGroup:0,TranslationProgress:.5}&&
+            paragraphTranslation.Read(6,0,20) is {TranslationGroup:0,TranslationProgress:1}&&
+            paragraphTranslation.Read(11,0,20) is {TranslationGroup:1,TranslationProgress:.5},
+            "Line-only translation timing falls back to the paragraph end or the next lyric timestamp");
         static CapsuleLyricPage[] Pages(string text,int width)=>
             CapsuleLyricPages.Split(text,width,value=>new System.Globalization.StringInfo(value).LengthInTextElements);
         check(Pages("A short line",20).SequenceEqual([new CapsuleLyricPage(0,"A short line")]),

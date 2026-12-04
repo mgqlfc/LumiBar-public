@@ -17,8 +17,9 @@ internal sealed class MusicCapsuleContent:Grid
     private readonly AlbumAtmosphere _album=new(true);private readonly SpectrumBackdrop _spectrum=new();private readonly Image _cover;private readonly TextBlock _title,_artist;private readonly MarqueeTitle _marquee,_artistMarquee;private readonly Grid _names=new();private readonly StackPanel _metadata=Ui.Stack(0);private readonly Button _open;private readonly Grid _row=new(){ColumnSpacing=NameColumnSpacing};private bool _lite;private string? _key;private byte[]? _coverBytes;private int _artworkRevision;private readonly bool _large;
     private readonly CapsuleLyricContent? _lyrics;
     private List<LyricLine>? _lyricSource;
+    private (string Key,string Title,string Artist,string? Album)? _lyricTrack;
     private CapsuleLyricTimeline? _timeline;
-    private bool _active=true,_showLyrics,_detailVisible;
+    private bool _active=true,_showLyrics,_detailVisible,_titleCountdown;
     private long _modeRevision;
     internal MusicCapsuleContent(bool large=false)
     {
@@ -27,13 +28,20 @@ internal sealed class MusicCapsuleContent:Grid
         _title.Tag="capsule-title";_artist.Tag="capsule-artist";
         _title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
         foreach(var t in new[]{_title,_artist})t.TextWrapping=TextWrapping.NoWrap;
-        _marquee=new(_title);_artistMarquee=new(_artist);
-        _metadata.Children.Add(_marquee);_metadata.Children.Add(_artistMarquee);
-        _names.Children.Add(_metadata);
+        TextBlock? titleSweep=null;
         if(!large)
         {
             _lyrics=new(_title.FontSize,_artist.FontSize){Visibility=Visibility.Collapsed,IsHitTestVisible=false};
-            _lyrics.SetActive(false);_names.Children.Add(_lyrics);
+            titleSweep=Ui.Text("",_title.FontSize);
+            titleSweep.Foreground=_lyrics.SungInk;
+        }
+        _marquee=new(_title,titleSweep);_artistMarquee=new(_artist);
+        _metadata.Children.Add(_marquee);_metadata.Children.Add(_artistMarquee);
+        _names.Children.Add(_metadata);
+        if(_lyrics!=null)
+        {
+            _lyrics.SetActive(false);
+            _names.Children.Add(_lyrics);
         }
         Children.Add(_album);
         _spectrum.Margin=new Thickness(size+20,large?8:4,6,2);
@@ -81,6 +89,7 @@ internal sealed class MusicCapsuleContent:Grid
         UpdateRowWidth();
         if(lite)
         {
+            ClearTitleCountdown();
             ShowLyrics(false,animate:false);
             _marquee.SetActive(false);_artistMarquee.SetActive(false);
         }
@@ -103,7 +112,11 @@ internal sealed class MusicCapsuleContent:Grid
         _marquee.SetActive(active&&!_lite&&!_showLyrics);_artistMarquee.SetActive(active&&!_lite&&!_showLyrics);
         _lyrics?.SetActive(active&&!_lite&&_showLyrics);
         if(active)UpdateLyrics();
-        else ShowLyrics(false,animate:false);
+        else
+        {
+            ClearTitleCountdown();
+            ShowLyrics(false,animate:false);
+        }
     }
     internal void SetDetailVisible(bool visible)
     {
@@ -119,20 +132,55 @@ internal sealed class MusicCapsuleContent:Grid
         var animate=_active&&!_lite&&app.Prefs.Animations&&Ui.SystemAnimationsEnabled;
         if(!_active||_lite||_detailVisible||!app.Prefs.CompactLyrics||app.Track is not {Playing:true} track||app.Lines.Count==0)
         {
+            ClearTitleCountdown();
             ShowLyrics(false,animate);
             return;
         }
-        if(!ReferenceEquals(_lyricSource,app.Lines))
+
+        var identity=(track.Key,track.Title,track.Artist,track.Album);
+        if(!ReferenceEquals(_lyricSource,app.Lines)||_lyricTrack!=identity)
         {
+            if(_lyricTrack!=identity)ClearTitleCountdown();
             _lyricSource=app.Lines;
-            _timeline=new(app.Lines);
+            _lyricTrack=identity;
+            _timeline=new(app.Lines,track.Title,track.Artist,track.Album);
         }
         if(_timeline?.Read(track.LivePosition,app.CurrentLyricsOffset,track.Duration) is not {} frame)
         {
-            ShowLyrics(false,animate);return;
+            ClearTitleCountdown();
+            ShowLyrics(false,animate);
+            return;
         }
+        if(frame.IsIntro)
+        {
+            ShowLyrics(false,animate);
+            if(frame.Countdown is {} progress)
+            {
+                _lyrics.UpdatePalette(track);
+                if(!_titleCountdown)
+                {
+                    _titleCountdown=true;
+                    _title.Foreground=_lyrics.PendingInk;
+                }
+                _marquee.SetKaraoke(0,_title.Text.Length,progress);
+            }
+            else ClearTitleCountdown();
+            return;
+        }
+
+        // Keep the completed sweep visible on the outgoing title for the
+        // same crossfade that introduces the first sung line.
+        if(_titleCountdown&&!_showLyrics)_marquee.SetKaraoke(0,_title.Text.Length,1);
         _lyrics.Render(frame,track,animate&&_showLyrics);
         ShowLyrics(true,animate);
+    }
+
+    private void ClearTitleCountdown()
+    {
+        if(!_titleCountdown)return;
+        _titleCountdown=false;
+        _marquee.ClearKaraoke();
+        _title.ClearValue(TextBlock.ForegroundProperty);
     }
     private void ShowLyrics(bool show,bool animate)
     {
@@ -173,7 +221,12 @@ internal sealed class MusicCapsuleContent:Grid
     {
         if(revision!=_modeRevision)return;
         outgoing.Visibility=Visibility.Collapsed;Ui.Fade(outgoing,0,false);
-        if(_showLyrics){_marquee.SetActive(false);_artistMarquee.SetActive(false);}
+        if(_showLyrics)
+        {
+            _marquee.SetActive(false);
+            _artistMarquee.SetActive(false);
+            ClearTitleCountdown();
+        }
         else _lyrics?.SetActive(false);
     }
     internal void UpdateSpectrum(){if(App.Instance.Prefs.Spectrum&&!_lite)_spectrum.Update(App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,ActualTheme==ElementTheme.Dark?ColorHelper.FromArgb(255,240,221,236):App.Instance.Track?.Accent??Ui.Teal);}

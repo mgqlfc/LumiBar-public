@@ -19,6 +19,7 @@ internal sealed class MarqueeTitle : Grid
 {
     private const double Inset=8;
     private const int MaxSweepClips=12;
+    private const double MarqueePause=1.8;
     private readonly TextBlock _text;
     private readonly TextBlock? _sweep;
     private TextBlock? _measure;
@@ -43,7 +44,9 @@ internal sealed class MarqueeTitle : Grid
     private GlyphSegment[] _past=[],_word=[];
     private double _offset;
     private double? _timedTravel;
-    private long _lastFollowUpdate;
+    private bool _linearTimedTravel;
+    private long _lastFollowUpdate,_marqueeStarted;
+    private double _marqueeTravel;
     private bool _rightToLeft;
 
     private readonly record struct SweepFrame(int Start,int End,double Progress,bool Follow);
@@ -144,11 +147,12 @@ internal sealed class MarqueeTitle : Grid
         Schedule();
     }
 
-    internal void SetTimedTravel(double? lineProgress)
+    internal void SetTimedTravel(double? lineProgress,bool linear=false)
     {
-        if(_timedTravel==lineProgress)return;
+        if(_timedTravel==lineProgress&&_linearTimedTravel==linear)return;
         var modeChanged=_timedTravel.HasValue!=lineProgress.HasValue;
         _timedTravel=lineProgress;
+        _linearTimedTravel=linear;
         if(modeChanged){_layout=null;Schedule();}
         else if(_layout?.Text==_text.Text)ApplyTimedTravel();
     }
@@ -186,7 +190,7 @@ internal sealed class MarqueeTitle : Grid
         var end=Math.Clamp(endUtf16,start,length);
         var oldFollow=_timing is {Follow:true};
         _timing=new(start,end,double.IsFinite(wordProgress)?Math.Clamp(wordProgress,0,1):0,follow);
-        if(oldFollow!=follow){_layout=null;Schedule();}
+        if(oldFollow!=follow)Schedule();
         else if(_layout?.Text==_text.Text)ApplyKaraoke();
     }
 
@@ -209,6 +213,7 @@ internal sealed class MarqueeTitle : Grid
     private void ResetTravel()
     {
         _running=false;
+        _marqueeStarted=0;
         _offset=0;
         _lastFollowUpdate=0;
         if(_state!=null)
@@ -296,11 +301,13 @@ internal sealed class MarqueeTitle : Grid
         var follow=_timing is {Follow:true};
         var key=new LayoutKey(_text.Text,ActualWidth,prefs.ChineseFontFamily,prefs.WesternFontFamily,animate,follow);
         if(key==_layout)return;
-        var preserveFollow=_layout is {} previous&&previous.Text==key.Text&&previous.Follow&&follow&&animate&&_animate;
-        var preservedOffset=_offset;
-        var preservedUpdate=_lastFollowUpdate;
+        var sameMovingText=_layout is {} previous&&previous.Text==key.Text&&follow&&animate&&_animate;
+        var preserveFollow=sameMovingText&&_layout is {Follow:true};
+        var takeOverMarquee=sameMovingText&&_running;
+        var preservedOffset=takeOverMarquee?CurrentMarqueeOffset():_offset;
+        var preservedUpdate=takeOverMarquee?Stopwatch.GetTimestamp():_lastFollowUpdate;
         ResetTravel();
-        if(preserveFollow){_offset=preservedOffset;_lastFollowUpdate=preservedUpdate;}
+        if(preserveFollow||takeOverMarquee){_offset=preservedOffset;_lastFollowUpdate=preservedUpdate;}
         _layout=key;
         _animate=animate;
 
@@ -333,13 +340,19 @@ internal sealed class MarqueeTitle : Grid
     {
         if(!_active||!_animate||_scrollPaused||_natural<=Math.Max(1,ActualWidth-_reserved)+1||
             _timedTravel is not {} position)return;
+        if(_linearTimedTravel)
+        {
+            _state?.InsertScalar("Progress",(float)Math.Clamp(position,0,1));
+            return;
+        }
+
         var progress=Math.Clamp((position-.12)/.76,0,1);
         _state?.InsertScalar("Progress",(float)(progress*progress*(3-2*progress)));
     }
 
     private void StartMarquee(double overflow)
     {
-        const double pause=1.8;
+        const double pause=MarqueePause;
         var travel=Math.Max(1,overflow/22);
         var duration=2*(pause+travel);
         var compositor=_state!.Compositor;
@@ -353,7 +366,36 @@ internal sealed class MarqueeTitle : Grid
         motion.Duration=TimeSpan.FromSeconds(duration);
         motion.IterationBehavior=AnimationIterationBehavior.Forever;
         _state.StartAnimation("Progress",motion);
+        _marqueeStarted=Stopwatch.GetTimestamp();
+        _marqueeTravel=travel;
         _running=true;
+    }
+
+    private double CurrentMarqueeOffset()
+    {
+        // Continue from the old marquee position when a lyric file arrives
+        // during the intro. This matches the existing timed ease-out-and-back.
+        var span=MarqueePause+_marqueeTravel;
+        var phase=Stopwatch.GetElapsedTime(_marqueeStarted).TotalSeconds%(2*span);
+        var progress=Math.Clamp(((phase%span)-MarqueePause)/_marqueeTravel,0,1);
+        if(progress is >0 and <1)
+        {
+            static double Bezier(double t,double a,double b)
+            {
+                var u=1-t;
+                return 3*u*u*t*a+3*u*t*t*b+t*t*t;
+            }
+
+            double low=0,high=1;
+            for(var i=0;i<14;i++)
+            {
+                var t=(low+high)/2;
+                if(Bezier(t,.25,.75)<progress)low=t;else high=t;
+            }
+            progress=Bezier((low+high)/2,.12,.88);
+        }
+        if(phase>=span)progress=1-progress;
+        return Math.Max(0,_natural-_visibleWidth)*progress;
     }
 
     private void ApplyKaraoke()

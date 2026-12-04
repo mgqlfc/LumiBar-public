@@ -37,7 +37,7 @@ internal sealed class CapsuleLyricContent : Grid
     internal void Render(CapsuleLyricFrame frame,Track track,bool animate)
     {
         UpdatePalette(track);
-        var (page,originalPageChanged,secondaryPageChanged)=PageFrame(frame);
+        var (page,originalPageChanged)=PageFrame(frame);
         frame=page;
         var sameTrack=string.Equals(_trackKey,track.Key,StringComparison.Ordinal);
         _trackKey=track.Key;
@@ -47,31 +47,40 @@ internal sealed class CapsuleLyricContent : Grid
         }
         else if(_current.Line>=0&&(_current.Line!=frame.Index||_current.PageIndex!=frame.PageIndex))
         {
-            CrossFade(frame);
+            if(frame.TranslationGroup.HasValue&&frame.TranslationGroup==_current.TranslationGroup&&
+                frame.Secondary==_current.Secondary)
+            {
+                // The next sung line shares the same translation surface.
+                // Leave its scroll position and opacity intact.
+                FinishFade();
+                _current.Render(frame,fadeOriginal:true);
+            }
+            else CrossFade(frame);
             return;
         }
-        _current.Render(frame,animate&&sameTrack&&originalPageChanged,animate&&sameTrack&&secondaryPageChanged);
+        _current.Render(frame,animate&&sameTrack&&originalPageChanged);
     }
 
-    private (CapsuleLyricFrame Page,bool OriginalChanged,bool SecondaryChanged) PageFrame(CapsuleLyricFrame frame)
+    private (CapsuleLyricFrame Page,bool OriginalChanged) PageFrame(CapsuleLyricFrame frame)
     {
         var (original,sameOriginalPlan)=_originalPages.Get(frame.Original,_current.OriginalRow);
-        var (secondary,sameSecondaryPlan)=_secondaryPages.Get(frame.Secondary,_current.SecondaryRow);
         var cursor=frame.Sweep is {} word
             ?word.Start+(word.End-word.Start)*word.Fraction
             :frame.LineProgress*frame.Original.Length;
         var index=CapsuleLyricPages.IndexAt(original,cursor);
         var page=original[index];
-        var second=frame.IsTranslation
-            ?secondary[CapsuleLyricPages.IndexAt(secondary,frame.LineProgress*frame.Secondary.Length)].Text
-            :index+1<original.Length?original[index+1].Text:secondary[0].Text;
+        var second=frame.Secondary;
+        if(!frame.IsTranslation||frame.Countdown.HasValue)
+        {
+            var (secondary,_)=_secondaryPages.Get(frame.Secondary,_current.SecondaryRow);
+            second=!frame.IsTranslation&&index+1<original.Length?original[index+1].Text:secondary[0].Text;
+        }
         var changedWithinPair=frame.IsTranslation&&frame.Index==_current.Line&&!frame.Countdown.HasValue;
         return (frame with
         {
             Original=page.Text,Secondary=second,Sweep=frame.Sweep is {} sweep?page.Project(sweep):null,
             PageIndex=frame.IsTranslation?0:index
-        },changedWithinPair&&sameOriginalPlan&&page.Text!=_current.Original,
-          changedWithinPair&&sameSecondaryPlan&&second!=_current.Secondary);
+        },changedWithinPair&&sameOriginalPlan&&page.Text!=_current.Original);
     }
 
     private sealed class PagePlan
@@ -114,6 +123,8 @@ internal sealed class CapsuleLyricContent : Grid
         _outgoing=previous;
         _current=next;
         _fadeStarted=Stopwatch.GetTimestamp();
+        if(frame.Index==previous.Line+1&&previous.TranslationGroup.HasValue)
+            previous.CompleteTranslation();
         next.Render(frame);
         next.SetActive(true);
         previous.SetAccessible(false);
@@ -188,6 +199,7 @@ internal sealed class CapsuleLyricContent : Grid
 
         internal int Line{get;private set;}=-1;
         internal int PageIndex{get;private set;}
+        internal int? TranslationGroup{get;private set;}
         internal string Original=>_original.Text;
         internal string Secondary=>_secondary.Text;
         internal MarqueeTitle OriginalRow=>_originalMarquee;
@@ -227,19 +239,21 @@ internal sealed class CapsuleLyricContent : Grid
             Children.Add(_secondaryMarquee);
         }
 
-        internal void Render(CapsuleLyricFrame frame,bool fadeOriginal=false,bool fadeSecondary=false)
+        internal void Render(CapsuleLyricFrame frame,bool fadeOriginal=false)
         {
             Line=frame.Index;
             PageIndex=frame.PageIndex;
+            TranslationGroup=frame.TranslationGroup;
             RenderRow(_original,_originalMarquee,frame.Original,fadeOriginal);
-            RenderRow(_secondary,_secondaryMarquee,frame.Secondary,fadeSecondary);
+            RenderRow(_secondary,_secondaryMarquee,frame.Secondary,false);
             var secondInk=frame.IsTranslation?_owner._translated:_owner._pending;
             if(!ReferenceEquals(_secondary.Foreground,secondInk))_secondary.Foreground=secondInk;
             var waiting=frame.Countdown.HasValue;
             _originalMarquee.SetScrollPaused(waiting);
             _secondaryMarquee.SetScrollPaused(waiting);
             _originalMarquee.SetTimedTravel(!waiting&&frame.Sweep==null?frame.LineProgress:null);
-            _secondaryMarquee.SetTimedTravel(!waiting&&frame.IsTranslation?frame.LineProgress:null);
+            _secondaryMarquee.SetTimedTravel(
+                !waiting&&frame.IsTranslation?frame.TranslationProgress??frame.LineProgress:null,linear:true);
             var dots=waiting?Visibility.Visible:Visibility.Collapsed;
             if(_countdown.Visibility!=dots)_countdown.Visibility=dots;
             if(frame.Countdown is {} progress)
@@ -260,6 +274,8 @@ internal sealed class CapsuleLyricContent : Grid
                 _originalMarquee.ClearKaraoke();
             }
         }
+
+        internal void CompleteTranslation()=>_secondaryMarquee.SetTimedTravel(1,linear:true);
 
         private static void RenderRow(TextBlock label,MarqueeTitle row,string text,bool fade)
         {
@@ -293,7 +309,10 @@ internal sealed class CapsuleLyricContent : Grid
         }
     }
 
-    private void UpdatePalette(Track track)
+    internal Brush SungInk=>_sung;
+    internal Brush PendingInk=>_pending;
+
+    internal void UpdatePalette(Track track)
     {
         var primary=track.Accent;
         var secondary=track.SecondaryAccent??Color.FromArgb(255,166,148,221);

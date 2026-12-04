@@ -209,6 +209,12 @@ public partial class App
                     new LyricLine(40,"Until the sky changes",Translation:"直到天色变换")
                 ];
                 LyricsStatus="界面预览 · 相邻译文";MusicWindow.RenderLyrics();
+                if(Environment.GetCommandLineArgs().Contains("--inspect-flyout-spectrum"))
+                {
+                    Track=Track with{Playing=true};
+                    var levels=new[]{.9f,.82f,.76f,.67f,.6f,.49f,.4f,.56f,.52f,.44f,.37f,.31f,.26f,.21f,.18f,.12f};
+                    MusicWindow.UpdateSpectrum(levels);
+                }
             }
             // This static preview never forwards transport input to real audio.
             MusicWindow.Body.IsHitTestVisible=false;var seen=new HashSet<DependencyObject>();
