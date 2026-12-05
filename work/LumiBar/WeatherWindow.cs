@@ -38,6 +38,9 @@ internal sealed class WeatherWindow : SurfaceWindow
     private double? _sharedPageHeight;
     private CancellationTokenSource? _citySearchRequest;
     private bool _showCenter;
+    private bool _refreshingWeather;
+    private double _centerSearchBaseHeader;
+    private Button? _searchGo;
     private FlyoutBase? _activeInfoFlyout;
     private Button? _addCityButton,_tenDayEntry;
     private int _entrySection;
@@ -84,7 +87,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _pageStage.Clip=_pageStageClip;
         _pageStage.SizeChanged+=(_,_)=>_pageStageClip.Rect=new Rect(0,0,Math.Max(0,_pageStage.ActualWidth),Math.Max(0,_pageStage.ActualHeight));
         _normalPage=new ScrollViewer{Content=_content,Padding=new Thickness(0,5,0,0),HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
-        _normalPage.BringIntoViewOnFocusChange=false;_normalPage.ViewChanged+=(_,_)=>PositionLight();
+        _normalPage.BringIntoViewOnFocusChange=true;_normalPage.ViewChanged+=(_,_)=>PositionLight();
         _overview.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         _overview.RowDefinitions.Add(new(){Height=GridLength.Auto});
         _overview.Children.Add(_normalPage);
@@ -137,7 +140,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _pageStage.Children.Add(_center);
         Grid.SetRow(_centerToggle,1);Body.Children.Add(_centerToggle);
         var searchRow=new Grid{ColumnSpacing=8};searchRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});searchRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});searchRow.Children.Add(_search);
-        var go=new Button{Content="搜索"};go.Click+=async(_,_)=>await Search();Grid.SetColumn(go,1);searchRow.Children.Add(go);_search.KeyDown+=async(_,e)=>{if(e.Key==Windows.System.VirtualKey.Enter)await Search();};
+        var go=_searchGo=new Button{Content="搜索"};go.Click+=async(_,_)=>await Search();Grid.SetColumn(go,1);searchRow.Children.Add(go);_search.KeyDown+=async(_,e)=>{if(e.Key==Windows.System.VirtualKey.Enter)await Search();};
         _searchArea.Children.Add(searchRow);_searchArea.Children.Add(_searchStatus);_searchArea.Children.Add(new ScrollViewer{Content=_results,MaxHeight=210,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto});
         _search.TextChanged+=(_,_)=>
         {
@@ -155,6 +158,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             FocusAfterLayout(_addCityButton);
             return false;
         }
+        if(_showCenter&&_center.ReleasePinnedHour())return false;
         if(_showCenter){SetCenter(false);return false;}
         return true;
     }
@@ -201,6 +205,7 @@ internal sealed class WeatherWindow : SurfaceWindow
     {
         var button=new Button{Content=$"{(saved?"已保存":"添加")} · {city.Name}  {city.Region}",
             HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Left};
+        ToolTipService.SetToolTip(button,string.IsNullOrWhiteSpace(city.Region)?city.Name:$"{city.Name} · {city.Region}");
         button.Click+=(_,_)=>ConfirmCity(city);
         _results.Children.Add(button);
     }
@@ -215,6 +220,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         if(query.Length<2){_searchStatus.Text=saved.Count>0?"已保存城市":"请输入至少两个字符";return;}
         using var request=new CancellationTokenSource();
         _citySearchRequest=request;
+        if(_searchGo!=null)_searchGo.IsEnabled=false;
         _searchStatus.Text="正在查找城市…";
         try
         {
@@ -231,7 +237,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             _searchStatus.Text="城市搜索失败，请检查网络后重试";
             App.Log("city search",ex);
         }
-        finally{if(ReferenceEquals(_citySearchRequest,request))_citySearchRequest=null;}
+        finally{if(ReferenceEquals(_citySearchRequest,request)){_citySearchRequest=null;if(_searchGo!=null)_searchGo.IsEnabled=true;}}
     }
     internal void Render()
     {
@@ -259,7 +265,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         var app=App.Instance;
         _status.Text=WeatherHeaderText.Status(app.WeatherStatus);
         ToolTipService.SetToolTip(_status,app.WeatherStatus);
-        if(_refresh!=null)_refresh.IsEnabled=app.Prefs.City!=null&&!app.WeatherStatus.Contains("正在更新");
+        if(_refresh!=null)_refresh.IsEnabled=app.Prefs.City!=null&&!_refreshingWeather&&!app.WeatherStatus.Contains("正在更新");
         if(app.Forecast==null||_content.Children.FirstOrDefault() is InfoBar)Render();
     }
     private void RenderCore(bool resize=true)
@@ -307,7 +313,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         var header=_header;header.Children.Clear();
         var top=new Grid{ColumnSpacing=7};top.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});top.ColumnDefinitions.Add(new(){Width=GridLength.Auto});top.Children.Add(CitySwitcher());
         var tools=Ui.Row(2);
-        var refresh=_refresh=Ui.IconButton("\uE72C","更新天气",async(sender,_)=>{if(sender is Button b)b.IsEnabled=false;_detailError=null;_detailErrorWeather=null;await app.RefreshWeather();if(_showCenter)await LoadDetails(force:true);});if(refresh.Content is FontIcon refreshIcon)refreshIcon.FontSize=15;refresh.IsEnabled=app.Prefs.City!=null&&!app.WeatherStatus.Contains("正在更新");tools.Children.Add(refresh);
+        var refresh=_refresh=Ui.IconButton("\uE72C","更新天气",async(_,_)=>await RefreshWeather());if(refresh.Content is FontIcon refreshIcon)refreshIcon.FontSize=15;refresh.IsEnabled=app.Prefs.City!=null&&!_refreshingWeather&&!app.WeatherStatus.Contains("正在更新");tools.Children.Add(refresh);
         tools.Children.Add(Ui.More(("选择城市",(_,_)=>ToggleSearch()),(KeepOpen?"取消固定":"固定浮窗",(_,_)=>{KeepOpen=!KeepOpen;Render();}),("设置",(_,_)=>app.OpenSettings()),("关闭",(_,_)=>HideSurface())));
         foreach(var button in tools.Children.OfType<Button>()){button.Width=button.Height=28;button.MinWidth=button.MinHeight=0;}
         Grid.SetColumn(tools,1);top.Children.Add(tools);header.Children.Add(top);
@@ -315,6 +321,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         if(f!=null)
         {
             var sourceLabel=Ui.Text(f.Source,11,.7);
+            ToolTipService.SetToolTip(sourceLabel,f.Source);
             sourceLabel.MaxWidth=140;sourceLabel.TextWrapping=TextWrapping.NoWrap;sourceLabel.TextTrimming=TextTrimming.CharacterEllipsis;
             sourceLabel.VerticalAlignment=VerticalAlignment.Center;
             var notes=(f.Attributions??[]).Concat(f.ProviderNote??[]).Where(note=>!string.IsNullOrWhiteSpace(note)).ToArray();
@@ -342,7 +349,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _status=Ui.Text(WeatherHeaderText.Status(app.WeatherStatus),11,.7);_status.MaxWidth=288;_status.TextWrapping=TextWrapping.NoWrap;_status.TextTrimming=TextTrimming.CharacterEllipsis;_status.VerticalAlignment=VerticalAlignment.Center;ToolTipService.SetToolTip(_status,app.WeatherStatus);Grid.SetColumn(_status,3);metadata.Children.Add(_status);header.Children.Add(metadata);
         if(!string.IsNullOrEmpty(app.LocationStatus))header.Children.Add(Ui.Text(app.LocationStatus,12,.75));
         header.Children.Add(_searchReveal);
-        if(app.Prefs.City==null)_searchReveal.SetExpanded(true,false);
+        if(app.Prefs.City==null){_searchReveal.SetExpanded(true,false);DispatcherQueue.TryEnqueue(()=>{if(IsOpen&&_search.IsLoaded)_search.Focus(FocusState.Programmatic);});}
         if(_showCenter)
         {
             _weatherLight.Visibility=Visibility.Collapsed;
@@ -376,7 +383,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             var banner=new InfoBar{IsOpen=true,Severity=InfoBarSeverity.Warning,Title=title,
                 Message=$"仍在显示 {WeatherClock.Local(f.ObservedAt??new DateTimeOffset(f.Updated),zone):M/d HH:mm} 保存的天气。",IsClosable=false};
             var action=new Button{Content="重试",IsEnabled=!app.WeatherStatus.Contains("正在更新")};
-            action.Click+=async(_,_)=>await app.RefreshWeather();
+            action.Click+=async(_,_)=>await RefreshWeather();
             banner.ActionButton=action;
             _content.Children.Add(banner);
         }
@@ -433,11 +440,11 @@ internal sealed class WeatherWindow : SurfaceWindow
         if(days.FirstOrDefault(d=>d.Date.Date==today) is {} todayForecast)
         {
             var rangeLine=Ui.Tabular(Ui.Text($"最低 {app.Temperature(todayForecast.Min)}  最高 {app.Temperature(todayForecast.Max)} · 体感 {app.Temperature(f.FeelsLike)}",12,.78));
-            rangeLine.TextWrapping=TextWrapping.NoWrap;rangeLine.TextTrimming=TextTrimming.CharacterEllipsis;
+            rangeLine.TextWrapping=TextWrapping.NoWrap;rangeLine.TextTrimming=TextTrimming.CharacterEllipsis;ToolTipService.SetToolTip(rangeLine,rangeLine.Text);
             info.Children.Add(rangeLine);
         }
         Grid.SetColumn(info,2);current.Children.Add(info);_content.Children.Add(current);
-        _content.Children.Add(new RainPreview(Precipitation.NextHour(f.ShortTermPrecipitation,DateTimeOffset.UtcNow)));
+        _content.Children.Add(new RainPreview(Precipitation.NextHour(f.ShortTermPrecipitation,DateTimeOffset.UtcNow),zone));
         var hourly=Ui.Stack(5);var ht=Ui.Text("未来 24 小时",15);ht.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;hourly.Children.Add(ht);
         var future=WeatherClock.FutureHours(f,zone?.Id,forecastNow);
         var observations=WeatherClock.IsFreshObservation(f,forecastNow)?
@@ -504,6 +511,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _dataToggleIcon.Foreground=_dataToggleText.Foreground=AccentTheme.ReadableInk(dark);
         _backToggleIcon.Foreground=_backToggleText.Foreground=Ui.Brush(dark
             ?ColorHelper.FromArgb(255,244,246,253):ColorHelper.FromArgb(255,28,34,47));
+        _backToggleIcon.Opacity=_backToggleText.Opacity=_centerToggleHovered?1:.64;
 
         if(!_showCenter)
         {
@@ -583,7 +591,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         {
             var retry=new Button{Content="重试",Margin=new Thickness(0,4,0,0)};
             Ui.SoftAccentHover(retry);
-            retry.Click+=async(_,_)=>await App.Instance.RefreshWeather();
+            retry.Click+=async(_,_)=>await RefreshWeather();
             panel.Children.Add(retry);
         }
         _content.Children.Add(panel);
@@ -595,6 +603,8 @@ internal sealed class WeatherWindow : SurfaceWindow
         if(_showCenter&&!_searchReveal.Expanded&&!_searchReveal.Animating&&_sharedPageHeight is {} sharedHeight)return sharedHeight;
         var width=PreferredWidth-44;
         _header.Measure(new Size(width,double.PositiveInfinity));
+        if(_showCenter&&_sharedPageHeight is {} centerHeight)
+            return centerHeight+Math.Max(0,_header.DesiredSize.Height-_centerSearchBaseHeader);
         _content.Measure(new Size(width,double.PositiveInfinity));
         _overviewReadings.Measure(new Size(width,double.PositiveInfinity));
         var height=_header.DesiredSize.Height+_content.DesiredSize.Height+_overviewReadings.DesiredSize.Height+37;
@@ -649,6 +659,8 @@ internal sealed class WeatherWindow : SurfaceWindow
         if(show)
         {
             _sharedPageHeight??=_overviewPlacementHeight>0?_overviewPlacementHeight:PreferredHeight();
+            _header.Measure(new Size(PreferredWidth-44,double.PositiveInfinity));
+            _centerSearchBaseHeader=_header.DesiredSize.Height;
             _overviewOffset=_normalPage.VerticalOffset;
             _entrySection=section;
         }
@@ -775,8 +787,23 @@ internal sealed class WeatherWindow : SurfaceWindow
     }
     private async Task FinishPageSlideAfterDeadline(long revision)
     {
-        await Task.Delay(670);
-        if(revision==_pageSlideRevision&&_pageSliding)FinishPageSlide();
+        try{await Task.Delay(670);if(revision==_pageSlideRevision&&_pageSliding)FinishPageSlide();}
+        catch(Exception ex){App.Log("weather-page-complete",ex);}
+    }
+
+    private async Task RefreshWeather()
+    {
+        if(_refreshingWeather||App.Instance.Exiting)return;
+        _refreshingWeather=true;
+        _detailRequest?.Cancel();_detailCache=null;_detailError=null;_detailErrorWeather=null;
+        if(_refresh!=null)_refresh.IsEnabled=false;
+        try
+        {
+            await App.Instance.RefreshWeather();
+            if(_showCenter)await LoadDetails(force:true);
+        }
+        catch(Exception ex){App.Log("weather-manual-refresh",ex);}
+        finally{_refreshingWeather=false;Render();}
     }
     private void FinishPageSlide()
     {
@@ -826,7 +853,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             _detailCache=(identity,DateTimeOffset.UtcNow,data);
         }
         catch(OperationCanceledException) when(request.IsCancellationRequested){}
-        catch(Exception ex) when(ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidDataException or InvalidOperationException)
+        catch(Exception ex) when(ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or KeyNotFoundException or InvalidDataException or InvalidOperationException or FormatException)
         {
             if(IsCurrent()){_detailError="空气预报与生活指数暂时无法更新。";_detailErrorWeather=app.Forecast?.Updated;}
             App.Log("weather details",ex);
@@ -859,7 +886,7 @@ internal sealed class WeatherWindow : SurfaceWindow
             var name=Ui.Text(city.Name,12);name.TextWrapping=TextWrapping.NoWrap;content.Children.Add(name);
             var button=new Button{Content=content,Height=28,MinHeight=0,CornerRadius=new CornerRadius(15),BorderThickness=new Thickness(0),Padding=new Thickness(10,4,10,4),Background=selected?Ui.AccentBrush(46):Ui.Brush(ColorHelper.FromArgb(18,145,154,180))};
             if(selected){button.Resources["ButtonBackgroundPointerOver"]=Ui.AccentBrush(65);button.Resources["ButtonBackgroundPressed"]=Ui.AccentBrush(78);}
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"切换城市：{city.Name}");
+            ToolTipService.SetToolTip(button,string.IsNullOrWhiteSpace(city.Region)?city.Name:$"{city.Name} · {city.Region}");Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"切换城市：{city.Name}");
             button.Click+=(_,_)=>{ConfirmCity(city);};
             if(SavedCities.Same(city,_revealCity))reveal=button;
             if(prefs.Favorites.Any(c=>SavedCities.Same(c,city)))
@@ -1029,6 +1056,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         caption.HorizontalAlignment=HorizontalAlignment.Center;caption.VerticalAlignment=VerticalAlignment.Center;
         caption.MaxWidth=76;
         caption.TextWrapping=TextWrapping.NoWrap;caption.TextTrimming=TextTrimming.CharacterEllipsis;
+        ToolTipService.SetToolTip(block,$"{label} · {value} {direction}".TrimEnd());
         Grid.SetColumn(caption,1);head.Children.Add(caption);
         block.Children.Add(head);
 
@@ -1069,6 +1097,3 @@ internal sealed class WeatherWindow : SurfaceWindow
     static Border Section(UIElement content)=>new(){Child=content,Padding=new Thickness(0,5,0,0),BorderThickness=new Thickness(0,1,0,0),BorderBrush=Ui.Brush(ColorHelper.FromArgb(20,128,128,128))};
 
 }
-
-
-

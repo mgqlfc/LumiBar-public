@@ -10,18 +10,40 @@ internal sealed class LyricsService
 
     private bool RecentlyAttempted((string Key,bool Words,long Epoch) attempt)
     {
-        lock(_attemptGate)return _onlineAttempts.TryGetValue(attempt,out var last)&&DateTimeOffset.UtcNow-last<TimeSpan.FromHours(3);
+        lock(_attemptGate)return _onlineAttempts.TryGetValue(attempt,out var until)&&DateTimeOffset.UtcNow<until;
     }
-    private void MarkAttempted((string Key,bool Words,long Epoch) attempt)
+    private void MarkAttempted((string Key,bool Words,long Epoch) attempt,bool transient=false)
     {
         lock(_attemptGate)
         {
             if(_onlineAttempts.Count>=128)_onlineAttempts.Remove(_onlineAttempts.MinBy(pair=>pair.Value).Key);
-            _onlineAttempts[attempt]=DateTimeOffset.UtcNow;
+            _onlineAttempts[attempt]=DateTimeOffset.UtcNow+(transient?TimeSpan.FromSeconds(30):TimeSpan.FromHours(3));
         }
     }
 
     internal LyricLibraryStore Library {get;}=new(Path.Combine(Preferences.DataPath,"lyric-library"));
+    internal LibraryArtworkCache Artwork {get;}=new();
+    private byte[]? _rememberedCover;
+    private string? _rememberedCoverKey;
+    private bool _savingCover;
+
+    internal async Task RememberArtwork(Track track)
+    {
+        if(_savingCover||!track.TimelineVerified||track.Duration<=0||track.Cover is not {Length:>0} bytes||
+            track.Kind==PlaybackKind.Video||MediaRules.BrowserLyricsBlocked(track.Source,track.Kind,
+                App.Instance.Prefs.StrictBrowserLyrics,track.BrowserSite))return;
+        var entry=new LyricLibraryEntry(track.Key,track.Title,track.Artist,track.Album,track.Source,track.Duration,DateTimeOffset.UtcNow);
+        var key=LibraryArtworkCache.Key(entry);
+        if(_rememberedCoverKey==key&&ReferenceEquals(_rememberedCover,bytes))return;
+        _savingCover=true;
+        try
+        {
+            await Task.Run(()=>Artwork.RememberAsync(entry,bytes));
+            _rememberedCoverKey=key;_rememberedCover=bytes;
+        }
+        catch(Exception ex){App.Log("lyric artwork cache",ex);}
+        finally{_savingCover=false;}
+    }
     private static string CacheFile(string key,bool imported=false,string extension=".lrc")=>
         LyricLibraryStore.CacheFile(Preferences.DataPath,key,imported,extension);
 
@@ -106,7 +128,7 @@ internal sealed class LyricsService
                 lines=LyricTranslation.FillWordTiming(entry,(better??original) with{Lines=lines},catalog.Append(original));
             var changed=!ReferenceEquals(lines,entry.Lines)&&!lines.SequenceEqual(entry.Lines!);
             var reviewed=review&&(!partialFailure||better!=null);
-            MarkAttempted(attempt);
+            MarkAttempted(attempt,partialFailure);
             if(!changed&&!reviewed)return null;
 
             ct.ThrowIfCancellationRequested();
@@ -122,7 +144,7 @@ internal sealed class LyricsService
         catch(Exception ex) when(!ct.IsCancellationRequested&&ex is
             (HttpRequestException or InvalidOperationException or OperationCanceledException or JsonException or InvalidDataException or IOException or UnauthorizedAccessException))
         {
-            MarkAttempted(attempt);
+            MarkAttempted(attempt,transient:true);
             App.Trace("lyrics","optional lyric enrichment unavailable");
             return null;
         }
@@ -143,7 +165,8 @@ internal sealed class LyricsService
         try
         {
             entry=Library.Find(track.Key);
-            if(!video&&MediaRules.CanObserveLyrics(track.Duration,track.Kind,browserBlocked,track.TimelineVerified)&&
+            if(!video&&!string.IsNullOrWhiteSpace(track.Artist)&&
+                MediaRules.CanObserveLyrics(track.Duration,track.Kind,browserBlocked,track.TimelineVerified)&&
                 (entry==null||entry is {HasLyrics:false,Deleted:false,TimelineVerified:false,ExplicitlyManaged:false,MatchEpoch:0}||
                     MediaRules.IsBrowser(track.Source)&&!entry.ConfirmedBrowserMusic))
                 entry=Observe(track);
@@ -211,14 +234,40 @@ internal sealed class LyricsService
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or InvalidDataException or System.Xml.XmlException)
             {App.Log("local lyrics",ex);}
         }
-        if(!allowOnline)return([],"自动匹配已关闭，可手动导入 LRC / TTML",false);
-        if(track.Duration<=0||!double.IsFinite(track.Duration))return([],AwaitingDuration,false);
         var metadata=new LyricLibraryEntry(track.Key,track.Title,track.Artist,track.Album,track.Source,track.Duration,DateTimeOffset.UtcNow);
+        if(track.Duration<=0||!double.IsFinite(track.Duration))
+        {
+            // Display exact recording text as a preview until the player has a reliable
+            // timeline. This path is read-only and never creates a guessed recording.
+            if(legacyCutoff!=DateTime.MinValue||string.IsNullOrWhiteSpace(track.Title)||
+                string.IsNullOrWhiteSpace(track.Artist)||string.IsNullOrWhiteSpace(track.Album))
+                return([],allowOnline?AwaitingDuration:"自动匹配已关闭，可手动导入 LRC / TTML",false);
+            var exact=await Task.Run(()=>LyricLibraryStore.PreviewRecordings(metadata,Library.List(includeDeleted:true)),ct);
+            ct.ThrowIfCancellationRequested();
+            if(exact is [{Deleted:false,Instrumental:false,HasLyrics:true} cached]&&ReferenceEquals(Library.Find(cached.Key),cached))
+                return(LyricMatchScore.WithoutTiming(cached.Lines!),"文本预览 · "+(cached.Source??"本地歌词"),false);
+            if(exact is [{Instrumental:true,Deleted:false}])return([],"纯音乐，静静听一会儿",false);
+            if(exact is [{Deleted:true}])return([],"暂无歌词，可导入 LRC 或 TTML",false);
+            if(exact.Length!=0||!allowOnline)
+                return([],allowOnline?AwaitingDuration:"自动匹配已关闭，可手动导入 LRC / TTML",false);
+            try
+            {
+                var (candidates,_)=await OnlineLyricCatalog.Search(metadata,default(LyricSearchTerms),ct);
+                if(LyricMatchScore.PickTextPreview(metadata,candidates) is {} preview)
+                    return(LyricMatchScore.WithoutTiming(preview.Lines),"文本预览 · "+preview.Source,false);
+            }
+            catch(Exception ex) when(!ct.IsCancellationRequested&&ex is
+                (HttpRequestException or OperationCanceledException or JsonException or InvalidDataException))
+            {App.Trace("lyrics","text preview source unavailable");}
+            return([],AwaitingDuration,false);
+        }
+        if(!allowOnline)return([],"自动匹配已关闭，可手动导入 LRC / TTML",false);
         var (winner,status)=await MatchOnline(metadata,allowWordTiming,ct);
         return(winner?.Lines.ToList()??[],status,winner!=null);
     }
 
-    internal const string AwaitingDuration="正在等待确认歌曲时长，确认后会自动匹配歌词";
+    internal const string AwaitingDuration="暂未确认歌曲时长，恢复后会自动匹配歌词";
+    internal const string SourcesTemporarilyUnavailable="部分歌词来源暂未响应，可重试或导入 LRC / TTML";
 
     internal static async Task<(LyricCandidate? Winner,string Status)> MatchOnline(
         LyricLibraryEntry metadata,bool allowWordTiming,CancellationToken ct,bool keepExisting=false)
@@ -267,7 +316,7 @@ internal sealed class LyricsService
         var status=keepExisting&&metadata.HasLyrics&&distinct.Any(item=>LyricMatchScore.Compare(metadata,item).Automatic)
             ?"没有找到综合评分更高的歌词，继续使用当前版本":
             exact.Instrumental?"纯音乐，静静听一会儿":
-            partial?"歌词暂时无法加载，可重试或导入 LRC / TTML":
+            partial?SourcesTemporarilyUnavailable:
             exact.Mismatch?"歌词版本不匹配，可导入正确的 LRC / TTML":
             "暂时没有匹配的歌词，可导入 LRC / TTML";
         return(null,status);

@@ -46,6 +46,10 @@ internal sealed class LatestRequest<T> : IDisposable
     {
         lock (_gate) { _disposed = true; _version++; _cancellation?.Cancel(); }
     }
+    internal void Cancel()
+    {
+        lock(_gate){if(_disposed)return;_version++;_key=null;_cancellation?.Cancel();}
+    }
 }
 
 internal sealed class RefreshSchedule

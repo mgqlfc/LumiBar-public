@@ -214,6 +214,9 @@ public partial class App
                 LyricsStatus="界面预览 · 相邻译文";MusicWindow.RenderLyrics();
                 if(Environment.GetCommandLineArgs().Contains("--inspect-flyout-spectrum"))
                 {
+                    MusicWindow.AppWindow.IsShownInSwitchers=true;
+                    var handle=WinRT.Interop.WindowNative.GetWindowHandle(MusicWindow);
+                    Native.SetWindowLong(handle,-20,(nint)((long)Native.GetWindowLong(handle,-20)&~0x80L));
                     Track=Track with{Playing=true};
                     var levels=new[]{.9f,.82f,.76f,.67f,.6f,.49f,.4f,.56f,.52f,.44f,.37f,.31f,.26f,.21f,.18f,.12f};
                     MusicWindow.UpdateSpectrum(levels);

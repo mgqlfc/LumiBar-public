@@ -11,17 +11,34 @@ internal class SurfaceWindow : Window
     private bool _yieldedTopmost;
     private (string? Chinese,string? Western)? _fontSelection;
     internal long VisibilityRevision=>_lifetime.Revision;
-    internal bool CanDismiss(long revision)=>_lifetime.CanDismiss(revision)&&!KeepOpen;
+    internal bool CanDismiss(long revision)=>!IsDesktopHost&&_lifetime.CanDismiss(revision)&&!KeepOpen;
     internal bool HasLightDismissPopup()=>Root.XamlRoot is {} root&&
         VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Any(popup=>popup.IsOpen&&popup.IsLightDismissEnabled);
     private readonly ContentControl _fontHost=new(){HorizontalContentAlignment=HorizontalAlignment.Stretch,VerticalContentAlignment=VerticalAlignment.Stretch};
     private Grid _visualRoot=null!;
+    // The settings shell keeps the shared theme/data integration but owns a
+    // normal desktop HWND, not a light-dismiss taskbar flyout.
+    internal virtual bool IsDesktopHost=>false;
+    internal DesktopGlassMaterial? DesktopGlass { get; }
+    internal void RefreshGlass()
+    {
+        if (DesktopGlass is { } glass)
+            glass.Refresh(Root.ActualTheme, App.Instance.Prefs.GlassOpacity, AccentTheme.Color(AccentTheme.Current.Middle));
+        else
+            (SystemBackdrop as GlassBackdrop)?.Refresh();
+    }
+    internal void SetSurfaceTheme(ElementTheme theme)
+    {
+        if (IsDesktopHost) _fontHost.RequestedTheme = theme;
+        Root.RequestedTheme = theme;
+        RefreshGlass();
+    }
     internal event Action<bool>? SurfaceVisibilityChanged;
     protected virtual int ExitDurationMs=>180;
     protected virtual bool ShouldDismissOnEscape()=>true;
     private Grid CreateVisualRoot(bool capsule)
     {
-        if(capsule)return Root;
+        if(capsule||IsDesktopHost)return Root;
         var outer=new Grid{Background=Ui.Brush(Colors.Transparent)};
         outer.Children.Add(new PopupShadow());
         Root.Margin=new Thickness(PopupShadow.Gutter);Ui.ClipRounded(Root,12);outer.Children.Add(Root);return outer;
@@ -29,8 +46,22 @@ internal class SurfaceWindow : Window
     public SurfaceWindow(string title,bool capsule=false)
     {
         _capsule=capsule;Title=title;KeepOpen=false;Root.Background=Ui.Brush(Colors.Transparent);Root.Children.Add(LightHost);Root.Children.Add(Body);_fontHost.Content=_visualRoot=CreateVisualRoot(capsule);Content=_fontHost;ApplyFont();
-        SystemBackdrop=new GlassBackdrop(Root,capsule);if(capsule){Body.Margin=LightHost.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);Body.Height=LightHost.Height=CapsuleGeometry.Height;Body.VerticalAlignment=LightHost.VerticalAlignment=VerticalAlignment.Center;Body.UseLayoutRounding=LightHost.UseLayoutRounding=false;Ui.ClipRounded(Body,(float)CapsuleGeometry.Radius);Ui.ClipRounded(LightHost,(float)CapsuleGeometry.Radius);}Root.ActualThemeChanged+=(_,_)=>Native.RefreshChrome(this);Native.Configure(this,capsule); if(!capsule && Environment.GetCommandLineArgs().Contains("--preview")){AppWindow.IsShownInSwitchers=true;var h=WinRT.Interop.WindowNative.GetWindowHandle(this);Native.SetWindowLong(h,-20,(nint)((long)Native.GetWindowLong(h,-20)&~0x80L));}
-        var dither=new GlassDither();if(capsule){dither.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);dither.Height=CapsuleGeometry.Height;dither.VerticalAlignment=VerticalAlignment.Center;dither.UseLayoutRounding=false;dither.Opacity=.18;Ui.ClipRounded(dither,17);}Root.Children.Insert(1,dither);
+        if (IsDesktopHost)
+        {
+            DesktopGlass = new();
+            DesktopGlass.Attach(Root);
+            SystemBackdrop = new DesktopAcrylicBackdrop();
+            Root.ActualThemeChanged += (_,_) => RefreshGlass();
+        }
+        else SystemBackdrop = new GlassBackdrop(Root,capsule);
+        if(capsule){Body.Margin=LightHost.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);Body.Height=LightHost.Height=CapsuleGeometry.Height;Body.VerticalAlignment=LightHost.VerticalAlignment=VerticalAlignment.Center;Body.UseLayoutRounding=LightHost.UseLayoutRounding=false;Ui.ClipRounded(Body,(float)CapsuleGeometry.Radius);Ui.ClipRounded(LightHost,(float)CapsuleGeometry.Radius);}
+        Root.ActualThemeChanged+=(_,_)=>Native.RefreshChrome(this);Native.Configure(this,capsule); if(!capsule && Environment.GetCommandLineArgs().Contains("--preview")){AppWindow.IsShownInSwitchers=true;var h=WinRT.Interop.WindowNative.GetWindowHandle(this);Native.SetWindowLong(h,-20,(nint)((long)Native.GetWindowLong(h,-20)&~0x80L));}
+        if (!IsDesktopHost)
+        {
+            var dither=new GlassDither();
+            if(capsule){dither.Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0);dither.Height=CapsuleGeometry.Height;dither.VerticalAlignment=VerticalAlignment.Center;dither.UseLayoutRounding=false;dither.Opacity=.18;Ui.ClipRounded(dither,17);}
+            Root.Children.Insert(1,dither);
+        }
         AppWindow.Closing+=(_,e)=>{if(!App.Instance.Exiting){e.Cancel=true;if(this is SettingsWindow&&!App.Instance.Prefs.CloseToTray)App.Instance.Quit();else HideSurface();}};
         if(!capsule)
         {
@@ -38,7 +69,7 @@ internal class SurfaceWindow : Window
             {
                 try
                 {
-                    if(App.Instance.Exiting)return;
+                    if(App.Instance.Exiting||IsDesktopHost)return;
                     var activation=++_activationRevision;
                     if(e.WindowActivationState!=WindowActivationState.Deactivated)
                     {
@@ -58,7 +89,7 @@ internal class SurfaceWindow : Window
             };
             Root.KeyDown+=(_,e)=>
             {
-                if(e.Key!=Windows.System.VirtualKey.Escape||HasLightDismissPopup()||!ShouldDismissOnEscape())return;
+                if(IsDesktopHost||e.Key!=Windows.System.VirtualKey.Escape||HasLightDismissPopup()||!ShouldDismissOnEscape())return;
                 e.Handled=true;
                 HideSurface();
             };
@@ -66,7 +97,7 @@ internal class SurfaceWindow : Window
     }
     internal void YieldTopmost()
     {
-        if(!_capsule&&!_yieldedTopmost)_yieldedTopmost=Native.SetTopmost(this,false);
+        if(!IsDesktopHost&&!_capsule&&!_yieldedTopmost)_yieldedTopmost=Native.SetTopmost(this,false);
     }
     private void RestoreYieldedTopmost()
     {
@@ -74,6 +105,7 @@ internal class SurfaceWindow : Window
     }
     internal void ActivateSurface()
     {
+        if(IsDesktopHost)Native.RestoreMinimized(this);
         Activate();
         if(Native.ForegroundWithin(this))RestoreYieldedTopmost();
     }
@@ -86,7 +118,7 @@ internal class SurfaceWindow : Window
         if(activate)ActivateSurface();
         Native.Show(this);Native.RefreshChrome(this);
         SurfaceVisibilityChanged?.Invoke(true);
-        Ui.Enter(Body,animateEnter&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled,fromPreview);
+        Ui.Enter(Body,!IsDesktopHost&&animateEnter&&App.Instance.Prefs.Animations&&Ui.SystemAnimationsEnabled,fromPreview);
         if(!_capsule)App.Trace("surface",$"Show {Title} revision={VisibilityRevision}");
     }
     internal void HideImmediately()
@@ -101,7 +133,7 @@ internal class SurfaceWindow : Window
         if(!_capsule)App.Trace("surface",$"Hide start {Title} revision={revision}");
         try
         {
-            if(_capsule||App.Instance.Exiting||!App.Instance.Prefs.Animations||!Ui.SystemAnimationsEnabled)return;
+            if(IsDesktopHost||_capsule||App.Instance.Exiting||!App.Instance.Prefs.Animations||!Ui.SystemAnimationsEnabled)return;
             var duration=Environment.GetCommandLineArgs().Contains("--inspect-slow-fade")?3000:ExitDurationMs;
             using var deadline=new CancellationTokenSource(duration+400);
             var visual=Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(_visualRoot);

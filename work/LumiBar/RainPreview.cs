@@ -9,9 +9,11 @@ internal sealed class RainPreview:Grid
 {
     private readonly Canvas _chart=new(){Height=74};private readonly PrecipitationTrend? _trend;
     private readonly TextBlock _probe=Ui.Text("",10,.8);
-    internal RainPreview(PrecipitationTrend? trend)
+    private readonly TimeZoneInfo? _zone;
+    private int _selectedInterval=-1;
+    internal RainPreview(PrecipitationTrend? trend,TimeZoneInfo? zone=null)
     {
-        _trend=trend;CornerRadius=new CornerRadius(12);Padding=new Thickness(14,10,14,10);BorderThickness=new Thickness(1);
+        _trend=trend;_zone=zone;CornerRadius=new CornerRadius(12);Padding=new Thickness(14,10,14,10);BorderThickness=new Thickness(1);
         void ApplySurface()
         {
             var dark=ActualTheme==ElementTheme.Dark;
@@ -23,7 +25,8 @@ internal sealed class RainPreview:Grid
         var hasKnown=trend!=null&&Precipitation.KnownSegments(trend).Count>0;
         var hasRain=hasKnown&&trend!.Intervals.Any(item=>item?.AmountMm is >0.01);
         var headline=!hasKnown?"未来 1 小时降水":hasRain?"未来 1 小时预计有降水":"未来 1 小时无降水";
-        var title=Ui.Text(headline,13.5);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;words.Children.Add(title);words.Children.Add(_probe);ResetProbe();grid.Children.Add(words);Grid.SetColumn(_chart,1);grid.Children.Add(_chart);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>{ApplySurface();Draw();};
+        var chartHost=new ContentControl{Content=_chart,IsTabStop=true,UseSystemFocusVisuals=true,HorizontalContentAlignment=HorizontalAlignment.Stretch};
+        var title=Ui.Text(headline,13.5);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;words.Children.Add(title);words.Children.Add(_probe);ResetProbe();grid.Children.Add(words);Grid.SetColumn(chartHost,1);grid.Children.Add(chartHost);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>{ApplySurface();Draw();};
         ToolTipService.SetToolTip(_probe,_trend?.PrecisionNote);
         grid.SizeChanged+=(_,e)=>
         {
@@ -38,13 +41,24 @@ internal sealed class RainPreview:Grid
             else grid.RowDefinitions.Clear();
             grid.RowSpacing=compact?5:0;
             grid.ColumnDefinitions[0].Width=new GridLength(compact?0:148);
-            SetRow(_chart,compact?1:0);
-            SetColumn(_chart,1);
+            SetRow(chartHost,compact?1:0);
+            SetColumn(chartHost,1);
             SetColumn(words,compact?1:0);
         };
         _chart.Background=Ui.Brush(Colors.Transparent);
         _chart.PointerMoved+=(_,args)=>ReadInterval(args.GetCurrentPoint(_chart).Position.X);
+        _chart.PointerPressed+=(_,args)=>{chartHost.Focus(FocusState.Pointer);ReadInterval(args.GetCurrentPoint(_chart).Position.X);};
         _chart.PointerExited+=(_,_)=>ResetProbe();
+        var keyboardTarget=chartHost;
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(keyboardTarget,"逐段查看未来一小时降水，使用左右方向键");
+        keyboardTarget.KeyDown+=(_,args)=>
+        {
+            if(_trend==null||_trend.Intervals.Count==0)return;
+            if(args.Key is not (Windows.System.VirtualKey.Left or Windows.System.VirtualKey.Right or Windows.System.VirtualKey.Home or Windows.System.VirtualKey.End))return;
+            _selectedInterval=args.Key switch{Windows.System.VirtualKey.Home=>0,Windows.System.VirtualKey.End=>_trend.Intervals.Count-1,Windows.System.VirtualKey.Left=>Math.Max(0,_selectedInterval-1),_=>Math.Min(_trend.Intervals.Count-1,_selectedInterval+1)};
+            ShowInterval(_trend.Intervals[_selectedInterval]);args.Handled=true;
+        };
+
     }
     private const double MinPlotLeft=28,PlotRight=3;
     private double _plotLeft=MinPlotLeft;
@@ -61,8 +75,10 @@ internal sealed class RainPreview:Grid
         if(x<_plotLeft||x>_chart.ActualWidth-PlotRight){ResetProbe();return;}
         var at=_trend.WindowStart.AddMinutes(60*Math.Clamp((x-_plotLeft)/Math.Max(1,_chart.ActualWidth-_plotLeft-PlotRight),0,.99999));
         var interval=_trend.Intervals.FirstOrDefault(item=>item.Start<=at&&item.End>at);
-        _probe.Text=interval?.AmountMm is {} amount?$"{interval.Start:HH:mm}–{interval.End:HH:mm} · {amount:0.##} mm":"该时段暂无数据";
+        ShowInterval(interval);
     }
+    private void ShowInterval(RainInterval? interval)=>_probe.Text=interval?.AmountMm is {} amount?
+        $"{WeatherClock.IntervalLabel(interval,_zone)} · {amount:0.##} mm":"该时段暂无数据";
     private void Draw()
     {
         _chart.Children.Clear();var w=_chart.ActualWidth;if(w<=MinPlotLeft+PlotRight)return;const double y0=19,y1=55;

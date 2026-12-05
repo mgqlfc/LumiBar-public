@@ -53,6 +53,21 @@ internal static class MediaRules
     internal static bool ArtworkMatchesPreviousAlbum(byte[]? previous,byte[] incoming)=>
         previous!=null&&previous.AsSpan().SequenceEqual(incoming);
 
+    internal static bool CanRetainMediaFields(double acceptedDuration,double reportedDuration)=>
+        !(acceptedDuration>0&&reportedDuration>0)||MediaTimelineIdentity.SameDuration(acceptedDuration,reportedDuration);
+
+    internal static bool WithinMediaMetadataGrace(long now,long lastGoodRead)=>now-lastGoodRead is >=0 and <2500;
+
+    internal static (string Artist,string Album) CompleteMetadata(string artist,string album,string previousArtist,string previousAlbum)
+    {
+        var artistMissing=string.IsNullOrWhiteSpace(artist);
+        var albumMissing=string.IsNullOrWhiteSpace(album);
+        if(!artistMissing&&!string.IsNullOrWhiteSpace(previousArtist)&&artist!=previousArtist||
+            !albumMissing&&!string.IsNullOrWhiteSpace(previousAlbum)&&album!=previousAlbum)
+            return (artist,album);
+        return (artistMissing?previousArtist:artist,albumMissing?previousAlbum:album);
+    }
+
     public static double Position(double position, double duration, bool playing, double rate, DateTimeOffset updated, DateTimeOffset now)
     {
         if (!double.IsFinite(position) || !double.IsFinite(duration) || duration <= 0) return 0;

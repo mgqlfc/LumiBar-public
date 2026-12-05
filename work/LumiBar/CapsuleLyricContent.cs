@@ -70,7 +70,7 @@ internal sealed class CapsuleLyricContent : Grid
         var index=CapsuleLyricPages.IndexAt(original,cursor);
         var page=original[index];
         var second=frame.Secondary;
-        if(!frame.IsTranslation||frame.Countdown.HasValue)
+        if(!frame.IsTranslation)
         {
             var (secondary,_)=_secondaryPages.Get(frame.Secondary,_current.SecondaryRow);
             second=!frame.IsTranslation&&index+1<original.Length?original[index+1].Text:secondary[0].Text;
@@ -326,6 +326,13 @@ internal sealed class CapsuleLyricContent : Grid
         // a small contrast step between them and the sung part of the line.
         var pendingNeutral=dark?neutral:Color.FromArgb(255,75,82,94);
         _pending.Color=Ink(primary,pendingNeutral,dark?.58:.90,dark?182:0);
+        if(dark)
+        {
+            static double Luma(Color value)=>.2126*value.R+.7152*value.G+.0722*value.B;
+            var limit=Luma(_sung.Color)-40;
+            var brightness=Luma(_pending.Color);
+            if(brightness>limit)_pending.Color=Blend(_pending.Color,Colors.Black,1-Math.Clamp(limit/brightness,0,1));
+        }
         _translated.Color=Ink(secondary,neutral,dark?.79:.82,dark?200:0);
     }
 

@@ -15,7 +15,7 @@ internal sealed class TaskbarOccupancy : IDisposable
     internal bool TrySpace(nint handle,Native.Rect bar,out TaskbarSpaceResult space,out DateTimeOffset? measuredAt)
     {
         var s=Volatile.Read(ref _snapshot);space=default;measuredAt=null;
-        if(s==null||s.Handle!=handle||s.Bar.Left!=bar.Left||s.Bar.Right!=bar.Right||s.Bar.Height!=bar.Height||Stopwatch.GetElapsedTime(s.At).TotalMilliseconds>=800)return false;
+        if(s==null||s.Handle!=handle||!s.Bar.Equals(bar)||Stopwatch.GetElapsedTime(s.At).TotalMilliseconds>=ReservationSnapshot.FreshnessMs)return false;
         space=s.Space;measuredAt=s.MeasuredAt;return true;
     }
     internal void Invalidate(){if(Interlocked.Exchange(ref _snapshot,null)!=null)SignalChanged();}
@@ -40,7 +40,7 @@ internal sealed class TaskbarOccupancy : IDisposable
                     var cache=new CacheRequest();cache.Add(AutomationElement.BoundingRectangleProperty);cache.Add(AutomationElement.IsOffscreenProperty);cache.Add(AutomationElement.ClassNameProperty);
                     AutomationElementCollection items;
                     using(cache.Activate())items=root.FindAll(TreeScope.Descendants,new OrCondition(new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Button),new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem),new PropertyCondition(AutomationElement.ClassNameProperty,"Taskbar.TaskbarFrameAutomationPeer")));
-                    var frame=false;var usable=true;var visible=new List<TaskbarItem>();
+                    var frame=false;var visible=new List<TaskbarItem>();
                     foreach(AutomationElement item in items)
                     {
                         var current=item.Cached;var r=current.BoundingRectangle;
@@ -49,24 +49,23 @@ internal sealed class TaskbarOccupancy : IDisposable
                         if(className=="Taskbar.TaskbarFrameAutomationPeer"){frame=true;continue;}
                         if(!TaskbarSpace.TryRoundBounds(r.Left,r.Top,r.Right,r.Bottom,out var itemBounds))
                         {
-                            usable=false;
-                            break;
+                            continue;
                         }
                         if(className.StartsWith("Taskbar.TaskListButton",StringComparison.Ordinal))frame=true;
                         visible.Add(new(itemBounds,className.StartsWith("SystemTray.",StringComparison.Ordinal)));
                     }
-                    var measured=usable?TaskbarSpace.Measure(new(bounds.Left,bounds.Top,bounds.Right,bounds.Bottom),visible,frame):null;
+                    var measured=TaskbarSpace.Measure(new(bounds.Left,bounds.Top,bounds.Right,bounds.Bottom),visible,frame);
                     if(!_stop&&measured is {} space&&Native.GetWindowRect(taskbar,out var after)&&after.Equals(bounds)){
                         var previous=Volatile.Read(ref _snapshot);Volatile.Write(ref _snapshot,new(taskbar,bounds,space,Stopwatch.GetTimestamp(),DateTimeOffset.UtcNow));
                         if(previous==null||previous.Handle!=taskbar||!previous.Bar.Equals(bounds)||previous.Space!=space)SignalChanged();
                     }
-                    else Invalidate();
+                    // A transient peer disappearing must not erase the last bounded snapshot.
+                    // TrySpace expires it, and validates the HWND and the complete rectangle.
                 }
                 else Invalidate();
             }
             catch(Exception ex)
             {
-                Invalidate();
                 var now=Environment.TickCount64;
                 if(!_stop&&now>=logAfter)
                 {
@@ -74,7 +73,7 @@ internal sealed class TaskbarOccupancy : IDisposable
                     logAfter=now+5000;
                 }
             }
-            Thread.Sleep(200);
+            Thread.Sleep(400);
         }
     }
     public void Dispose(){_stop=true;Invalidate();}

@@ -60,7 +60,7 @@ internal sealed class SoftLightTexture:Grid
     }
     // Drift moves the texture, never the clipping silhouette. Overscan follows
     // each surface's travel plus filter support; ordinary capsules keep 8 DIP.
-    internal SoftLightTexture(double edgeFeather=0){_edgeFeather=edgeFeather;IsHitTestVisible=false;Children.Add(_stage);_stage.Children.Add(_moving);Canvas.SetLeft(_moving,-8);Canvas.SetTop(_moving,-8);Loaded+=(_,_)=>{Viewport();Render();Motion();};SizeChanged+=(_,_)=>{Viewport();Render();};Unloaded+=(_,_)=>{++_version;_signature="";_rasterCancellation?.Cancel();_rasterCancellation=null;Motion(loaded:false);};}
+    internal SoftLightTexture(double edgeFeather=0){_edgeFeather=edgeFeather;IsHitTestVisible=false;Children.Add(_stage);_stage.Children.Add(_moving);Canvas.SetLeft(_moving,-8);Canvas.SetTop(_moving,-8);Loaded+=(_,_)=>{Viewport();Render();Motion();};SizeChanged+=(_,_)=>{Viewport();Render();};Unloaded+=(_,_)=>{++_version;_signature="";_rasterCancellation?.Cancel();_rasterCancellation=null;Motion(loaded:false);_moving.Children.Clear();_front=null;};}
     private void Viewport()
     {
         Clip=new RectangleGeometry{Rect=new Windows.Foundation.Rect(0,0,ActualWidth,ActualHeight)};
@@ -79,7 +79,10 @@ internal sealed class SoftLightTexture:Grid
             GlassDiagnostics.Raster();var fieldWidth=ActualWidth*scale;var fieldHeight=ActualHeight*scale;var padX=_padding*scale;var padY=padX;var feather=_edgeFeather*scale;
             var pixels=await Task.Run(()=>Rasterize(w,h,spots,fieldWidth,fieldHeight,padX,padY,feather,token),token);
             if(token.IsCancellationRequested||version!=_version||!IsLoaded)return;
-            GlassDiagnostics.Completed();var bitmap=new WriteableBitmap(w,h);using(var stream=bitmap.PixelBuffer.AsStream())stream.Write(pixels);bitmap.Invalidate();var next=new Image{Source=bitmap,Stretch=Stretch.Fill,Width=_moving.Width,Height=_moving.Height};var old=_front;_front=next;_moving.Children.Add(next);
+            GlassDiagnostics.Completed();var bitmap=new WriteableBitmap(w,h);using(var stream=bitmap.PixelBuffer.AsStream())stream.Write(pixels);bitmap.Invalidate();var next=new Image{Source=bitmap,Stretch=Stretch.Fill,Width=_moving.Width,Height=_moving.Height};var old=_front;_front=next;
+            // At most one outgoing texture survives a slider update.
+            foreach(var stale in _moving.Children.OfType<Image>().Where(image=>!ReferenceEquals(image,old)).ToArray())_moving.Children.Remove(stale);
+            _moving.Children.Add(next);
             if(_animate&&_active&&old!=null)
             {
                 Ui.Fade(next,0,false);Ui.Fade(next,1,true,.8);Ui.Fade(old,0,true,.8);

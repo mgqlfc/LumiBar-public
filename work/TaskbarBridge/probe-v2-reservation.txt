@@ -1,0 +1,6 @@
+{"stage":"before","tray":[1950,1522,2560,1600]}
+{"attachHresult":"0x00000000","explorer":34460,"width":96}
+{"status":3,"error":"0x00000000","left":1784,"top":1522,"right":1942,"bottom":1600,"actualDip":95.75757598876953,"handle":1510512600,"callbacks":473,"candidates":1,"discoverError":"0x00000000","container":2}
+{"stage":"during","tray":[1791,1522,2560,1600]}
+releasedStatus=4
+{"stage":"after","tray":[1950,1522,2560,1600]}

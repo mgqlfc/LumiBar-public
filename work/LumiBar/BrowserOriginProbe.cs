@@ -41,9 +41,10 @@ internal sealed class BrowserOriginProbe
             _firstProbe=true;
         }
         var foreground=Native.GetForegroundWindow();
-        if(_window!=foreground){_window=foreground;_retryAt=0;}
+        if(_window!=foreground){_window=foreground;if(IsBrowserWindow(foreground))_retryAt=0;}
         var now=Environment.TickCount64;
-        if(_pending is {} pending&&(pending.Work.IsCompleted||now>=pending.Request.Deadline))
+        if(_pending is {} overdue&&now>=overdue.Request.Deadline)_firstProbe=false;
+        if(_pending is {} pending&&pending.Work.IsCompleted)
         {
             _pending=null;
             if(pending.Request.Key==key&&pending.Request.Revision==revision)
@@ -147,13 +148,16 @@ internal sealed class BrowserOriginProbe
 
     private static Evidence? InspectWindow(Request request,BrowserWindow window)
     {
+        var owned=new HashSet<object>(ReferenceEqualityComparer.Instance);
+        BrowserAutomationClient.IElement? Own(BrowserAutomationClient.IElement? element)
+        {if(element!=null)owned.Add(element);return element;}
         try
         {
             var titleMatches=BrowserMediaSites.CaptionMatches(request.Title,window.Caption);
             var previousMusic=request.Previous is {} previous&&previous.Site==BrowserMediaSite.Music&&
                 previous.Source==request.Source&&previous.Window==window;
             using var automation=new BrowserAutomationClient();
-            if(automation.Root(window.Handle) is not {} root)return null;
+            if(Own(automation.Root(window.Handle)) is not {} root)return null;
             var walker=automation.Walker;
             var pending=new Queue<(BrowserAutomationClient.IElement Element,int Depth,int Tab)>();
             pending.Enqueue((root,0,-1));
@@ -192,7 +196,7 @@ internal sealed class BrowserOriginProbe
                     var observed=BrowserMediaSites.FromAddress(element.GetCurrentPropertyValue(ValueProperty) as string);
                     if(observed!=BrowserMediaSite.Unknown)site=observed;
                 }
-                for(var child=walker.GetFirstChildElement(element);child!=null;child=walker.GetNextSiblingElement(child))
+                for(var child=Own(walker.GetFirstChildElement(element));child!=null;child=Own(walker.GetNextSiblingElement(child)))
                 {
                     if(Environment.TickCount64>=request.Deadline)return null;
                     if(pending.Count>=300){truncated=true;break;}
@@ -205,6 +209,10 @@ internal sealed class BrowserOriginProbe
         }
         catch(Exception ex) when(ex is COMException or InvalidOperationException or
             UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception){}
+        finally
+        {
+            foreach(var item in owned)if(Marshal.IsComObject(item))Marshal.ReleaseComObject(item);
+        }
         return null;
     }
 

@@ -123,6 +123,11 @@ internal sealed class LyricLibraryStore(string folder)
     private LyricLibraryEntry[] ListedEntries(bool includeDeleted)=>_entries.Values
         .Where(entry=>includeDeleted?entry.CanList:entry.VisibleInLibrary).ToArray();
 
+    internal static LyricLibraryEntry[] PreviewRecordings(LyricLibraryEntry track,IEnumerable<LyricLibraryEntry> entries)=>
+        entries.Where(entry=>entry.Player==track.Player&&
+            (entry.HasLyrics||entry.Deleted||entry.ExplicitlyManaged||entry.MatchEpoch>0||entry.TimelineVerified)&&
+            LyricMatchScore.SamePreviewMetadata(track,entry.Title,entry.Artist,entry.Album)).Take(2).ToArray();
+
     internal LyricLibraryEntry Replace(LyricLibraryEntry expected,LyricLibraryEntry replacement)
     {
         if(!StringComparer.Ordinal.Equals(expected.Key,replacement.Key))throw new ArgumentException("歌词曲目已改变。");
@@ -140,13 +145,18 @@ internal sealed class LyricLibraryStore(string folder)
         lock(WriterFor(expected.Key))
         {
             if(!ReferenceEquals(FindForWrite(expected.Key),expected))return false;
+            LyricLibraryEntry[] snapshot;
+            lock(_gate)snapshot=_entries.Values.ToArray();
+            if(!LyricLibraryDisplay.IsStalePlaceholder(expected,snapshot,protectedKeys))return false;
+            // Disk reads and the caller's cache/current-track check can be slow.
+            // Run those outside the in-memory gate, then revalidate the latest
+            // evidence before the existing atomic commit.
+            var onDisk=Load(FilePath(expected.Key));
+            if(onDisk==null||onDisk.HasLyrics||(onDisk with{Lines=expected.Lines})!=expected||!canArchive())return false;
             lock(_gate)
             {
-                // Keep the evidence and the optimistic identity valid through the write.
-                // Any later automatic lyric writer sees the tombstone and changed epoch.
-                if(!LyricLibraryDisplay.IsStalePlaceholder(expected,_entries.Values,protectedKeys))return false;
-                var onDisk=Load(FilePath(expected.Key));
-                if(onDisk==null||onDisk.HasLyrics||(onDisk with{Lines=expected.Lines})!=expected||!canArchive())return false;
+                if(!LyricLibraryDisplay.IsStalePlaceholder(expected,_entries.Values,protectedKeys)||
+                    !_entries.TryGetValue(expected.Key,out var latest)||!ReferenceEquals(latest,expected))return false;
                 Write(expected with{Deleted=true,MatchEpoch=expected.MatchEpoch+1,Updated=DateTimeOffset.UtcNow});
                 return true;
             }

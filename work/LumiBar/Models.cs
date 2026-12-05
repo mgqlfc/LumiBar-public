@@ -79,7 +79,7 @@ internal sealed class Preferences
         FontFamily=FontFamily?.Trim();if(string.IsNullOrEmpty(FontFamily)||FontFamily.Length>128||FontFamily.Any(char.IsControl)||FontFamily.IndexOfAny([':', '/', '\\'])>=0)FontFamily=null;
         static string? CleanFont(string? name){name=name?.Trim();return string.IsNullOrEmpty(name)||name.Length>128||name.Any(char.IsControl)||name.IndexOfAny([':', '/', '\\'])>=0?null:name;}
         ChineseFontFamily=CleanFont(ChineseFontFamily);WesternFontFamily=CleanFont(WesternFontFamily);
-        // Old built-in font choices return to the current defaults for their scripts.
+        // Retired bundled names return to the current public script defaults.
         if(FontDefaults.IsLegacyChinese(FontFamily))FontFamily=null;
         if(FontDefaults.IsLegacyChinese(ChineseFontFamily))ChineseFontFamily=null;
         if(FontDefaults.IsLegacyChinese(WesternFontFamily))WesternFontFamily=null;

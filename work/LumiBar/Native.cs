@@ -80,6 +80,20 @@ internal static partial class Native
     internal static void Configure(Window window,bool capsule)
     {
         var h=WinRT.Interop.WindowNative.GetWindowHandle(window);
+        if(window is SurfaceWindow {IsDesktopHost:true})
+        {
+            if(window.AppWindow.Presenter is OverlappedPresenter desktop)
+            {
+                desktop.SetBorderAndTitleBar(true,true);
+                desktop.IsResizable=desktop.IsMaximizable=desktop.IsMinimizable=true;
+                desktop.IsAlwaysOnTop=false;
+            }
+            window.AppWindow.IsShownInSwitchers=true;
+            SetWindowLong(h,-20,(nint)(((long)GetWindowLong(h,-20)&~0x80L&~0x08000000L)|0x40000L));
+            SetTopmost(window,false);
+            RefreshDesktopChrome(window,h);
+            return;
+        }
         if(window.AppWindow.Presenter is OverlappedPresenter p) { p.SetBorderAndTitleBar(false,false); p.IsResizable=false; p.IsMaximizable=false; p.IsMinimizable=false; p.IsAlwaysOnTop=true; }
         window.AppWindow.IsShownInSwitchers=false;
         var style=(long)GetWindowLong(h,-20)|0x80L;
@@ -104,12 +118,31 @@ internal static partial class Native
     {
         GlassDiagnostics.Chrome();
         var h=WinRT.Interop.WindowNative.GetWindowHandle(window);
+        if(window is SurfaceWindow {IsDesktopHost:true}){RefreshDesktopChrome(window,h);return;}
         var style=(long)GetWindowLong(h,-16);var clean=style&~0x00C40000L;
         if(style!=clean){SetWindowLong(h,-16,(nint)clean);SetWindowPos(h,0,0,0,0,0,0x37);}
         var border=unchecked((int)0xFFFFFFFE);DwmSetWindowAttribute(h,34,ref border,4);
         var corner=1;if(window is not CapsuleWindow){var noNonClient=1;DwmSetWindowAttribute(h,2,ref noNonClient,4);}DwmSetWindowAttribute(h,33,ref corner,4);CapsuleTransparency.Enable(h,window is CapsuleWindow);EnableAlphaComposition(h);
         var element=(window as SurfaceWindow)?.Root??window.Content as FrameworkElement;
         var dark=element?.ActualTheme==ElementTheme.Dark?1:0;DwmSetWindowAttribute(h,20,ref dark,4);
+    }
+    private static void RefreshDesktopChrome(Window window,nint hwnd)
+    {
+        // Do not strip WS_CAPTION/WS_THICKFRAME or install the popup hit-test
+        // subclass: both are needed by normal resize/caption interactions.
+        var border=unchecked((int)0xFFFFFFFF);DwmSetWindowAttribute(hwnd,34,ref border,4);
+        var corner=2;DwmSetWindowAttribute(hwnd,33,ref corner,4);
+        var ncRendering=2;DwmSetWindowAttribute(hwnd,2,ref ncRendering,4);
+        var transitions=0;DwmSetWindowAttribute(hwnd,3,ref transitions,4);
+        var element=(window as SurfaceWindow)?.Root??window.Content as FrameworkElement;
+        var dark=element?.ActualTheme==ElementTheme.Dark?1:0;DwmSetWindowAttribute(hwnd,20,ref dark,4);
+    }
+    [DllImport("user32.dll")] private static extern bool IsIconic(nint hwnd);
+    internal static bool IsMinimized(Window window)=>IsIconic(WinRT.Interop.WindowNative.GetWindowHandle(window));
+    internal static void RestoreMinimized(Window window)
+    {
+        var hwnd=WinRT.Interop.WindowNative.GetWindowHandle(window);
+        if(IsIconic(hwnd))ShowWindow(hwnd,9);
     }
 
     internal static TaskbarArea? ReadTaskbar(TaskbarOccupancy? occupancy=null)

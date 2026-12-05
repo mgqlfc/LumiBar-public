@@ -66,6 +66,8 @@ public partial class App : Application
         AccentTheme.Initialize(Prefs.AccentColor);
         Occupancy=new();SettingsWindow=new();WeatherWindow=new();MusicWindow=new();WeatherCapsule=new(false);MusicCapsule=new(true);WeatherHover=new(false);MusicHover=new(true);
         MusicWindow.SurfaceVisibilityChanged+=MusicCapsule.SetMusicDetailVisible;
+        if(Environment.GetCommandLineArgs().Contains("--inspect-qa078-weather")){await InspectQa078Weather();return;}
+        if(Environment.GetCommandLineArgs().Contains("--inspect-qa078-accessibility")){await InspectQa078Accessibility();return;}
         if(settingsSyncProbe){await InspectSettingsSync();return;}
         if(hoverLayoutProbe){await InspectHoverLayout();return;}
         if(surfaceProbe){await InspectSurfaceCycle();return;}
@@ -85,16 +87,15 @@ public partial class App : Application
         var dispatcher=DispatcherQueue.GetForCurrentThread();
         if(!FrontendBackend)_outsideClicks=new((x,y)=>
         {
-            var open=new SurfaceWindow[]{WeatherWindow,MusicWindow,SettingsWindow}
-                .Where(w=>w.IsOpen&&!w.KeepOpen&&!w.HasLightDismissPopup())
+            var open=new SurfaceWindow[]{WeatherWindow,MusicWindow}
+                .Where(w=>w.IsOpen&&!w.KeepOpen)
                 .Select(w=>(Window:w,Revision:w.VisibilityRevision)).ToArray();
+            if(open.Length==0)return;
             dispatcher.TryEnqueue(()=>
             {
                 foreach(var (window,revision) in open)
                 {
-                    if(!window.CanDismiss(revision)||Native.ContainsPoint(window,x,y,true))continue;
-                    if(window==SettingsWindow&&(_tray?.Contains(x,y)==true||
-                        _lyricManager is {IsOpen:true} library&&Native.ContainsPoint(library,x,y)))continue;
+                    if(!window.CanDismiss(revision)||window.HasLightDismissPopup()||Native.ContainsPoint(window,x,y,true))continue;
                     var owner=window==MusicWindow?MusicCapsule:window==WeatherWindow?WeatherCapsule:null;
                     if(owner!=null&&Native.ContainsPoint(owner,x,y))continue;
                     Trace("outside-click",$"Dismiss {window.Title}");
@@ -236,6 +237,10 @@ public partial class App : Application
         try{
             GlassDiagnostics.Report();
             if(Environment.TickCount64-_lastRendererCheck>=250){_lastRendererCheck=Environment.TickCount64;CheckRenderer();CheckPluginMenus();}
+            var animating=Track?.Playing==true||MusicWindow.IsOpen||WeatherWindow.IsOpen||SettingsWindow.IsOpen||
+                MusicHover.IsOpen||WeatherHover.IsOpen||_lyricManager is {IsOpen:true,IsMinimized:false}||MusicCapsule.Fading;
+            var interval=TimeSpan.FromMilliseconds(animating?16:250);
+            if(timer.Interval!=interval)timer.Interval=interval;
             RestoreCapsuleLayers();
             WeatherHover.CheckPointer();MusicHover.CheckPointer();
             var now=DateTime.UtcNow;if(!FrontendBackend&&Prefs.AutoLocateCity&&!LocationBusy&&(now-_lastLocation).TotalMinutes>=15)_=UseSystemLocation(automaticRefresh:true);if((now-_lastLayout).TotalMilliseconds>500){_lastLayout=now;ExpireWeatherAlerts();Layout();}
@@ -268,19 +273,28 @@ public partial class App : Application
             _missingSince=default;Track=null;Lines=[];MusicHover.Cancel();LyricsStatus="播放一首歌，歌词会显示在这里";CancelLyricsLoad();MusicWindow.RenderTrack(null);MusicCapsule.SetPresent(false);Spectrum.Stop();_frontendApi?.Notify("media");
             return;
         }
-        _missingSince=default;var changed=Track?.Key!=current.Key;var kindChanged=Track?.Kind!=current.Kind||Track?.BrowserSite!=current.BrowserSite;var artworkChanged=!ReferenceEquals(Track?.Cover,current.Cover);var playbackChanged=Track?.Playing!=current.Playing;var notify=changed||kindChanged||artworkChanged||playbackChanged||Track?.PlaybackRate!=current.PlaybackRate||Track?.Controls!=current.Controls||Track?.ShuffleEnabled!=current.ShuffleEnabled||Track?.RepeatMode!=current.RepeatMode||!current.Playing&&Math.Abs((Track?.Position??0)-current.Position)>.5;Track=current;if(notify)_frontendApi?.Notify("media");
+        var previous=Track;
+        _=Lyrics.RememberArtwork(current);
+        var changed=previous?.Key!=current.Key;
+        var kindChanged=previous?.Kind!=current.Kind||previous?.BrowserSite!=current.BrowserSite;
+        var verificationChanged=previous?.TimelineVerified!=current.TimelineVerified;
+        var keepTextPreview=changed&&!kindChanged&&previous is {Duration:<=0}&&current.Duration>0&&
+            previous.Title==current.Title&&previous.Artist==current.Artist&&previous.Album==current.Album&&previous.Source==current.Source&&
+            LyricsStatus.StartsWith("文本预览",StringComparison.Ordinal)&&Lines.Count>0;
+        _missingSince=default;var artworkChanged=!ReferenceEquals(previous?.Cover,current.Cover);var playbackChanged=previous?.Playing!=current.Playing;var notify=changed||kindChanged||artworkChanged||playbackChanged||previous?.PlaybackRate!=current.PlaybackRate||previous?.Controls!=current.Controls||previous?.ShuffleEnabled!=current.ShuffleEnabled||previous?.RepeatMode!=current.RepeatMode||!current.Playing&&Math.Abs((previous?.Position??0)-current.Position)>.5;Track=current;if(notify)_frontendApi?.Notify("media");
         if(changed)
         {
             var started=System.Diagnostics.Stopwatch.GetTimestamp();
-            Lines=[];MediaStatus="";LyricsStatus="正在读取歌词…";MusicWindow.RenderTrack(current);
+            if(!keepTextPreview){Lines=[];LyricsStatus="正在读取歌词…";}
+            MediaStatus="";MusicWindow.RenderTrack(current,keepTextPreview);
             var elapsed=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if(elapsed>=150)Trace("media-latency",$"music detail update {elapsed:F1}ms");
         }
         else if(artworkChanged)MusicWindow.RenderArtwork(current);
-        if(changed||kindChanged)
+        if(changed||kindChanged||verificationChanged)
         {
             var started=System.Diagnostics.Stopwatch.GetTimestamp();
-            _=LoadLyrics();
+            _=LoadLyrics(keepTextPreview);
             var elapsed=System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if(elapsed>=150)Trace("media-latency",$"lyric setup before async wait {elapsed:F1}ms");
         }
@@ -289,8 +303,10 @@ public partial class App : Application
         MusicCapsule.SetPresent(Prefs.ShowMusic&&!ExternalRendererActive&&!FrontendBackend);MusicWindow.UpdatePosition();
     }
     internal bool LyricsMatching {get;private set;}
+    private readonly CancellationTokenSource _shutdownCancellation=new();
+    internal CancellationToken ShutdownCancellation=>_shutdownCancellation.Token;
 
-    internal async Task LoadLyrics()
+    internal async Task LoadLyrics(bool keepTextPreview=false)
     {
         CancelLyricsLoad();
         var track=Track;
@@ -304,11 +320,27 @@ public partial class App : Application
         try
         {
             LyricsMatching=allowOnline;
-            Lines=[];
-            LyricsStatus=allowOnline?"正在匹配歌词…":"正在读取本地歌词…";
-            MusicWindow.RenderLyrics();_frontendApi?.Notify("lyrics");
+            if(!keepTextPreview)
+            {
+                Lines=[];
+                LyricsStatus=allowOnline?"正在匹配歌词…":"正在读取本地歌词…";
+            }
+            if(!keepTextPreview){MusicWindow.RenderLyrics();_frontendApi?.Notify("lyrics");}
             var result=await Lyrics.Get(track,token,allowOnline,browserBlocked,Prefs.AutoWordLyrics);
             if(!CanPublish())return;
+            if(allowOnline&&result.status==LyricsService.SourcesTemporarilyUnavailable)
+            {
+                if(!keepTextPreview)
+                {
+                    LyricsStatus="歌词来源暂未响应，正在重试…";
+                    MusicWindow.RenderLyrics();_frontendApi?.Notify("lyrics");
+                }
+                await Task.Delay(TimeSpan.FromSeconds(2),token);
+                result=await Lyrics.Get(track,token,allowOnline,browserBlocked,Prefs.AutoWordLyrics);
+                if(!CanPublish())return;
+                if(keepTextPreview&&result.lines.Count==0&&result.status==LyricsService.SourcesTemporarilyUnavailable)
+                    return;
+            }
             PublishLyrics(result.lines,result.status);
             if(allowOnline&&track.TimelineVerified&&CanPublish()&&await Lyrics.UpgradeOnlineLyrics(track.Key,Prefs.AutoWordLyrics,token,
                 preserveTiming:CurrentLyricsOffset!=0) is {} upgraded&&CanPublish())
@@ -374,6 +406,7 @@ public partial class App : Application
     }
     internal void SelectCity(City city,bool automatic=false)
     {
+        if(!automatic&&!Prefs.AutoLocateCity&&SavedCities.Same(Prefs.City,city))return;
         if(automatic&&Prefs.AutoLocateCity&&Forecast!=null&&Prefs.City is {} previous&&SavedCities.Same(previous,city))
         {LocatedCity=previous;return;}
         if(automatic)LocatedCity=city;if(!automatic){++_locationRequest;_locationCts?.Cancel();LocationBusy=false;LocationStatus="";}SavedCities.Select(Prefs,city,automatic);_weatherGeneration++;_weatherSchedule.Invalidate();Forecast=Weather.Cached(WeatherIdentity(city),city);WeatherStatus="正在更新…";PersistSettings();WeatherWindow.Render();WeatherCapsule.Refresh();if(WeatherHover.IsOpen)WeatherHover.Render();_=RefreshWeather();}
@@ -402,7 +435,8 @@ public partial class App : Application
             _locationCts?.Cancel();
             _locationCts=source=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             LocationBusy=true;_lastLocation=DateTime.UtcNow;
-            if(!automaticRefresh){LocationStatus="正在读取系统位置…";WeatherWindow.Render();}
+            if(!automaticRefresh)LocationStatus="正在读取系统位置…";
+            WeatherWindow.Render();
             var city=await Weather.Locate(source.Token,automaticRefresh?Prefs.City:null);
             if(!Exiting&&request==_locationRequest&&!source.IsCancellationRequested){LocationStatus="";SelectCity(city,true);return city;}
         }
@@ -420,7 +454,7 @@ public partial class App : Application
             if(request==_locationRequest)
             {
                 LocationBusy=false;
-                if(!Exiting&&(!automaticRefresh||previousStatus!=LocationStatus))
+                if(!Exiting)
                 {WeatherWindow.Render();_frontendApi?.Notify("weather");}
             }
             if(ReferenceEquals(_locationCts,source))_locationCts=null;
@@ -433,7 +467,7 @@ public partial class App : Application
         Prefs.Favorites.RemoveAll(c=>SavedCities.Same(c,city));
         if(SavedCities.Same(Prefs.City,city)&&!Prefs.AutoLocateCity)
         {
-            Prefs.City=null;Forecast=null;++_weatherGeneration;_weatherBusy=false;_weatherSchedule.Invalidate();
+            Prefs.City=null;Forecast=null;++_weatherGeneration;_weatherRequests.Cancel();_warningRequest?.Cancel();_weatherBusy=false;_weatherSchedule.Invalidate();
             if(Prefs.Favorites.FirstOrDefault() is {} next){SelectCity(next);return;}
             WeatherStatus="选择一个城市，开始查看天气";
         }
@@ -466,21 +500,23 @@ public partial class App : Application
     {
         _previewedGlassDensity=Prefs.GlassOpacity;
         GlassDiagnostics.Preview();
-        foreach(var window in AllSurfaceWindows())(window.SystemBackdrop as GlassBackdrop)?.Refresh();
+        foreach(var window in AllSurfaceWindows())window.RefreshGlass();
         _lyricManager?.ApplyGlass();
         SettingsWindow.RefreshPreviewGlass();
     }
     internal void SetAccent(string id){id=AccentPalettes.Normalize(id);if(Prefs.AccentColor==id)return;Prefs.AccentColor=id;PersistSettings();RefreshAccent();}
-    internal void RefreshAccent(){if(AccentTheme.Apply(Prefs.AccentColor,Prefs.Animations)){SettingsWindow.ApplyPreview();_lyricManager?.ApplyTheme();}SettingsWindow.UpdateAccentSelection();_frontendApi?.Notify("appearance");}
+    internal void RefreshAccent(){if(AccentTheme.Apply(Prefs.AccentColor,Prefs.Animations)){SettingsWindow.RefreshGlass();SettingsWindow.ApplyPreview();_lyricManager?.ApplyTheme();}SettingsWindow.UpdateAccentSelection();_frontendApi?.Notify("appearance");}
     internal void PreviewSettings(){PreviewGlass();WeatherCapsule.Refresh();MusicCapsule.Refresh();MusicWindow.ApplyGlow();WeatherWindow.ApplyEffects();SettingsWindow.ApplyPreview();if(WeatherHover.IsOpen)WeatherHover.Render();if(MusicHover.IsOpen)MusicHover.Render();Layout();}
     private void ApplyTheme(bool force=false)
     {
         using var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
         var appLight=(int?)key?.GetValue("AppsUseLightTheme")!=0;var taskLight=(int?)key?.GetValue("SystemUsesLightTheme")!=0;
-        var signature=$"{Prefs.Theme}/{appLight}/{taskLight}/{Prefs.Glow}/{Prefs.CoverGlow}";if(!force&&signature==_theme)return;_theme=signature;
+        var highContrast=AccessibilityMode.HighContrast;
+        var signature=$"{Prefs.Theme}/{appLight}/{taskLight}/{Prefs.Glow}/{Prefs.CoverGlow}/{highContrast}";if(!force&&signature==_theme)return;_theme=signature;
         foreach(var win in AllSurfaceWindows()){
             var light=Prefs.Theme=="Light"||Prefs.Theme=="System"&&(win is CapsuleWindow or HoverPreviewWindow?taskLight:appLight);
-            win.Root.RequestedTheme=light?ElementTheme.Light:ElementTheme.Dark;(win.SystemBackdrop as GlassBackdrop)?.Refresh();
+            win.SetSurfaceTheme(light?ElementTheme.Light:ElementTheme.Dark);
+            win.LightHost.Visibility=highContrast?Visibility.Collapsed:Visibility.Visible;
         }
         _lyricManager?.ApplyTheme();
         MusicWindow.ApplyGlow();MusicCapsule.ApplyGlow();_frontendApi?.Notify("appearance");
@@ -506,7 +542,7 @@ public partial class App : Application
     {
         if(FrontendBackend||Exiting)return;var a=Native.ReadTaskbar(Occupancy);if(a==null){SetSlots(new(new(null,"hidden"),new(null,"hidden"),"unavailable"));if(RendererLeases.Current is {} missing)RendererWindows.Hide(missing);return;}
         var reservation=Reservation?.Snapshot;var bar=new ScreenRect(a.Bar.Left,a.Bar.Top,a.Bar.Right,a.Bar.Bottom);
-        var hasCapsules=Prefs.ShowWeather||Prefs.ShowMusic&&Track!=null;
+        var hasCapsules=Prefs.ShowWeather||Prefs.ShowMusic&&(Track!=null||MusicCapsule.Fading);
         var slot=_slotContinuity.Resolve(bar,a.Scale,a.ExplorerPid,hasCapsules&&reservation?.ExplorerPid==a.ExplorerPid&&reservation.Reserved?reservation.Slot:null,hasCapsules?reservation?.Status??"unavailable":"disabled",a.AutoHide,Environment.TickCount64);
         if(a.AutoHide&&!a.Visible&&Reservation!=null){
             var warmSizes=RendererLeases.Current?.Sizes;var warmScale=a.Scale;
@@ -572,7 +608,7 @@ public partial class App : Application
         var revision=++_mediaCommandRevision;
         try{await command();if(revision!=_mediaCommandRevision||Exiting)return;MediaStatus="";_lastMedia=default;}
         catch(OperationCanceledException) when(revision!=_mediaCommandRevision||Exiting){return;}
-        catch(Exception ex){if(revision!=_mediaCommandRevision||Exiting)return;MediaStatus=ex is InvalidOperationException?ex.Message:"播放器暂时没有响应";Log("media-control",ex);}
+        catch(Exception ex){if(revision!=_mediaCommandRevision||Exiting)return;MediaStatus=ex is InvalidOperationException or TimeoutException?ex.Message:"播放器暂时没有响应";Log("media-control",ex);}
         MusicWindow.UpdatePlayback();
     }
     internal Task TogglePlayback()=>ControlMedia(Media.Toggle);
@@ -582,7 +618,7 @@ public partial class App : Application
     internal Task SeekPlayback(double seconds,MediaCommandTarget? target)=>ControlMedia(()=>Media.Seek(seconds,target));
     internal void PositionFlyout(SurfaceWindow window,int width,double height)
     {
-        width+=PopupShadow.Gutter*2;height+=PopupShadow.Gutter*2;var a=Native.ReadTaskbar();if(a==null){window.AppWindow.Resize(new(width,(int)Math.Ceiling(height)));return;}
+        width+=PopupShadow.Gutter*2;height+=PopupShadow.Gutter*2;var a=Native.ReadTaskbar();if(a==null){var dpi=Native.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window))/96d;window.AppWindow.Resize(new((int)Math.Ceiling(width*dpi),(int)Math.Ceiling(height*dpi)));return;}
         var musicAnchored=window==MusicWindow;
         var owner=musicAnchored?MusicCapsule:WeatherCapsule;
         var s=a.Scale;var margin=(int)Math.Ceiling(10*s);
@@ -610,7 +646,7 @@ public partial class App : Application
     {
         var fromPreview=WeatherHover.IsOpen;
         WeatherHover.Cancel();MusicHover.Cancel();
-        SettingsWindow.HideSurface();MusicWindow.HideSurface();
+        MusicWindow.HideSurface();
         PositionFlyout(WeatherWindow,WeatherWindow.PreferredWidth,WeatherWindow.PreferredHeight());
         WeatherWindow.ShowSurface(fromPreview:fromPreview);
     }
@@ -618,7 +654,7 @@ public partial class App : Application
     {
         var fromPreview=MusicHover.IsOpen;
         WeatherHover.Cancel();MusicHover.Cancel();
-        SettingsWindow.HideSurface();WeatherWindow.HideSurface();
+        WeatherWindow.HideSurface();
         PositionFlyout(MusicWindow,420,650);
         MusicWindow.ShowSurface(fromPreview:fromPreview);
     }
@@ -626,12 +662,8 @@ public partial class App : Application
     internal void OpenSettings()
     {
         WeatherHover.Cancel();MusicHover.Cancel();WeatherWindow.HideSurface();MusicWindow.HideSurface();
-        if(SettingsWindow.IsOpen)
-        {
-            SettingsWindow.ActivateSurface();
-            return;
-        }
-        SettingsWindow.PrepareToShow();PositionFlyout(SettingsWindow,560,650);SettingsWindow.ShowSurface();
+        if(!SettingsWindow.IsOpen)SettingsWindow.PrepareToShow();
+        SettingsWindow.ShowDesktopSettings();
     }
     internal async void OpenLyricLibrary(bool locate,bool chooseSource=false)
     {
@@ -697,6 +729,7 @@ public partial class App : Application
 
     private void PrepareShutdown()
     {
+        RunCleanup("pending-operations",()=>_shutdownCancellation.Cancel());
         RunCleanup("renderer",()=>{if(RendererLeases.Release("backend_shutdown") is {} external)RendererWindows.Hide(external);});
         RunCleanup("lyrics",CancelLyricsLoad);
         RunCleanup("warnings",()=>_warningRequest?.Cancel());
@@ -704,6 +737,8 @@ public partial class App : Application
         RunCleanup("capsule-motion",_capsuleMotion.Dispose);
         RunCleanup("timer",()=>_timer?.Stop());
         RunCleanup("taskbar-watcher",()=>_watcher?.Dispose());
+        RunCleanup("outside-clicks",()=>_outsideClicks?.Dispose());
+        RunCleanup("tray",()=>_tray?.Dispose());
     }
 
     private async Task DrainBackgroundServices()
@@ -772,3 +807,8 @@ public partial class App : Application
         Directory.CreateDirectory(Preferences.DataPath);File.WriteAllLines(Path.Combine(Preferences.DataPath,"self-test.txt"),results);Environment.ExitCode=results.Any(x=>x.StartsWith("FAIL"))?1:0;
     }
 }
+
+
+
+
+

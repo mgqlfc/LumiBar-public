@@ -120,7 +120,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
         if(_music&&App.Instance.Track==null){Cancel();return false;}
         var revision=++_renderRevision;
         if(!_music)Body.Children.Clear();var a=App.Instance;
-        if(_music){var t=a.Track!;foreach(var button in _controls.Children.OfType<Button>())Ui.CoverButtonHover(button);_play!.Background=Ui.CoverBrush(20,Root.ActualTheme);_controls.Visibility=_musicControls?Visibility.Visible:Visibility.Collapsed;_controls.Children.OfType<Button>().ElementAt(0).IsEnabled=t.Controls?.Previous==true;_controls.Children.OfType<Button>().ElementAt(2).IsEnabled=t.Controls?.Next==true;_play!.IsEnabled=t.Controls?.Toggle==true;_play.Content=new FontIcon{Glyph=t.Playing?"\uE769":"\uE768",FontSize=16};Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_play,t.Playing?"暂停":"播放");if(_musicInfo!=null)Body.Children.Remove(_musicInfo);_album!.Refresh();var row=new Grid{ColumnSpacing=13};row.ColumnDefinitions.Add(new(){Width=new GridLength(62)});row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var image=new Image{Stretch=Stretch.UniformToFill,Width=62,Height=62};var art=new Border{Child=image,CornerRadius=new CornerRadius(12),Width=62,Height=62};Ui.ClipRounded(art,12);row.Children.Add(art);var names=Ui.Stack(5);names.VerticalAlignment=VerticalAlignment.Center;var title=Ui.Text(t.Title,16);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;title.MaxLines=2;title.TextTrimming=TextTrimming.CharacterEllipsis;names.Children.Add(title);var artist=Ui.Text(t.Artist,12,.8);artist.TextTrimming=TextTrimming.CharacterEllipsis;artist.MaxLines=1;names.Children.Add(artist);var album=Ui.Text(string.IsNullOrWhiteSpace(t.Album)?"未知专辑":t.Album,11,.7);album.TextTrimming=TextTrimming.CharacterEllipsis;album.MaxLines=1;names.Children.Add(album);Grid.SetColumn(names,1);row.Children.Add(names);_musicInfo=row;Body.Children.Add(row);if(t.Cover is {Length:>0} bytes)_=DecodeCover(bytes,image,t.Key,revision);}
+        if(_music){var t=a.Track!;foreach(var button in _controls.Children.OfType<Button>())Ui.CoverButtonHover(button);_play!.Background=Ui.CoverBrush(20,Root.ActualTheme);_controls.Visibility=_musicControls?Visibility.Visible:Visibility.Collapsed;_controls.Children.OfType<Button>().ElementAt(0).IsEnabled=t.Controls?.Previous==true;_controls.Children.OfType<Button>().ElementAt(2).IsEnabled=t.Controls?.Next==true;_play!.IsEnabled=t.Controls?.Toggle==true;if(_play.Content is FontIcon playIcon)playIcon.Glyph=t.Playing?"\uE769":"\uE768";Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_play,t.Playing?"暂停":"播放");if(_musicInfo!=null)Body.Children.Remove(_musicInfo);_album!.Refresh();var row=new Grid{ColumnSpacing=13};row.ColumnDefinitions.Add(new(){Width=new GridLength(62)});row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var image=new Image{Stretch=Stretch.UniformToFill,Width=62,Height=62};var art=new Border{Child=image,CornerRadius=new CornerRadius(12),Width=62,Height=62};Ui.ClipRounded(art,12);row.Children.Add(art);var names=Ui.Stack(5);names.VerticalAlignment=VerticalAlignment.Center;var title=Ui.Text(t.Title,16);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;title.MaxLines=1;title.TextWrapping=TextWrapping.NoWrap;title.TextTrimming=TextTrimming.CharacterEllipsis;names.Children.Add(title);var artist=Ui.Text(t.Artist,12,.8);artist.TextTrimming=TextTrimming.CharacterEllipsis;artist.MaxLines=1;artist.TextWrapping=TextWrapping.NoWrap;names.Children.Add(artist);var album=Ui.Text(string.IsNullOrWhiteSpace(t.Album)?"未知专辑":t.Album,11,.7);album.TextTrimming=TextTrimming.CharacterEllipsis;album.MaxLines=1;album.TextWrapping=TextWrapping.NoWrap;names.Children.Add(album);Grid.SetColumn(names,1);row.Children.Add(names);ToolTipService.SetToolTip(row,string.Join(" · ",new[]{t.Title,t.Artist,t.Album}.Where(value=>!string.IsNullOrWhiteSpace(value))));_musicInfo=row;Body.Children.Add(row);if(t.Cover is {Length:>0} bytes)_=DecodeCover(bytes,image,t.Key,revision);}
         else
         {
             var f=a.Forecast;
@@ -148,6 +148,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             top.Children.Add(new WeatherGlyph(f.Code,f.IsDay,30){VerticalAlignment=VerticalAlignment.Center});
             var city=Ui.Text(a.Prefs.City?.Name??"天气",15);
             city.TextTrimming=TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(city,string.IsNullOrWhiteSpace(a.Prefs.City?.Region)?city.Text:$"{city.Text} · {a.Prefs.City!.Region}");
             city.TextWrapping=TextWrapping.NoWrap;
             city.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
             city.VerticalAlignment=VerticalAlignment.Center;
@@ -156,6 +157,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             var condition=Ui.Text(f.ConditionText??WeatherNames.Describe(f.Code),11,.75);
             condition.MaxWidth=54;
             condition.TextTrimming=TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(condition,condition.Text);
             condition.TextWrapping=TextWrapping.NoWrap;
             condition.VerticalAlignment=VerticalAlignment.Center;
             Grid.SetColumn(condition,2);
@@ -208,6 +210,7 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
                 label.TextTrimming=TextTrimming.CharacterEllipsis;
                 label.TextWrapping=TextWrapping.NoWrap;
                 label.MaxWidth=68;
+                ToolTipService.SetToolTip(cell,$"{title} · {value} · {note}");
                 caption.Children.Add(label);
                 Grid.SetRow(caption,2);
                 cell.Children.Add(caption);
@@ -218,7 +221,9 @@ internal sealed class HoverPreviewWindow:SurfaceWindow
             for(var i=0;i<3;i++)metrics.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
             var feels=Metric("体感",a.Temperature(f.FeelsLike),"当前",Symbol("M9,3 C9,0 15,0 15,3 L15,14 A5,5 0 1 1 9,14 Z M12,7 L12,17"));
             var rain=Metric("降水",f.Rain is {} rainPercent?$"{rainPercent:0}%":"—","未来 1 小时",new WeatherGlyph(61,true,14));
-            var aqiDot=f.Aqi switch{null=>(uint?)null,<=50=>0x25875Bu,<=100=>0xB78518u,<=150=>0xE78638u,<=200=>0xDD575Cu,<=300=>0x9C60AEu,_=>0x962F60u};
+            var aqiDot=f.Aqi switch{null=>(uint?)null,<=50=>0x25875Bu,
+                <=100=>Root.ActualTheme==ElementTheme.Dark?0xFBBF24u:0xD7B943u,
+                <=150=>0xE78638u,<=200=>0xDD575Cu,<=300=>0x9C60AEu,_=>0x962F60u};
             var air=Metric("空气",f.Aqi?.ToString("0")??"—",WeatherAir.Caption(f),Symbol("M3,15 C2,7 8,3 20,2 C20,13 15,20 7,18 M4,20 L16,7"),aqiDot);
             metrics.Children.Add(feels);
             Grid.SetColumn(rain,1);metrics.Children.Add(rain);

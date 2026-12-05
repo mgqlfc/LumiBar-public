@@ -21,7 +21,7 @@ internal static class TimedLyrics
         if(document.Root?.Name.LocalName!="tt")return [];
         var absolute=document.Root.Attributes().Any(a=>a.IsNamespaceDeclaration&&a.Name.LocalName is "itunes" or "amll");
         var result=new List<LyricLine>();
-        foreach(var paragraph in document.Descendants().Where(x=>x.Name.LocalName=="p"&&!IsAnnotation(x)))
+        foreach(var paragraph in document.Descendants().Where(x=>x.Name.LocalName=="p"&&!IsAnnotation(x)&&!x.Ancestors().Any(IsAnnotation)))
         {
             if(result.Count>=maxLines)break;
             if(ReadTime(paragraph.Attribute("begin")?.Value) is not {} start)continue;
@@ -34,15 +34,16 @@ internal static class TimedLyrics
                 range.Start>=0&&range.End>range.Start&&(lineEnd==null||start+range.End<=lineEnd+.05));
             var wordBase=relative?start:0;
             var parts=new List<LyricWord>();
-            var translation=string.Join("\n",paragraph.Elements().Where(child=>child.Attributes().Any(a=>
+            var translation=string.Join("\n",paragraph.Descendants().Where(child=>child.Attributes().Any(a=>
                 a.Name.LocalName=="role"&&a.Value is "translation" or "x-translation"))
                 .Select(child=>child.Value.Trim()).Where(value=>value.Length>0));
             if(translation.Length==0)translation=null;
             var containsUntimedText=false;
+            var malformedWordTime=false;
             foreach(var child in paragraph.Nodes())
             {
                 if(child is XElement annotation&&IsAnnotation(annotation))continue;
-                var value=child switch { XElement element when element.Name.LocalName=="br"=>"\n",XElement element=>element.Value,XText literal=>literal.Value,_=>"" };
+                var value=ReadVocalText(child);
                 if(value.Length==0)continue;
                 if(child is XElement span&&ReadTime(span.Attribute("begin")?.Value) is {} wordStart&&
                     ReadTime(span.Attribute("end")?.Value) is {} wordEnd&&wordEnd>wordStart&&
@@ -52,6 +53,8 @@ internal static class TimedLyrics
                 }
                 else
                 {
+                    if(child is XElement timed&&(timed.Attribute("begin")!=null||timed.Attribute("end")!=null))
+                        malformedWordTime=true;
                     var explicitlyUntimed=child is XElement part&&part.Attributes().Any(a=>
                         a.Name.LocalName=="role"&&a.Value==LyricDocument.UntimedWordRole);
                     if(!explicitlyUntimed&&!string.IsNullOrWhiteSpace(value))containsUntimedText=true;
@@ -63,7 +66,7 @@ internal static class TimedLyrics
             if(string.IsNullOrWhiteSpace(content))continue;
             var words=parts.Where(p=>double.IsFinite(p.Start)).ToArray();
             if(words.Length==0||containsUntimedText||words.Zip(words.Skip(1)).Any(pair=>pair.Second.Start<pair.First.Start))
-                result.Add(new(start,content.Trim(),Translation:translation,ParagraphEnd:lineEnd));
+                result.Add(new(start,content.Trim(),Translation:translation,ParagraphEnd:malformedWordTime?null:lineEnd));
             else result.Add(new(start,content,parts,words.Max(p=>p.End),translation,ParagraphEnd:lineEnd));
         }
         return result.OrderBy(l=>l.Seconds).ToList();
@@ -71,6 +74,20 @@ internal static class TimedLyrics
 
     private static bool IsAnnotation(XElement element)=>element.Attributes().Any(a=>
         a.Name.LocalName=="role"&&a.Value is "translation" or "romanization" or "x-translation" or "x-roman" or "x-bg");
+
+    private static string ReadVocalText(XNode node)
+    {
+        if(node is XElement element)
+        {
+            if(IsAnnotation(element))return "";
+            if(element.Name.LocalName=="br")return "\n";
+            return string.Concat(element.Nodes().Select(ReadVocalText));
+        }
+        if(node is not XText text)return "";
+        // XML pretty-print indentation is not a lyric separator. Explicit
+        // single spaces and trailing spaces inside timed spans stay intact.
+        return string.IsNullOrWhiteSpace(text.Value)&&text.Value.IndexOfAny(['\r','\n'])>=0?"":text.Value;
+    }
 
     private static double? ReadTime(string? value)
     {
@@ -101,7 +118,8 @@ internal static class TimedLyrics
             var firstWord=line.Words?.FirstOrDefault(w=>double.IsFinite(w.Start));
             var start=firstWord?.Start??line.Seconds;
             if(previous==null)yield return new(i,null,start);
-            else if(previous.VocalEnd is {} end&&start-end>=4)yield return new(i,end,start);
+            else if((previous.VocalEnd??(line.ParagraphEnd.HasValue?previous.ParagraphEnd:null)) is {} end&&start-end>=4)
+                yield return new(i,end,start);
             previous=line;
         }
     }

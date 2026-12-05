@@ -41,6 +41,7 @@ internal static class AtomicStore
             }
             try{File.Replace(temporary,path,backup,true);return;}
             catch(FileNotFoundException) when(retry<4){}
+            catch(IOException ex) when(retry<4&&(ex.HResult&0xffff) is 32 or 33){Thread.Sleep(15*(retry+1));}
         }
     }
 

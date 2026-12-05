@@ -17,13 +17,15 @@ internal readonly record struct MediaTimelineIdentityResult(double Duration,bool
 internal sealed class MediaTimelineIdentity
 {
     private const double DurationJitter=.75;
-    private const int NewTrackSettleMs=350,DurationOnlySettleMs=1450,FastRetryMs=3000;
+    private const int NewTrackSettleMs=350,DurationOnlySettleMs=3500,WrapEvidenceMs=1450,FastRetryMs=4000;
     private const int RecoverySamples=3;
     private const double RecoverySpanSeconds=1.5;
     private const int RecoverySpanMs=1000,RecoveryMaxGapMs=5000;
     private MediaTimelineReading _accepted,_previous,_previousCandidate,_beforeWrap;
     private MediaTimelineReading? _candidate;
     private MediaTimelineReading _recoveryFirst,_recoveryLast;
+    private MediaTimelineReading? _steadyClock;
+    private long _steadySince;
     private int _recoverySamples;
     private double _duration;
     private long _candidateSince,_transitionSince,_wrapSeenAt,_recoveryFirstAt,_recoveryLastAt;
@@ -45,14 +47,18 @@ internal sealed class MediaTimelineIdentity
             // can still carry the last accepted timeline, or a candidate from a fast skip.
             if(_duration>0)
             {
-                if(_recovered)_previousCandidate=_accepted;
+                if(_recovered){_previousCandidate=_accepted;_previous=default;}
                 else
                 {
-                    _previous=_beforeWrap.HasDuration&&now-_wrapSeenAt<=DurationOnlySettleMs?_beforeWrap:_accepted;
+                    _previous=_beforeWrap.HasDuration&&now-_wrapSeenAt<=WrapEvidenceMs?_beforeWrap:_accepted;
                     _previousCandidate=default;
                 }
             }
-            else if(_candidate is {} candidate)_previousCandidate=candidate;
+            else
+            {
+                _previous=default;
+                if(_candidate is {} candidate)_previousCandidate=candidate;
+            }
             _accepted=_beforeWrap=default;
             _duration=0;
             _recovered=false;
@@ -114,6 +120,8 @@ internal sealed class MediaTimelineIdentity
             return new(_duration,false,MediaTimelineStatus.Stabilizing);
         }
 
+        // Windows delivers the timeline and metadata independently. A new
+        // duration alone must not replace the outgoing title's confirmed clock.
         var settleFor=_duration>0?DurationOnlySettleMs:NewTrackSettleMs;
         if(now-_candidateSince<settleFor)return new(_duration,false,MediaTimelineStatus.Stabilizing);
         return Accept(reading,sample.Duration,MediaTimelineStatus.Confirmed);
@@ -133,17 +141,32 @@ internal sealed class MediaTimelineIdentity
     private bool ObserveProvisionalClock(MediaTimelineReading reading,long now)
     {
         if(!reading.Playing||!reading.HasPosition||reading.Position>reading.Duration||
-            !reading.HasClock||!_previousCandidate.HasClock||reading.Updated<=_previousCandidate.Updated)
+            !reading.HasClock||!_previousCandidate.HasClock||reading.Updated<_previousCandidate.Updated)
         {
             ResetRecovery();
             return false;
+        }
+        if(_steadyClock is not {} steady||steady!=reading){_steadyClock=reading;_steadySince=now;}
+        var stableEventClock=now-_steadySince>=3500;
+        // An unchanged event timestamp is valid for display after the bounded
+        // hold, but it must not count as one of the advancing-clock samples.
+        if(reading.Updated==_previousCandidate.Updated)
+        {
+            _recoverySamples=0;
+            return stableEventClock;
         }
         if(_recoverySamples>0&&now-_recoveryLastAt<=RecoveryMaxGapMs&&
             SameDuration(reading.Duration,_recoveryFirst.Duration))
         {
             var elapsed=(reading.Updated-_recoveryLast.Updated).TotalSeconds;
             var advanced=reading.Position-_recoveryLast.Position;
-            if(elapsed==0&&advanced==0)return false;
+            if(elapsed==0&&advanced==0)
+            {
+                // GSMTC is often event-driven: its timestamp can remain unchanged
+                // for a whole song. Allow a bounded, stable playing snapshot to
+                // recover display, while keeping it unverified for persistence.
+                return stableEventClock;
+            }
             var expected=elapsed*_recoveryLast.PlaybackRate;
             if(elapsed is >0 and <=5&&advanced>.04&&Math.Abs(advanced-expected)<=Math.Max(.25,expected*.25))
             {
@@ -163,6 +186,7 @@ internal sealed class MediaTimelineIdentity
     private void ResetRecovery()
     {
         _recoveryFirst=_recoveryLast=default;
+        _steadyClock=null;
         _recoverySamples=0;
     }
 

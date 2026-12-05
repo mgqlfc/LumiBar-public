@@ -8,7 +8,7 @@ internal sealed class BrowserAutomationClient:IDisposable
 {
     private static readonly Guid AutomationClass=new("e22ad333-b25f-460c-83d0-0581107395c9"); // CUIAutomation8
     private static readonly Guid AutomationInterface=new("34723aff-0c9d-49d0-9896-7ab52df8cd8a"); // IUIAutomation2
-    private readonly nint _client;
+    private nint _client;
     internal readonly ITreeWalker Walker;
 
     internal BrowserAutomationClient()
@@ -21,7 +21,7 @@ internal sealed class BrowserAutomationClient:IDisposable
             Marshal.ThrowExceptionForHR(Method<SetTimeout>(63)(_client,650)); // put_TransactionTimeout
             Marshal.ThrowExceptionForHR(Method<GetWalker>(14)(_client,out Walker)); // get_ControlViewWalker
         }
-        catch{Marshal.Release(_client);throw;}
+        catch{Dispose();throw;}
     }
 
     internal IElement? Root(nint hwnd)
@@ -33,7 +33,13 @@ internal sealed class BrowserAutomationClient:IDisposable
     private T Method<T>(int slot) where T:Delegate=>
         Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(Marshal.ReadIntPtr(_client),slot*IntPtr.Size));
 
-    public void Dispose()=>Marshal.Release(_client);
+    public void Dispose()
+    {
+        var client=Interlocked.Exchange(ref _client,0);
+        if(client==0)return;
+        try{if(Walker!=null&&Marshal.IsComObject(Walker))Marshal.ReleaseComObject(Walker);}
+        finally{Marshal.Release(client);}
+    }
 
     [DllImport("ole32.dll")]
     private static extern int CoCreateInstance(in Guid clsid,nint outer,uint context,in Guid iid,out nint instance);

@@ -2,13 +2,15 @@ using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Windowing;
 
 namespace LumiBar;
 
 internal sealed partial class SettingsWindow
 {
-    private Action? _syncSamplePreview;
     private readonly SolidColorBrush _previewGlass=new();
+    private readonly Dictionary<bool,IndependentCapsulePreview> _independentPreviews=[];
+    private bool _previewLifecycleReady;
 
     internal void RefreshPreviewGlass()
     {
@@ -19,72 +21,163 @@ internal sealed partial class SettingsWindow
         _previewGlass.Color=light?ColorHelper.FromArgb(alpha,255,255,255):ColorHelper.FromArgb(alpha,30,43,68);
     }
 
-    private void AddIndependentPreview(bool weather)
+    private FrameworkElement GetIndependentPreview(bool weather)
     {
-        var container=Ui.Stack(8);
-        var viewport=new Grid{MinHeight=64,Padding=new Thickness(10,4,10,4),CornerRadius=new CornerRadius(14),
-            Background=Ui.Brush(ColorHelper.FromArgb(22,132,141,173))};
-        var options=Ui.Row(5);
-        var buttons=new List<Button>();
-        var selected=0;
-        var prefs=App.Instance.Prefs;
-        var last=Snapshot();
-        (bool,string,ElementTheme) Snapshot()=>(prefs.Fahrenheit,AccentTheme.Current.Id,Root.ActualTheme);
-        void Display(int mode)
+        if(!_previewLifecycleReady)
         {
-            selected=mode;
-            last=Snapshot();
-            viewport.Children.Clear();
-            foreach(var button in buttons)Ui.SelectionState(button,Equals(button.Tag,mode));
-            var sample=Ui.Row(7);
-            sample.HorizontalAlignment=HorizontalAlignment.Left;
-            sample.VerticalAlignment=VerticalAlignment.Center;
-            var inside=new Border{Child=sample,Padding=new Thickness(9,3,9,3),CornerRadius=new CornerRadius(17),Background=_previewGlass,
-                HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Center};
+            _previewLifecycleReady=true;
+            SurfaceVisibilityChanged+=_=>UpdateIndependentPreviewActivity();
+            AppWindow.Changed+=(_,_)=>UpdateIndependentPreviewActivity();
+        }
+        if(!_independentPreviews.TryGetValue(weather,out var preview))
+        {
+            preview=new IndependentCapsulePreview(weather,_previewGlass);
+            _independentPreviews.Add(weather,preview);
+            preview.Root.Loaded+=(_,_)=>{RefreshIndependentPreview();UpdateIndependentPreviewActivity();};
+            preview.Root.Unloaded+=(_,_)=>preview.SetActive(false);
+        }
+        RefreshPreviewGlass();
+        preview.Refresh();
+        return preview.Root;
+    }
+    private bool PreviewCanAnimate=>IsOpen&&AppWindow.Presenter is not OverlappedPresenter{State:OverlappedPresenterState.Minimized};
+    private void UpdateIndependentPreviewActivity()
+    {
+        foreach(var preview in _independentPreviews.Values)preview.SetActive(PreviewCanAnimate&&preview.Root.IsLoaded);
+    }
+    private void RefreshIndependentPreview()
+    {
+        RefreshPreviewGlass();
+        foreach(var preview in _independentPreviews.Values)if(preview.Root.IsLoaded)preview.Refresh();
+        UpdateIndependentPreviewActivity();
+    }
+    private void UpdateIndependentPreview()
+    {
+        var active=PreviewCanAnimate;
+        foreach(var preview in _independentPreviews.Values)
+        {
+            preview.SetActive(active&&preview.Root.IsLoaded);
+            if(active&&preview.Root.IsLoaded)preview.Tick();
+        }
+    }
+
+    // A same-window preview never creates a taskbar HWND, toggles a real flyout
+    // or changes playback. Each host owns its content, clipping and light tree.
+    private sealed class IndependentCapsulePreview
+    {
+        internal Grid Root {get;}=new(){Height=62,ColumnSpacing=7,Padding=new Thickness(6,0,6,0),
+            CornerRadius=new CornerRadius(11),UseLayoutRounding=false};
+        private readonly Grid _capsule=new(){Height=CapsuleGeometry.OuterHeight,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,UseLayoutRounding=false};
+        private readonly Border _surface=new(){Height=CapsuleGeometry.Height,Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0),VerticalAlignment=VerticalAlignment.Center,CornerRadius=new CornerRadius(CapsuleGeometry.Radius),IsHitTestVisible=false,UseLayoutRounding=false};
+        private readonly Grid _body=new(){Height=CapsuleGeometry.Height,Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0),VerticalAlignment=VerticalAlignment.Center,UseLayoutRounding=false};
+        private readonly Grid _light=new(){Height=CapsuleGeometry.Height,Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0),VerticalAlignment=VerticalAlignment.Center,IsHitTestVisible=false,UseLayoutRounding=false};
+        private readonly MusicCapsuleContent? _music;
+        private readonly WeatherCapsuleVisual? _weather;
+        private readonly WeatherAtmosphere? _weatherLight;
+        private readonly CapsulePreviewData? _data;
+        private readonly Button _fullButton,_liteButton;
+        private readonly bool _isWeather;
+        private bool _lite,_active=true;
+        private readonly TextBlock _sampleLabel=Ui.Text("预览",12,.78);
+        private byte[]? _lastArtwork;
+        private (Forecast? Forecast,bool Fahrenheit,double Glow,bool Animations) _weatherStamp;
+        private (string? Key,bool? Playing,string? Title,string? Artist,Windows.UI.Color? Accent,Windows.UI.Color? Secondary,
+            int Width,bool Spectrum,bool CoverGlow,double Glow,double Saturation,bool Lyrics,bool Animations) _mediaStamp;
+        private static readonly Forecast SampleWeather=new(12,11,2,66,12,90,35,[],[],DateTime.UnixEpoch,42,10,20,null,Source:"预览样例",IsDay:true);
+        internal IndependentCapsulePreview(bool weather,SolidColorBrush glass)
+        {
+            _isWeather=weather;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Root,weather?"天气胶囊独立预览":"音乐胶囊独立预览");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_capsule,weather?"天气预览胶囊":"音乐预览胶囊");
+            Root.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            Root.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+            Root.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            _sampleLabel.VerticalAlignment=VerticalAlignment.Center;
+            _sampleLabel.Margin=new Thickness(8,0,0,0);
+            Root.Children.Add(_sampleLabel);
+            // Match the taskbar's exact 34 DIP body, 10 DIP gutter, 17 DIP clip,
+            // original noise and pixel edge renderer. No Viewbox or crop.
+            var material=new Border{Background=glass,Height=CapsuleGeometry.Height,Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0),VerticalAlignment=VerticalAlignment.Center,CornerRadius=new CornerRadius(CapsuleGeometry.Radius),IsHitTestVisible=false,UseLayoutRounding=false};
+            var noise=new GlassDither{Height=CapsuleGeometry.Height,Margin=new Thickness(CapsuleGeometry.Gutter,0,CapsuleGeometry.Gutter,0),VerticalAlignment=VerticalAlignment.Center,UseLayoutRounding=false,Opacity=.18};
+            Ui.ClipRounded(noise,17);Ui.ClipRounded(_body,17);Ui.ClipRounded(_light,17);
+            _capsule.Children.Add(material);_capsule.Children.Add(_surface);_capsule.Children.Add(_light);_capsule.Children.Add(noise);_capsule.Children.Add(_body);_capsule.Children.Add(new CapsuleEdge());
+            Grid.SetColumn(_capsule,1);
+            Root.Children.Add(_capsule);
             if(weather)
             {
-                sample.Children.Add(new WeatherGlyph(73,true,24));
-                sample.Children.Add(Ui.Text(App.Instance.Temperature(-20),15));
-                if(mode==0){sample.Children.Add(new WeatherGlyph(61,true,13));sample.Children.Add(Ui.Text("100%",11,.86));}
+                _weather=new();_weatherLight=new(_light,true);_body.Children.Add(_weather.View);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_weather.View,"天气预览，不打开详情");
             }
             else
             {
-                var cover=new Border{Width=26,Height=26,CornerRadius=new CornerRadius(5),Background=Ui.AccentBrush(),
-                    Child=Ui.Icon("\uE8D6",13)};
-                sample.Children.Add(cover);
-                if(mode!=1)
-                {
-                    var lyrics=mode==2;
-                    var labels=Ui.Stack(0);
-                    var first=Ui.Text(lyrics?"The city lights are calling":"City Lights",13);
-                    first.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
-                    var second=Ui.Text(lyrics?"听见城市灯火的呼唤":"LumiBar",10,.85);
-                    if(lyrics)
-                    {
-                        var dark=Root.ActualTheme==ElementTheme.Dark;
-                        var palette=AccentTheme.Current;
-                        first.Foreground=Ui.Brush(AccentTheme.Color(dark?palette.DarkInk:palette.LightInk));
-                        second.Opacity=.8;
-                    }
-                    labels.Children.Add(first);labels.Children.Add(second);
-                    sample.Children.Add(labels);
-                }
+                _data=new();_data.Sync();_music=new(large:false,preview:_data);_body.Children.Add(_music);
+                _data.Changed+=Refresh;
             }
-            viewport.Children.Add(inside);
+            var modes=Ui.Row(2);modes.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(modes,2);
+            _fullButton=ModeButton("完整",false);_liteButton=ModeButton("精简",true);
+            modes.Children.Add(_fullButton);modes.Children.Add(_liteButton);Root.Children.Add(modes);
+            Root.ActualThemeChanged+=(_,_)=>Refresh();
+            Root.SizeChanged+=(_,_)=>UpdateLabel();
+            Refresh();SetActive(false);
         }
-        var labels=weather?new[]{"标准","Lite"}:new[]{"标准","Lite","歌词"};
-        foreach(var label in labels)
+        private Button ModeButton(string text,bool lite)
         {
-            var index=buttons.Count;
-            var button=new Button{Content=label,Tag=index,Padding=new Thickness(8,3,8,3),FontSize=12,MinHeight=26,BorderThickness=new Thickness(0)};
+            var button=new Button{Content=text,Padding=new Thickness(7,4,7,4),MinWidth=0,MinHeight=28,FontSize=12,BorderThickness=new Thickness(0)};
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,(_isWeather?"天气":"音乐")+text+"预览");
+            ToolTipService.SetToolTip(button,"仅切换预览，不改变任务栏");
             Ui.PressFeedback(button);
-            button.Click+=(_,_)=>Display(index);
-            options.Children.Add(button);buttons.Add(button);
+            button.Click+=(_,_)=>{_lite=lite;Refresh();};
+            return button;
         }
-        var preview=Ui.Text("样式预览",12,.8);preview.Margin=new Thickness(0,0,5,0);options.Children.Insert(0,preview);
-        container.Children.Add(options);container.Children.Add(viewport);_page.Children.Add(container);
-        _syncSamplePreview=()=>{if(last!=Snapshot())Display(selected);};
-        RefreshPreviewGlass();
-        Display(0);
+        private void UpdateLabel()=>_sampleLabel.Visibility=!_isWeather&&Root.ActualWidth>0&&Root.ActualWidth<504?Visibility.Collapsed:Visibility.Visible;
+        internal void SetActive(bool active)
+        {
+            if(_active==active)return;
+            _active=active;_music?.SetActive(active);_weatherLight?.SetActive(active);
+            if(active&&_weatherLight!=null)
+            {
+                var forecast=App.Instance.Forecast??SampleWeather;
+                _weatherLight.Update(forecast.Code,forecast.IsDay,App.Instance.Prefs.Animations);
+            }
+        }
+        internal void Refresh()
+        {
+            _sampleLabel.Text=(_isWeather?App.Instance.Forecast==null:_data?.IsSample==true)?"样例":"预览";UpdateLabel();
+            var light=Root.ActualTheme!=ElementTheme.Dark;
+            Root.Background=Ui.Brush(light?ColorHelper.FromArgb(20,112,118,154):ColorHelper.FromArgb(30,15,20,41));
+            _surface.Background=Ui.Brush(light?ColorHelper.FromArgb(55,240,246,255):ColorHelper.FromArgb(30,188,199,224));
+            Ui.SelectionState(_fullButton,!_lite);Ui.SelectionState(_liteButton,_lite);
+            if(_isWeather)
+            {
+                var forecast=App.Instance.Forecast??SampleWeather;
+                _weather!.Refresh(forecast);_weather.SetLite(_lite);
+                _weatherLight!.Update(forecast.Code,forecast.IsDay,App.Instance.Prefs.Animations&&_active);
+                _capsule.Width=_weather.PreferredWidth(_lite)+CapsuleGeometry.Gutter*2;
+                ToolTipService.SetToolTip(_capsule,App.Instance.Forecast==null?"天气样例 · 仅供预览":"当前天气 · 仅供预览");
+            }
+            else
+            {
+                _data!.Sync();_sampleLabel.Text=_data.IsSample?"样例":"预览";_music!.SetLite(_lite);_music.Refresh();
+                _capsule.Width=(_lite?48:App.Instance.Prefs.MusicWidth)+CapsuleGeometry.Gutter*2;
+                ToolTipService.SetToolTip(_capsule,_data.IsSample?"音乐样例 · 控件仅操作预览":"当前音乐 · 控件仅操作预览");
+            }
+        }
+        internal void Tick()
+        {
+            if(_isWeather)
+            {
+                var a=App.Instance;var f=a.Forecast;
+                var stamp=(f,a.Prefs.Fahrenheit,a.Prefs.Glow,a.Prefs.Animations);
+                if(!_weatherStamp.Equals(stamp)){_weatherStamp=stamp;Refresh();}
+            }
+            else
+            {
+                var a=App.Instance;_data!.Sync();var t=_data.Track;
+                var stamp=(t?.Key,t?.Playing,t?.Title,t?.Artist,t?.Accent,t?.SecondaryAccent,a.Prefs.MusicWidth,
+                    a.Prefs.Spectrum,a.Prefs.CoverGlow,a.Prefs.Glow,a.Prefs.CoverSaturation,a.Prefs.CompactLyrics,a.Prefs.Animations);
+                if(!_mediaStamp.Equals(stamp)||!ReferenceEquals(t?.Cover,_lastArtwork)){_mediaStamp=stamp;_lastArtwork=t?.Cover;Refresh();}
+                _music!.UpdateSpectrum();_music.UpdateLyrics();
+            }
+        }
     }
 }

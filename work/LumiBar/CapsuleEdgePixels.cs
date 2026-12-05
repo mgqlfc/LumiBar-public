@@ -40,7 +40,7 @@ internal sealed class CapsuleEdgePixels
             rightStrip=new byte[end*h*4];
             Rasterize(rightStrip,end,h,sampleWidth,height,scale,dark,end+1);
             RasterizeCount++;
-            if(_strips.Count>=128)_strips.Remove(_strips.Keys.First());
+            if(_strips.Count>=512)_strips.Remove(_strips.Keys.First());
             _strips.Add(phase,rightStrip);
         }
 

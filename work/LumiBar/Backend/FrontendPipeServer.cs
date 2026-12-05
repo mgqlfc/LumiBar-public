@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 
 namespace LumiBar;
 
@@ -83,12 +84,36 @@ internal sealed class FrontendPipeServer : IDisposable
             using(var writer=new StreamWriter(pipe,new UTF8Encoding(false),4096,true){AutoFlush=true,NewLine="\n"})
             {
                 var pid=OperatingSystem.IsWindows()&&GetNamedPipeClientProcessId(pipe.SafePipeHandle,out var nativePid)?checked((int)nativePid):0;
-                var peer=new FrontendPeer(Guid.NewGuid(),pid);var greeted=false;
+                var peer=new FrontendPeer(Guid.NewGuid(),pid);var greeted=0;
                 var frames=new RequestFrames(reader);
-                while(!stopping.IsCancellationRequested&&pipe.IsConnected)
+                using var connection=CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                var token=connection.Token;
+                var inbox=Channel.CreateBounded<(string Text,TaskCompletionSource<bool>? Ack)>(4);
+                var queuedChars=0;
+                async Task Receive()
                 {
-                    using var idle=CancellationTokenSource.CreateLinkedTokenSource(stopping);idle.CancelAfter(TimeSpan.FromSeconds(60));
-                    var line=await frames.ReadLine(idle.Token);if(line==null)break;
+                    try
+                    {
+                        while(!token.IsCancellationRequested)
+                        {
+                            using var idle=CancellationTokenSource.CreateLinkedTokenSource(token);idle.CancelAfter(TimeSpan.FromSeconds(60));
+                            var line=await frames.ReadLine(idle.Token,Volatile.Read(ref greeted)==0?64*1024:MaxRequestChars);
+                            if(line==null)break;
+                            var ack=Volatile.Read(ref greeted)==0?new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously):null;
+                            if(Interlocked.Add(ref queuedChars,line.Length)>MaxRequestChars||!inbox.Writer.TryWrite((line,ack)))
+                                throw new InvalidDataException("Too many queued requests");
+                            if(ack!=null)await ack.Task.WaitAsync(token);
+                        }
+                    }
+                    catch(Exception ex) when(ex is IOException or OperationCanceledException or DecoderFallbackException or InvalidDataException){}
+                    finally{inbox.Writer.TryComplete();connection.Cancel();}
+                }
+                var receive=Receive();
+                try
+                {
+                await foreach(var frame in inbox.Reader.ReadAllAsync(token))
+                {
+                    var line=frame.Text;Interlocked.Add(ref queuedChars,-line.Length);
                     string? id=null;object response;
                     try
                     {
@@ -101,24 +126,26 @@ internal sealed class FrontendPipeServer : IDisposable
                         if(method=="hello")
                         {
                             if(args.ValueKind!=JsonValueKind.Object||!args.TryGetProperty("protocolVersion",out var v)||v.ValueKind!=JsonValueKind.Number||!v.TryGetInt32(out var version)||version!=1)throw new FrontendApiException("version_mismatch","当前支持 protocolVersion 1。");
-                            greeted=true;
+                            Volatile.Write(ref greeted,1);
                         }
-                        else if(!greeted)throw new FrontendApiException("handshake_required","先发送 hello。");
-                        var data=await _handler(peer,method,args,stopping);
+                        else if(Volatile.Read(ref greeted)==0)throw new FrontendApiException("handshake_required","先发送 hello。");
+                        var data=await _handler(peer,method,args,token).WaitAsync(token);
                         response=new{id,ok=true,data};
                     }
                     catch(JsonException){response=new{id,ok=false,error=new{code="invalid_json",message="JSON 格式有误。"}};}
                     catch(FrontendApiException ex){response=new{id,ok=false,error=new{code=ex.Code,message=ex.Message}};}
-                    catch(OperationCanceledException) when(stopping.IsCancellationRequested){break;}
+                    catch(OperationCanceledException) when(token.IsCancellationRequested){break;}
                     catch(Exception ex)
                     {
                         _log?.Invoke("frontend pipe request",ex);
                         response=new{id,ok=false,error=new{code="operation_failed",message="操作失败，请稍后重试。"}};
                     }
-                    using var write=CancellationTokenSource.CreateLinkedTokenSource(stopping);write.CancelAfter(TimeSpan.FromSeconds(5));
+                    using var write=CancellationTokenSource.CreateLinkedTokenSource(token);write.CancelAfter(TimeSpan.FromSeconds(5));
                     await writer.WriteLineAsync(JsonSerializer.Serialize(response,Json).AsMemory(),write.Token);
-                    await Task.Delay(16,stopping);
+                    frame.Ack?.TrySetResult(true);
                 }
+                }
+                finally{connection.Cancel();await receive;}
             }
         }
         catch(Exception ex) when(ex is IOException or OperationCanceledException or DecoderFallbackException or InvalidDataException){}
@@ -130,7 +157,7 @@ internal sealed class FrontendPipeServer : IDisposable
         private readonly char[] _buffer=new char[4096];
         private int _offset,_filled;
 
-        internal async Task<string?> ReadLine(CancellationToken ct)
+        internal async Task<string?> ReadLine(CancellationToken ct,int? limit=null)
         {
             var line=new StringBuilder();
             while(true)
@@ -144,7 +171,7 @@ internal sealed class FrontendPipeServer : IDisposable
                 var newline=Array.IndexOf(_buffer,'\n',_offset,_filled-_offset);
                 var end=newline<0?_filled:newline;
                 var available=end-_offset;
-                if(line.Length+available>maxChars)throw new InvalidDataException("Request too long");
+                if(line.Length+available>(limit??maxChars))throw new InvalidDataException("Request too long");
                 line.Append(_buffer,_offset,available);
                 _offset=end;
                 if(newline>=0){_offset++;return line.ToString().TrimEnd('\r');}

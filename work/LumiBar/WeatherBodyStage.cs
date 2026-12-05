@@ -137,8 +137,8 @@ internal sealed class WeatherBodyStage : Grid
 
     private async Task Watchdog(long revision)
     {
-        await Task.Delay(500);
-        if(revision==_revision)Stop(clearAll:false);
+        try{await Task.Delay(500);if(revision==_revision)Stop(clearAll:false);}
+        catch(Exception ex){App.Log("weather-card-complete",ex);}
     }
 
     private void KeepOnly(FrameworkElement? keep)

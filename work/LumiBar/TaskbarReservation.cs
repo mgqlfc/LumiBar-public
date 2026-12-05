@@ -84,11 +84,11 @@ internal sealed class TaskbarReservation : IDisposable
                 try{var packet=new CopyData{Kind=(nuint)0x4c423602,Length=(uint)((name.Length+1)*2),Data=text};hr=SendMessageTimeout(broker,0x4a,_ownerWindow,ref packet,3,1500,out var accepted)!=0&&accepted==1?0:unchecked((int)0x800700aa);}
                 finally{Marshal.FreeHGlobal(text);}
                 App.Trace("reservation",$"reuse resident broker explorer={pid}; result=0x{hr:x8}");
-            }else if(_diagnosticsPid==pid){
+            }else if(_diagnosticsPid==pid||ResidentBridge(pid)!=false){
                 // Once Explorer has loaded the diagnostics site, wait for its
                 // resident broker instead of replacing that site while it recovers.
                 Publish(new("waiting-for-broker",0,null,0,pid,Environment.TickCount64));
-                return false;
+                return true;
             }else{
                 App.Trace("reservation",$"initialize resident broker explorer={pid}");
                 for(int i=0;i<=256&&!_stop.IsCancellationRequested;i++){
@@ -110,7 +110,8 @@ internal sealed class TaskbarReservation : IDisposable
                     lastStatus=status;
                     var stale=ReservationSnapshot.IsStale(Environment.TickCount64,heartbeat);
                     Publish(stale?response with{Status="stale",Slot=null,WidthDip=0}:response);
-                    if(status is 4 or 5 or 6)return false;
+                    if(status==4)return true;
+                    if(status is 5 or 6)return false;
                 }
                 if(ReservationSnapshot.ConnectionExpired(Environment.TickCount64,connectedAt,heartbeat,lastStatus))
                 {
@@ -137,6 +138,21 @@ internal sealed class TaskbarReservation : IDisposable
     }
     internal async Task StopAsync(){Dispose();try{await _worker.WaitAsync(TimeSpan.FromSeconds(3));}catch(TimeoutException){App.Trace("reservation","release wait timed out; next attachment still waits for native owner");}}
     private static nint FindBroker(uint pid){nint window=0;while((window=FindWindowEx(new nint(-3),window,"LumiBar.Reservation.Dispatch.v6",null))!=0){GetWindowThreadProcessId(window,out var owner);if(owner==pid)return window;}return 0;}
+    private static bool? ResidentBridge(uint pid)
+    {
+        try
+        {
+            using var process=System.Diagnostics.Process.GetProcessById((int)pid);
+            foreach(System.Diagnostics.ProcessModule module in process.Modules)
+                if(TaskbarBrokerPolicy.IsResidentComponent(module.ModuleName))return true;
+            return false;
+        }
+        catch(Exception ex) when(ex is System.ComponentModel.Win32Exception or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            // An unreadable module list is not permission to replace a live diagnostics site.
+            App.Trace("reservation",$"resident component probe unavailable 0x{ex.HResult:x8}");return null;
+        }
+    }
     [StructLayout(LayoutKind.Sequential)]private struct CopyData{internal nuint Kind;internal uint Length;internal nint Data;}
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]private static extern nint FindWindowEx(nint parent,nint after,string name,string? title);
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]private static extern nint SendMessageTimeout(nint hwnd,uint message,nint sender,ref CopyData data,uint flags,uint timeout,out nuint result);

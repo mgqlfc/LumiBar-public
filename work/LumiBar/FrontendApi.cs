@@ -43,6 +43,13 @@ internal sealed partial class FrontendApi : IDisposable
     private void OccupancyChanged()=>Notify("windows");
     private async Task<object?> Dispatch(FrontendPeer peer,string method,JsonElement args,CancellationToken ct)
     {
+        if(method=="windows.renewTaskbarRenderer")
+        {
+            ct.ThrowIfCancellationRequested();
+            if(_app.Exiting)throw new FrontendApiException("shutting_down","后端正在退出。");
+            var lease=_app.RendererLeases.RenewFor(peer.ProcessId,Text(args,"leaseId"),Text(args,"leaseToken"),Environment.TickCount64);
+            return _app.RendererResponse(lease);
+        }
         if(method=="spectrum.get"){
             ct.ThrowIfCancellationRequested();var playback=Volatile.Read(ref _spectrumPlayback);
             return new{capturedAt=DateTimeOffset.UtcNow,playing=playback.Playing,source="system-output",status=_app.Spectrum.Status,bands=playback.Playing&&playback.Enabled?_app.Spectrum.Levels():new float[20]};

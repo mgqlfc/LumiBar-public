@@ -33,7 +33,6 @@ internal static class Typography
         block.RegisterPropertyChangedCallback(TextBlock.TextProperty,(sender,_)=>Apply((TextBlock)sender));
         block.RegisterPropertyChangedCallback(TextBlock.FontWeightProperty,(sender,_)=>Apply((TextBlock)sender));
         block.RegisterPropertyChangedCallback(TextBlock.FontStyleProperty,(sender,_)=>Apply((TextBlock)sender));
-        block.Loaded+=(_,_)=>Apply(block);
         Apply(block);
     }
     internal static void Refresh(DependencyObject root)

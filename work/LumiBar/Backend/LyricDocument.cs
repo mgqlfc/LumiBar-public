@@ -57,7 +57,29 @@ internal static class LyricDocument
     internal static string Export(IReadOnlyList<LyricLine> lines,bool ttml)
     {
         if(lines.Count==0)throw new InvalidDataException("这首歌还没有歌词。");
+        if(lines.Any(line=>double.IsFinite(line.Seconds))&&lines.Any(line=>!double.IsFinite(line.Seconds)))
+            throw new InvalidDataException("歌词同时含有定时和不定时的行，请先为所有行设置时间，或移除同步时间后导出。");
         return ttml?ExportTtml(lines):ExportLrc(lines);
+    }
+
+    internal static bool TryReadEditorTime(string value,out double seconds)
+    {
+        var text=value.Trim();
+        if(text.Contains(':'))
+        {
+            var parts=text.Split(':');
+            seconds=0;
+            if(parts.Length is <2 or >3)return false;
+            for(var index=0;index<parts.Length;index++)
+            {
+                if(!double.TryParse(parts[index],NumberStyles.Float,CultureInfo.InvariantCulture,out var number)||!double.IsFinite(number)||number<0||
+                    index>0&&number>=60||index<parts.Length-1&&number!=Math.Truncate(number))return false;
+                seconds=seconds*60+number;
+            }
+            return double.IsFinite(seconds)&&seconds<=86400;
+        }
+        return (double.TryParse(text,NumberStyles.Float,CultureInfo.InvariantCulture,out seconds)||
+            double.TryParse(text,NumberStyles.Float,CultureInfo.CurrentCulture,out seconds))&&double.IsFinite(seconds)&&seconds is >=0 and <=86400;
     }
 
     private static string ExportLrc(IReadOnlyList<LyricLine> lines)
@@ -81,7 +103,7 @@ internal static class LyricDocument
         {
             var start=EditableStart(line);
             var paragraph=new XElement(tt+"p",new XAttribute("begin",Seconds(start)));
-            var end=line.ParagraphEnd??line.VocalEnd;
+            var end=new[]{line.ParagraphEnd,line.VocalEnd}.Where(value=>value is {} n&&double.IsFinite(n)).Select(value=>value!.Value).DefaultIfEmpty(double.NaN).Max();
             if(end is {} endpoint&&double.IsFinite(endpoint)&&endpoint>start)paragraph.SetAttributeValue("end",Seconds(endpoint));
             if(line.Words is {Count:>0} words)
             {
@@ -115,9 +137,11 @@ internal static class LyricDocument
         if(line.Words is not {Count:>0} words)return "";
         var start=EditableStart(line);
         return string.Join("\n",words.Select(word=>IsTimed(word)?
-            FormattableString.Invariant($"{word.Start-start:0.#########} | {word.End-start:0.#########} |")+word.Text:
-            "||"+NormalizeNewlines(word.Text).Replace('\n',' ')));
+            FormattableString.Invariant($"{word.Start-start:0.#########} | {word.End-start:0.#########} |")+EditorWordText(word.Text):
+            "||"+EditorWordText(word.Text)));
     }
+
+    private static string EditorWordText(string text)=>NormalizeNewlines(text).Replace('\n',' ');
 
     private static string XmlText(string value)
     {
@@ -130,6 +154,23 @@ internal static class LyricDocument
     internal static LyricLine EditedLine(double start,string text,string translation,string words,LyricLine? previous=null)
     {
         if(!double.IsFinite(start)||start is <0 or >86400)throw new InvalidDataException("请输入有效的入唱时间。");
+        var normalizedText=NormalizeNewlines(text);
+        if(normalizedText.Contains('\n')&&normalizedText!=NormalizeNewlines(previous?.Text??""))
+            throw new InvalidDataException("每行请填写一句原文。需要换行时请使用「新增一行」，或在源码中粘贴多行歌词。");
+        // The compact word editor cannot spell a literal line break inside one
+        // segment. Moving an unchanged legacy line must retain those exact words.
+        if(previous?.Words is {Count:>0} previousWords&&previousWords.Any(word=>word.Text.Contains('\r')||word.Text.Contains('\n'))&&
+            normalizedText==NormalizeNewlines(previous.Text)&&NormalizeNewlines(words)==NormalizeNewlines(EditableWords(previous)))
+        {
+            var delta=start-EditableStart(previous);
+            double Move(double value)=>double.IsFinite(value)?value+delta:value;
+            var moved=previousWords.Select(word=>word with{Start=Move(word.Start),End=Move(word.End)}).ToArray();
+            if(moved.Where(IsTimed).Any(word=>word.Start<0||word.End>86400))throw new InvalidDataException("逐字时间超出有效范围。");
+            var legacyTranslation=string.IsNullOrWhiteSpace(translation)?null:translation;
+            return previous with{Seconds=start,Words=moved,VocalEnd=previous.VocalEnd is {} vocal?Move(vocal):null,
+                ParagraphEnd=previous.ParagraphEnd is {} end?Move(end):null,Translation=legacyTranslation,
+                TranslationSource=previous.Translation==legacyTranslation?previous.TranslationSource:null};
+        }
         var segments=new List<LyricWord>();
         var latestStart=double.NegativeInfinity;
         foreach(var row in NormalizeNewlines(words).Split('\n'))
@@ -149,15 +190,31 @@ internal static class LyricDocument
             latestStart=start+begin;
             segments.Add(new LyricWord(start+begin,start+end,parts[2]));
         }
+        if(segments.Any(segment=>segment.Text.Contains('\n')||segment.Text.Contains('\r')))
+            throw new InvalidDataException("逐字片段请保留在同一句内；需要换行时请新增歌词行。");
+        var unchangedOriginal=previous!=null&&normalizedText==NormalizeNewlines(previous.Text);
+        var legacyWords=previous?.Words;
+        var hasLegacyWordBreaks=legacyWords?.Any(word=>word.Text.Contains('\r')||word.Text.Contains('\n'))==true;
+        if(unchangedOriginal&&hasLegacyWordBreaks&&segments.Count>0)
+        {
+            if(segments.Count!=legacyWords!.Count||segments.Where((segment,index)=>segment.Text!=EditorWordText(legacyWords[index].Text)).Any())
+                throw new InvalidDataException("这一句的逐字片段含有换行。请保留片段文字再调整时间，或在源码里修改。");
+            // The row editor displays one segment per row. Restore exact legacy
+            // text only when every segment still aligns, even if its time changed.
+            for(var index=0;index<segments.Count;index++)segments[index]=segments[index] with{Text=legacyWords[index].Text};
+        }
         var timed=segments.Where(IsTimed).ToArray();
         if(segments.Count>0)
         {
             var segmentText=string.Concat(segments.Select(segment=>segment.Text));
+            if(unchangedOriginal&&(hasLegacyWordBreaks||normalizedText.Contains('\n'))&&
+                NormalizeNewlines(segmentText)!=normalizedText)
+                throw new InvalidDataException("逐字片段无法对应原文中的换行，请在源码里编辑，或先清空逐字片段。");
             var originalChanged=previous==null?!string.IsNullOrWhiteSpace(text):
                 NormalizeNewlines(text)!=NormalizeNewlines(previous.Text);
             if(originalChanged&&NormalizeNewlines(text)!=NormalizeNewlines(segmentText))
                 throw new InvalidDataException("原文与逐字片段不同。请修改逐字片段中的文字，或清空逐字片段后修改原文。");
-            text=segmentText;
+            text=unchangedOriginal&&hasLegacyWordBreaks?previous!.Text:segmentText;
         }
         if(string.IsNullOrWhiteSpace(text))throw new InvalidDataException("请输入该行歌词。");
         var translated=string.IsNullOrWhiteSpace(translation)?null:translation;

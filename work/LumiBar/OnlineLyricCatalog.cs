@@ -8,7 +8,7 @@ namespace LumiBar;
 // Online matching queries use recording metadata or search terms entered in the lyric library.
 internal static partial class OnlineLyricCatalog
 {
-    private static readonly HttpClient Client=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false});
+    private static readonly HttpClient Client=new(new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false,AutomaticDecompression=DecompressionMethods.All});
     static OnlineLyricCatalog()
     {
         var version=typeof(OnlineLyricCatalog).Assembly.GetName().Version;

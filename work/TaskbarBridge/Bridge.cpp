@@ -14,6 +14,7 @@
 #include <vector>
 #include <cmath>
 #include "BridgeProtocol.h"
+#include "BridgeRules.h"
 using namespace winrt;
 using namespace Windows::UI::Xaml;
 using namespace Windows::UI::Xaml::Controls;
@@ -33,7 +34,7 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
     com_ptr<IVisualTreeService> tree;
     HANDLE mapping{},owner{},worker{},exclusive{};
     BridgeMemory* shared{};
-    HWND window{};
+    std::atomic<HWND> window{};
     HWINEVENTHOOK layerForeground{},layerObjects{};
     std::atomic<bool> stop{false};
     std::mutex handlesMutex;
@@ -45,6 +46,18 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
     bool inserted{};
     uint64_t started{};
     HRESULT treeError{S_OK};
+    void StartLayerHooks() noexcept {
+        auto hwnd=window.load();if(!hwnd)return;
+        g_layerWindow=hwnd;
+        if(!layerForeground)layerForeground=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,LayerEvent,0,0,WINEVENT_OUTOFCONTEXT);
+        if(!layerObjects)layerObjects=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_REORDER,nullptr,LayerEvent,0,0,WINEVENT_OUTOFCONTEXT);
+    }
+    void StopLayerHooks() noexcept {
+        auto expected=window.load();
+        if(g_layerWindow.compare_exchange_strong(expected,nullptr))g_layerQueued=false;
+        if(layerForeground){UnhookWinEvent(layerForeground);layerForeground=nullptr;}
+        if(layerObjects){UnhookWinEvent(layerObjects);layerObjects=nullptr;}
+    }
     HRESULT Attach(std::wstring const& name,HWND sender=nullptr) {
         if(shared)return HRESULT_FROM_WIN32(ERROR_BUSY);
         if(name.rfind(L"Local\\LumiBar.Reservation.",0)!=0||name.size()>160)return E_INVALIDARG;
@@ -60,9 +73,10 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
         std::wstring lockName=L"Local\\LumiBar.Reservation.Owner."+std::to_wstring(GetCurrentProcessId());
         auto nextExclusive=CreateMutexW(nullptr,FALSE,lockName.c_str());
         if(!nextExclusive||GetLastError()==ERROR_ALREADY_EXISTS){if(nextExclusive)CloseHandle(nextExclusive);CloseHandle(nextOwner);return reject(HRESULT_FROM_WIN32(ERROR_BUSY));}
-        {std::lock_guard lock(leaseMutex);mapping=nextMapping;shared=next;owner=nextOwner;exclusive=nextExclusive;started=GetTickCount64();Report(1);}return S_OK;
+        {std::lock_guard lock(leaseMutex);mapping=nextMapping;shared=next;owner=nextOwner;exclusive=nextExclusive;started=GetTickCount64();Report(1);}StartLayerHooks();return S_OK;
     }
     void ReleaseLease() noexcept {
+        StopLayerHooks();
         if(!shared)return;
         RestoreBands();try{RemoveSpacer();}catch(...){}
         parent=nullptr;stack=nullptr;column=nullptr;spacer=nullptr;inserted=false;
@@ -84,9 +98,15 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
             BSTR data{};check_hresult(diagnostics->GetInitializationData(&data));
             std::wstring name=data?data:L"";SysFreeString(data);
             check_hresult(Attach(name));
-            WNDCLASSW wc{};wc.hInstance=g_module;wc.lpfnWndProc=WindowProc;wc.lpszClassName=WindowClass;RegisterClassW(&wc);
+            WNDCLASSW wc{};wc.hInstance=g_module;wc.lpfnWndProc=WindowProc;wc.lpszClassName=WindowClass;
+            if(!RegisterClassW(&wc)){
+                auto error=GetLastError();WNDCLASSW found{};
+                if(error!=ERROR_CLASS_ALREADY_EXISTS||!GetClassInfoW(g_module,WindowClass,&found)||!lumibar::CompatibleWindowClass(found,wc)){
+                    ReleaseLease();return HRESULT_FROM_WIN32(error==ERROR_CLASS_ALREADY_EXISTS?ERROR_REVISION_MISMATCH:error);
+                }
+            }
             window=CreateWindowExW(0,WindowClass,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,g_module,this);
-            if(!window)return HRESULT_FROM_WIN32(GetLastError());
+            if(!window){auto hr=HRESULT_FROM_WIN32(GetLastError());ReleaseLease();return hr;}
             started=GetTickCount64();Report(1);AddRef();
             worker=CreateThread(nullptr,0,[](void* p)->DWORD {
                 auto self=(Bridge*)p;CoInitializeEx(nullptr,COINIT_MULTITHREADED);
@@ -97,37 +117,39 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
                 PostMessageW(self->window,WM_CLOSE,0,0);
                 CoUninitialize();self->Release();return 0;
             },this,0,nullptr);
-            if(!worker){Release();DestroyWindow(window);return HRESULT_FROM_WIN32(GetLastError());}
-            g_layerWindow=window;
-            layerForeground=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,LayerEvent,0,0,WINEVENT_OUTOFCONTEXT);
-            layerObjects=SetWinEventHook(EVENT_OBJECT_SHOW,EVENT_OBJECT_REORDER,nullptr,LayerEvent,0,0,WINEVENT_OUTOFCONTEXT);
+            if(!worker){auto hr=HRESULT_FROM_WIN32(GetLastError());ReleaseLease();Release();DestroyWindow(window);return hr;}
+            StartLayerHooks();
             SetTimer(window,1,50,nullptr);return S_OK;
-        }catch(...){Report(6,to_hresult());return to_hresult();}
+        }catch(...){auto hr=to_hresult();Report(6,hr);ReleaseLease();return hr;}
     }
     HRESULT __stdcall GetSite(REFIID iid,void** result) noexcept override {return diagnostics?diagnostics->QueryInterface(iid,result):E_FAIL;}
     HRESULT __stdcall OnElementStateChanged(InstanceHandle,VisualElementState,LPCWSTR) noexcept override{return S_OK;}
     HRESULT __stdcall OnVisualTreeChange(ParentChildRelation,VisualElement element,VisualMutationType mutation) noexcept override {
         try {
             {std::lock_guard lock(leaseMutex);if(shared)InterlockedIncrement(&shared->callbackCount);}
-            if(mutation==Add&&element.Name&&wcscmp(element.Name,L"SystemTrayFrameGrid")==0){std::lock_guard lock(handlesMutex);if(candidates.size()<16)candidates.push_back(element.Handle);}
+            if(mutation==Add&&element.Name&&wcscmp(element.Name,L"SystemTrayFrameGrid")==0){std::lock_guard lock(handlesMutex);lumibar::AddCandidate(candidates,element.Handle);}
             if(mutation==Remove){std::lock_guard lock(handlesMutex);std::erase(candidates,element.Handle);}
         }catch(...){}return S_OK;
     }
     void Discover() {
         std::vector<InstanceHandle> copy;{std::lock_guard lock(handlesMutex);copy=candidates;}
         shared->candidateCount=(LONG)copy.size();
-        // Do not guess between indistinguishable monitor roots.
-        if(copy.size()>1){Report(5,HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));return;}
+        Grid nextParent{nullptr};StackPanel nextStack{nullptr};InstanceHandle nextHandle{};
         for(auto handle:copy){
             com_ptr<::IInspectable> object;auto hr=diagnostics->GetIInspectableFromHandle(handle,object.put());shared->discoverError=hr;if(FAILED(hr))continue;
             auto element=object.try_as<FrameworkElement>();if(!element||element.Name()!=L"SystemTrayFrameGrid"||!element.XamlRoot())continue;
             auto grid=element.try_as<Grid>();auto panel=element.try_as<StackPanel>();
             if(!grid&&(!panel||panel.Orientation()!=Orientation::Horizontal))continue;
+            if(!element.IsLoaded()||element.Visibility()!=Visibility::Visible||!element.XamlRoot().IsHostVisible())continue;
             // Initial implementation accepts the single primary horizontal taskbar only.
             RECT bar{};GetWindowRect((HWND)shared->taskbar,&bar);if(bar.right-bar.left<=bar.bottom-bar.top)continue;
             if(element.ActualWidth()<=0||grid&&grid.ColumnDefinitions().Size()==0)continue;
-            parent=grid;stack=panel;shared->containerKind=grid?1:2;shared->targetHandle=handle;Report(2);return;
+            // Skip stale/hidden diagnostics handles before checking ambiguity.
+            // Multiple live roots still require an identified primary host.
+            if(nextHandle&&nextHandle!=handle){Report(5,HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));return;}
+            nextParent=grid;nextStack=panel;nextHandle=handle;
         }
+        if(nextHandle){parent=nextParent;stack=nextStack;shared->containerKind=parent?1:2;shared->targetHandle=nextHandle;Report(2);}
     }
     void RemoveSpacer() {
         if(!inserted)return;
@@ -171,7 +193,7 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
             // but in disjoint Win32 Z-order chains. Hit-test the actual overlap
             // instead of treating an unobservable chain as correctly ordered.
             RECT rect{},barRect{},overlap{};
-            if(IsWindowVisible(hwnd)&&!IsIconic(hwnd)&&GetWindowRect(hwnd,&rect)&&GetWindowRect((HWND)shared->taskbar,&barRect)&&IntersectRect(&overlap,&rect,&barRect)){
+            if(IsWindowVisible(hwnd)&&!IsIconic(hwnd)&&GetWindowRect(hwnd,&rect)&&GetWindowRect((HWND)shared->taskbar,&barRect)&&lumibar::ContentOverlap(rect,barRect,GetDpiForWindow(hwnd),overlap)){
                 POINT center{overlap.left+(overlap.right-overlap.left)/2,overlap.top+(overlap.bottom-overlap.top)/2};
                 auto hit=WindowFromPoint(center),bar=(HWND)shared->taskbar;
                 if(hit==bar||GetAncestor(hit,GA_ROOT)==bar){
@@ -205,7 +227,7 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
             // still reach the capsules, without claiming a reserved XAML slot.
             if(FAILED(treeError)){Report(7,treeError);return;}
             if(!parent&&!stack)Discover();
-            if(!parent&&!stack){if(GetTickCount64()-started>5000)Report(5);return;}
+            if(!parent&&!stack){Report(GetTickCount64()-started>5000?5:1);return;}
             if(!(parent?parent.XamlRoot():stack.XamlRoot())){RemoveSpacer();parent=nullptr;stack=nullptr;Report(1);return;}
             if(mode==0||width==0){RemoveSpacer();Report(2);return;}
             if(mode!=1||!std::isfinite(width)||width<1||width>700){Report(6,E_INVALIDARG);return;}
@@ -246,7 +268,7 @@ struct Bridge : implements<Bridge,IObjectWithSite,IVisualTreeServiceCallback2> {
             if(message==WM_TIMER){self->Tick();return 0;}
             if(message==WM_APP+2){g_layerQueued=false;self->SyncLayerRequest();return 0;}
             if(message==WM_APP+1){self->treeError=(HRESULT)wp;self->Report(7,self->treeError);return 0;}
-            if(message==WM_CLOSE){g_layerWindow=nullptr;g_layerQueued=false;if(self->layerForeground)UnhookWinEvent(self->layerForeground);if(self->layerObjects)UnhookWinEvent(self->layerObjects);self->ReleaseLease();KillTimer(hwnd,1);DestroyWindow(hwnd);return 0;}
+            if(message==WM_CLOSE){self->ReleaseLease();KillTimer(hwnd,1);DestroyWindow(hwnd);return 0;}
             if(message==WM_NCDESTROY){SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);self->window=nullptr;self->Release();}
         }
         return DefWindowProcW(hwnd,message,wp,lp);

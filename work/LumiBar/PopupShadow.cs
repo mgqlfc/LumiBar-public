@@ -11,7 +11,8 @@ internal sealed class PopupShadow:Grid
 {
     internal const int Gutter=16;
     private const int Tile=32;
-    private readonly Dictionary<double,WriteableBitmap[]> Cache=[];
+    private static readonly Dictionary<double,WriteableBitmap[]> Cache=[];
+    private XamlRoot? _root;
     private double _scale;
     internal PopupShadow()
     {
@@ -20,12 +21,14 @@ internal sealed class PopupShadow:Grid
             RowDefinitions.Add(new(){Height=i==1?new GridLength(1,GridUnitType.Star):new GridLength(Tile)});
             ColumnDefinitions.Add(new(){Width=i==1?new GridLength(1,GridUnitType.Star):new GridLength(Tile)});
         }
-        Loaded+=(_,_)=>Refresh();SizeChanged+=(_,_)=>Refresh();
+        Loaded+=(_,_)=>{_root=XamlRoot;if(_root!=null)_root.Changed+=RootChanged;Refresh();};
+        Unloaded+=(_,_)=>{if(_root!=null)_root.Changed-=RootChanged;_root=null;};SizeChanged+=(_,_)=>Refresh();
     }
+    private void RootChanged(XamlRoot sender,XamlRootChangedEventArgs args)=>Refresh();
     private void Refresh()
     {
         var scale=XamlRoot?.RasterizationScale??1;if(scale==_scale)return;_scale=scale;
-        if(!Cache.TryGetValue(scale,out var tiles))Cache[scale]=tiles=Rasterize(scale);
+        if(!Cache.TryGetValue(scale,out var tiles)){if(Cache.Count>=16)Cache.Clear();Cache[scale]=tiles=Rasterize(scale);}
         Children.Clear();
         for(var y=0;y<3;y++)for(var x=0;x<3;x++){
             if(x==1&&y==1)continue;

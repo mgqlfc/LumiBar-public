@@ -449,7 +449,7 @@ public partial class App
                 flyoutBars.Shapes.OfType<CompositionSpriteShape>().Any(bar=>
                     bar.Geometry is CompositionRoundedRectangleGeometry shape&&shape.Size.Y>0);
             Record("the stronger light theme spectrum paints over lyrics but stays behind the playback controls",
-                Near(darkSpectrumOpacity,.22)&&Near(lightSpectrumOpacity,.34)&&hasFlyoutBars&&!flyoutSpectrum.IsHitTestVisible&&
+                Near(darkSpectrumOpacity,.34)&&Near(lightSpectrumOpacity,.50)&&hasFlyoutBars&&!flyoutSpectrum.IsHitTestVisible&&
                 layers.IndexOf(flyoutSpectrum)==layers.IndexOf(host)+1&&
                 Canvas.GetZIndex(flyoutSpectrum)>Canvas.GetZIndex(host)&&layers.IndexOf(flyoutSpectrum)<layers.Count-1,
                 new{darkSpectrumOpacity,lightSpectrumOpacity,hasFlyoutBars});

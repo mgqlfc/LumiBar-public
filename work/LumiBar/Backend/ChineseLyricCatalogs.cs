@@ -289,9 +289,23 @@ internal static partial class OnlineLyricCatalog
 
     internal static LyricLine[] ParseKugouKrc(string original)
     {
+        original=original.TrimStart('\ufeff');
         var parsed=ParseMillisecondRows(original,KugouWord,true,out var rawCount);
         var lines=parsed.Select(row=>row.Line).ToArray();
         if(lines.Length==0)return lines;
+        var offsetTag=Regex.Match(original,@"(?m)^\[offset:([+-]?[0-9]{1,9})\]",RegexOptions.CultureInvariant);
+        if(offsetTag.Success&&double.TryParse(offsetTag.Groups[1].Value,NumberStyles.Integer,CultureInfo.InvariantCulture,out var offsetMs)&&Math.Abs(offsetMs)<=86400000)
+        {
+            var offset=offsetMs/1000;
+            lines=lines.Select(line=>line with
+            {
+                Seconds=Math.Max(0,line.Seconds-offset),
+                Words=line.Words?.Select(word=>word with{Start=double.IsFinite(word.Start)?Math.Max(0,word.Start-offset):word.Start,
+                    End=double.IsFinite(word.End)?Math.Max(0,word.End-offset):word.End}).ToArray(),
+                VocalEnd=line.VocalEnd is {} end?Math.Max(0,end-offset):null,
+                ParagraphEnd=line.ParagraphEnd is {} paragraphEnd?Math.Max(0,paragraphEnd-offset):null
+            }).ToArray();
+        }
         var entry=original.Split('\n').FirstOrDefault(line=>line.StartsWith("[language:",StringComparison.Ordinal));
         if(entry==null)return lines;
         var decoded=DecodeProviderLrc(entry.TrimEnd().TrimEnd(']')[10..]);

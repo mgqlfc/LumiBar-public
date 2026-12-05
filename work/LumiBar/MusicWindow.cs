@@ -12,7 +12,10 @@ internal sealed class MusicWindow:SurfaceWindow
     private string? _seekPendingKey;
     private int _seekRevision;
     private bool _keyboardSeek;
-    private bool _seekInFlight;
+    private int _popupHolds;
+    private bool _popupWasPinned;
+    private CancellationTokenSource? _volumeRequest;
+    private Action? _dismissVolume;
     private MediaCommandTarget? _keyboardSeekTarget;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _keyboardSeekTimer;
     private LyricCountdownView? _visibleCountdown;
@@ -31,7 +34,6 @@ internal sealed class MusicWindow:SurfaceWindow
         _keyboardSeekTimer.Tick+=async(_,_)=>
         {
             if(_keyboardSeekTarget is not {} target)return;
-            if(_seekInFlight){_keyboardSeekTimer.Start();return;}
             _keyboardSeekTarget=null;
             await CommitSeek(_seek.Value,target);
         };
@@ -65,6 +67,16 @@ internal sealed class MusicWindow:SurfaceWindow
         var progress=new Grid{ColumnSpacing=12};progress.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});progress.ColumnDefinitions.Add(new(){Width=GridLength.Auto});progress.Children.Add(_seek);Grid.SetColumn(_time,1);progress.Children.Add(_time);footer.Children.Add(progress);Grid.SetRow(footer,2);Body.Children.Add(footer);
         // Paint the spectrum in front of the lyrics and behind the controls.
         Canvas.SetZIndex(_lyricsHost,0);Canvas.SetZIndex(_spectrum,1);Canvas.SetZIndex(header,2);Canvas.SetZIndex(footer,2);
+        void FitLyrics()
+        {
+            if(Body.ActualHeight<=0)return;
+            // Preserve the requested extended lyric stage on normal screens.
+            // On a short window, keep it within the body rather than extending
+            // beyond the transport and out of the visible glass.
+            _lyricsHost.MaxHeight=Math.Max(64,Body.ActualHeight-Body.Padding.Top-Body.Padding.Bottom-header.ActualHeight-
+                Math.Max(0,_lyricsHost.Margin.Top));
+        }
+        Body.SizeChanged+=(_,_)=>FitLyrics();header.SizeChanged+=(_,_)=>FitLyrics();
         _seek.AddHandler(UIElement.PointerPressedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler((_,_)=>BeginSeek()),true);
         _seek.AddHandler(UIElement.PointerReleasedEvent,new Microsoft.UI.Xaml.Input.PointerEventHandler(async(_,_)=>await FinishSeek()),true);
         _seek.PointerCanceled+=(_,_)=>CancelSeek();
@@ -90,7 +102,7 @@ internal sealed class MusicWindow:SurfaceWindow
             _keyboardSeekTimer.Stop();
             _keyboardSeekTimer.Start();
         };
-        SurfaceVisibilityChanged+=open=>{_atmosphere.SetActive(open);_titleMarquee.SetActive(open);if(open){if(_lyricsDirty)RenderLyrics();_active=-2;UpdatePosition();}else CancelSeek();};
+        SurfaceVisibilityChanged+=open=>{_atmosphere.SetActive(open);_titleMarquee.SetActive(open);if(open){if(_lyricsDirty)RenderLyrics();FitLyrics();_active=-2;UpdatePosition();}else {_dismissVolume?.Invoke();CancelSeek();}};
     }
     private void BeginSeek()
     {
@@ -109,18 +121,14 @@ internal sealed class MusicWindow:SurfaceWindow
         _dragTarget=_keyboardSeekTarget=null;
         _dragging=false;
         _keyboardSeekTimer.Stop();
+        if(IsOpen)UpdatePosition();
     }
     private async Task FinishSeek()
     {
         if(!_dragging||_dragTarget is not {} target)return;
         var requested=_seek.Value;
         _dragTarget=null;_dragging=false;
-        if(_seekInFlight)
-        {
-            _keyboardSeekTarget=target;
-            _keyboardSeekTimer.Start();
-        }
-        else await CommitSeek(requested,target);
+        await CommitSeek(requested,target);
     }
 
     private async Task CommitSeek(double requested,MediaCommandTarget target)
@@ -128,12 +136,10 @@ internal sealed class MusicWindow:SurfaceWindow
         if(App.Instance.Track is not {} track||track.Key!=target.TrackKey||!CanSeek(track)){UpdatePosition();return;}
         var revision=++_seekRevision;
         _seekPendingKey=target.TrackKey;
-        _seekInFlight=true;
         try{await App.Instance.SeekPlayback(Math.Clamp(requested,0,track.Duration),target);}
         catch(Exception ex){App.Log("music window seek",ex);}
         finally
         {
-            _seekInFlight=false;
             if(revision==_seekRevision){_seekPendingKey=null;UpdatePosition();}
         }
     }
@@ -147,7 +153,9 @@ internal sealed class MusicWindow:SurfaceWindow
             item.Click+=(_,_)=>{if(available==null||available(App.Instance.Track))action();};
             menu.Items.Add(item);
         }
-        Item("切换歌词聚焦",()=>{_allLyrics=!_allLyrics;_active=-2;UpdatePosition();});
+        var focus=new ToggleMenuFlyoutItem{Text="显示全部歌词"};
+        focus.Click+=(_,_)=>{_allLyrics=focus.IsChecked;_active=-2;UpdatePosition();};
+        menu.Opening+=(_,_)=>focus.IsChecked=_allLyrics;menu.Items.Add(focus);
         var sync=new MenuFlyoutSubItem{Text="歌词同步"};menu.Items.Add(sync);
         void TimingItem(string label,Action action){var item=new MenuFlyoutItem{Text=label};item.Click+=(_,_)=>action();sync.Items.Add(item);}
         string? timingKey=null;
@@ -159,70 +167,113 @@ internal sealed class MusicWindow:SurfaceWindow
         Item("选择歌词来源…",ChooseLyricSource,track=>track!=null);
         Item("歌词管理",()=>App.Instance.OpenLyricLibrary(true));
         Item("系统音量…",()=>DispatcherQueue.TryEnqueue(()=>ShowSystemVolume(button)));
-        menu.Opening+=(_,_)=>{timingKey=App.Instance.Track?.Key;sync.IsEnabled=timingKey!=null;var offset=App.Instance.CurrentLyricsOffset;sync.Text=offset==0?"本曲歌词同步 · 原始时间":$"本曲歌词同步 · {(offset>0?"提前":"延后")} {Math.Abs(offset):0.##} 秒";};
+        menu.Opening+=(_,_)=>{timingKey=App.Instance.Track?.Key;sync.IsEnabled=timingKey!=null&&App.Instance.Lines.Any(line=>double.IsFinite(line.Seconds));var offset=App.Instance.CurrentLyricsOffset;sync.Text=offset==0?"本曲歌词同步 · 原始时间":$"本曲歌词同步 · {(offset>0?"提前":"延后")} {Math.Abs(offset):0.##} 秒";};
         Item("从头播放",()=>_=App.Instance.SeekPlayback(0),CanSeek);Item("音乐设置",App.Instance.OpenSettings);menu.Items.Add(new MenuFlyoutSeparator());Item("关闭音乐浮窗",HideSurface);return button;
     }
 
-    private void ShowSystemVolume(FrameworkElement anchor)
+    private async void ShowSystemVolume(FrameworkElement anchor)
     {
-        if(!IsOpen)return;var panel=Ui.Stack(8);panel.Width=220;
+        if(!IsOpen||_popupHolds>0||_volumeRequest!=null)return;
+        var request=new CancellationTokenSource();
+        _volumeRequest=request;
+        var token=request.Token;
+        Action? release=null;
+        Flyout? popup=null;
+        var cleaned=false;
+        void Cleanup()
+        {
+            if(cleaned)return;cleaned=true;
+            if(ReferenceEquals(_volumeRequest,request)){_volumeRequest=null;_dismissVolume=null;}
+            request.Cancel();request.Dispose();release?.Invoke();
+        }
+        _dismissVolume=()=>
+        {
+            Cleanup();
+            try{popup?.Hide();}catch(Exception ex){App.Log("system volume close",ex);}
+        };
+        var panel=Ui.Stack(8);panel.Width=220;
         var number=Ui.Text("系统音量",14);panel.Children.Add(number);
         var message=Ui.Text("",12,.8);
         try
         {
             if(App.FrontendBackend&&Environment.GetCommandLineArgs().Any(arg=>arg.StartsWith("--inspect-",StringComparison.Ordinal)))
                 throw new InvalidOperationException("界面预览不连接真实音量。");
-            var output=SystemVolume.Read();
+            var output=await SystemVolume.ReadAsync(token);
+            if(token.IsCancellationRequested||!IsOpen||!anchor.IsLoaded){Cleanup();return;}
             var slider=new Slider{Minimum=0,Maximum=100,StepFrequency=1,Value=Math.Round(output.Level*100)};
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider,"系统音量百分比");
             var unmute=new CheckBox{Content="同时解除静音",Visibility=output.Muted?Visibility.Visible:Visibility.Collapsed};
             var apply=new Button{Content="应用音量",IsEnabled=false};
+            var applying=false;
             void Update()
             {
                 number.Text=$"系统音量  {slider.Value:0}%";
-                unmute.IsEnabled=slider.Value>0;
-                if(!unmute.IsEnabled)unmute.IsChecked=false;
-                apply.IsEnabled=Math.Abs(slider.Value-Math.Round(output.Level*100))>=1||
-                    output.Muted&&slider.Value>0&&unmute.IsChecked==true;
+                slider.IsEnabled=!applying;
+                unmute.IsEnabled=!applying&&slider.Value>0;
+                if(slider.Value<=0)unmute.IsChecked=false;
+                apply.IsEnabled=!applying&&(Math.Abs(slider.Value-Math.Round(output.Level*100))>=1||
+                    output.Muted&&slider.Value>0&&unmute.IsChecked==true);
             }
             unmute.Checked+=(_,_)=>Update();
             unmute.Unchecked+=(_,_)=>Update();
             if(output.Muted)message.Text="当前设备已静音";
             slider.ValueChanged+=(_,_)=>Update();
-            apply.Click+=(_,_)=>
+            apply.Click+=async(_,_)=>
             {
+                if(applying||token.IsCancellationRequested)return;
+                var selected=slider.Value/100;
+                var shouldUnmute=unmute.IsChecked==true;
+                applying=true;Update();
+                var failed=false;
                 try
                 {
-                    SystemVolume.ApplyUserSelection(output,slider.Value/100,unmute.IsChecked==true);
-                    var current=SystemVolume.Read();
+                    await SystemVolume.ApplyUserSelectionAsync(output,selected,shouldUnmute,token);
+                    var current=await SystemVolume.ReadAsync(token);
+                    if(token.IsCancellationRequested)return;
                     if(!StringComparer.Ordinal.Equals(output.DeviceId,current.DeviceId))
-                    {
-                        slider.IsEnabled=unmute.IsEnabled=apply.IsEnabled=false;
-                        message.Text="默认输出设备已更换，请重新打开音量。";
-                        return;
-                    }
+                        throw new InvalidOperationException("默认输出设备已更换，请重新打开音量。");
                     output=current;
                     slider.Value=Math.Round(output.Level*100);
                     unmute.IsChecked=false;
                     unmute.Visibility=output.Muted?Visibility.Visible:Visibility.Collapsed;
                     message.Text=output.Muted?"音量已应用 · 设备仍静音":"音量已应用";
-                    Update();
                 }
-                catch(Exception ex){apply.IsEnabled=false;message.Text=ex is InvalidOperationException?ex.Message:"当前输出设备无法调整音量。";App.Log("system volume",ex);}
+                catch(OperationCanceledException) when(token.IsCancellationRequested){}
+                catch(Exception ex)
+                {
+                    failed=true;
+                    if(!token.IsCancellationRequested)
+                        message.Text=ex is InvalidOperationException or TimeoutException?ex.Message:"当前输出设备无法调整音量。";
+                    App.Log("system volume",ex);
+                }
+                finally
+                {
+                    applying=false;
+                    if(!token.IsCancellationRequested){Update();if(failed)apply.IsEnabled=false;}
+                }
             };
             panel.Children.Add(slider);panel.Children.Add(unmute);panel.Children.Add(apply);Update();
         }
+        catch(OperationCanceledException) when(token.IsCancellationRequested){Cleanup();return;}
         catch(Exception ex)
         {
-            message.Text=ex is InvalidOperationException?ex.Message:"当前输出设备不支持读取系统音量。";
+            message.Text=ex is InvalidOperationException or TimeoutException?ex.Message:"当前输出设备不支持读取系统音量。";
             App.Log("system volume",ex);
         }
+        if(token.IsCancellationRequested||!IsOpen||!anchor.IsLoaded){Cleanup();return;}
         panel.Children.Add(message);
-        var flyout=new Flyout{Content=panel};
-        var pinned=KeepOpen;KeepOpen=true;
-        flyout.Closed+=(_,_)=>KeepOpen=pinned;
+        var flyout=popup=new Flyout{Content=panel};
+        release=HoldPopup();
+        flyout.Closed+=(_,_)=>Cleanup();
         try{flyout.ShowAt(anchor);}
-        catch(Exception ex){KeepOpen=pinned;App.Log("system volume flyout",ex);}
+        catch(Exception ex){Cleanup();App.Log("system volume flyout",ex);}
+    }
+    private Action HoldPopup()
+    {
+        if(_popupHolds++==0)_popupWasPinned=KeepOpen;
+        KeepOpen=true;
+        var released=false;
+        return ()=>{if(released)return;released=true;if(--_popupHolds==0)KeepOpen=_popupWasPinned;};
     }
     private Button TimingButton(string label,double delta)
     {
@@ -246,7 +297,7 @@ internal sealed class MusicWindow:SurfaceWindow
     internal void RefreshLyricsTiming(){_active=-2;_needsCenter=true;UpdatePlayback();UpdatePosition();}
     private async Task ImportLyrics()
     {
-        var a=App.Instance;var track=a.Track;if(track==null)return;var pinned=KeepOpen;KeepOpen=true;
+        var a=App.Instance;var track=a.Track;if(track==null||_popupHolds>0)return;var release=HoldPopup();
         try{
             var picker=new Windows.Storage.Pickers.FileOpenPicker();picker.FileTypeFilter.Add(".lrc");picker.FileTypeFilter.Add(".ttml");
             WinRT.Interop.InitializeWithWindow.Initialize(picker,WinRT.Interop.WindowNative.GetWindowHandle(this));
@@ -254,11 +305,11 @@ internal sealed class MusicWindow:SurfaceWindow
             if((await file.GetBasicPropertiesAsync()).Size>1024*1024)throw new InvalidOperationException("歌词文件超过 1 MB");
             await a.ImportLyricsDocument(track.Key,await Windows.Storage.FileIO.ReadTextAsync(file),file.FileType.Equals(".ttml",StringComparison.OrdinalIgnoreCase));
         }catch(Exception ex){a.MediaStatus=ex is InvalidOperationException?ex.Message:"歌词导入失败，请检查文件";App.Log("lyrics-import",ex);UpdatePlayback();}
-        finally{KeepOpen=pinned;}
+        finally{release();}
     }
     private void ShowLyricTiming(FrameworkElement anchor)
     {
-        if(!IsOpen||App.Instance.Exiting||!anchor.IsLoaded)return;
+        if(!IsOpen||App.Instance.Exiting||!anchor.IsLoaded||_popupHolds>0)return;
         var trackKey=App.Instance.Track?.Key;if(trackKey==null)return;
         var panel=Ui.Stack(10);panel.Width=224;panel.Children.Add(Ui.Text("本曲歌词同步",18));
         var input=new NumberBox{Value=App.Instance.CurrentLyricsOffset,Minimum=-60,Maximum=60,SmallChange=TimingStep,LargeChange=5,SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Inline};Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input,"本曲歌词偏移秒数");panel.Children.Add(input);
@@ -271,28 +322,38 @@ internal sealed class MusicWindow:SurfaceWindow
             else{input.IsEnabled=false;status.Text="歌曲已切换，请重新打开";}
         };
         var reset=new Button{Content="归零",HorizontalAlignment=HorizontalAlignment.Left};reset.Click+=(_,_)=>{if(AdjustLyrics(0,trackKey)){input.Value=0;RefreshStatus();}else{input.IsEnabled=false;status.Text="歌曲已切换，请重新打开";}};panel.Children.Add(reset);
-        var flyout=new Flyout{Content=panel};var previous=KeepOpen;flyout.Opened+=(_,_)=>KeepOpen=true;flyout.Closed+=(_,_)=>KeepOpen=previous;
+        var flyout=new Flyout{Content=panel};var release=HoldPopup();flyout.Closed+=(_,_)=>release();
         try{flyout.ShowAt(anchor);}
         catch(Exception ex) when(ex is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
-        {KeepOpen=previous;App.Log("music lyric timing flyout",ex);}
+        {release();App.Log("music lyric timing flyout",ex);}
     }
-    internal void RenderTrack(Track? t)
+    internal void RenderTrack(Track? t,bool keepTextPreview=false)
     {
         CancelSeek();
         _title.Text=t?.Title??"暂无音乐";_artist.Text=t?.Artist??"打开播放器，开始播放喜欢的歌";
         _albumName.Text=t==null?"":string.IsNullOrWhiteSpace(t.Album)?"未知专辑":t.Album;
-        RenderArtwork(t);UpdatePlayback();RenderLyrics();
+        _albumName.Visibility=t==null?Visibility.Collapsed:Visibility.Visible;
+        ToolTipService.SetToolTip(_title,t?.Title);ToolTipService.SetToolTip(_artist,t?.Artist);ToolTipService.SetToolTip(_albumName,t?.Album);
+        RenderArtwork(t);UpdatePlayback();if(!keepTextPreview)RenderLyrics();
     }
     private int _artworkRevision;
+    private byte[]? _artworkBytes;
     internal async void RenderArtwork(Track? t)
     {
-        var revision=++_artworkRevision;_cover.Source=null;ApplyGlow();
+        ApplyGlow();
+        if(ReferenceEquals(_artworkBytes,t?.Cover))return;
+        _artworkBytes=t?.Cover;
+        var revision=++_artworkRevision;_cover.Source=null;
         if(t?.Cover is not {} bytes)return;
-        var bitmap=await AlbumArtwork.Load(bytes,124);
-        if(revision==_artworkRevision&&App.Instance.Track?.Key==t.Key)_cover.Source=bitmap;
+        try
+        {
+            var bitmap=await AlbumArtwork.Load(bytes,124);
+            if(revision==_artworkRevision)_cover.Source=bitmap;
+        }
+        catch(Exception ex){App.Log("music cover",ex);}
     }
 
-    internal void ApplyGlow(){_atmosphere.Refresh();UpdateProgressColor();foreach(var row in _timedRows.Values)row.ApplyFonts();_titleMarquee.SetEnabled(true);foreach(var button in new[]{_previous,_play,_next,_lyricsSlower,_lyricsFaster,_moreButton})Ui.CoverButtonHover(button);_play.Background=Ui.CoverBrush(20,Root.ActualTheme);_spectrum.Visibility=App.Instance.Prefs.Spectrum?Visibility.Visible:Visibility.Collapsed;}
+    internal void ApplyGlow(){_atmosphere.Refresh();UpdateProgressColor();foreach(var row in _timedRows.Values)row.ApplyFonts();_titleMarquee.SetEnabled(true);foreach(var button in new[]{_previous,_play,_next,_lyricsSlower,_lyricsFaster,_moreButton,_lyricSourceButton})Ui.CoverButtonHover(button);_play.Background=Ui.CoverBrush(20,Root.ActualTheme);_spectrum.Visibility=App.Instance.Prefs.Spectrum?Visibility.Visible:Visibility.Collapsed;}
     private void UpdateProgressColor()
     {
         var track=App.Instance.Track;
@@ -308,12 +369,15 @@ internal sealed class MusicWindow:SurfaceWindow
     internal void UpdatePlayback(){var a=App.Instance;_atmosphere.SetPlayback(a.Track?.Playing==true);var controls=a.Track?.Controls;_play.IsEnabled=controls?.Toggle==true;_previous.IsEnabled=controls?.Previous==true;_next.IsEnabled=controls?.Next==true;_seek.IsEnabled=CanSeek(a.Track);var lyricsProvider=OnlineLyricCatalog.SourceName(a.LyricsStatus);
         _mediaNotice.Text=a.MediaStatus;
         _mediaNotice.Visibility=string.IsNullOrWhiteSpace(a.MediaStatus)?Visibility.Collapsed:Visibility.Visible;
-        _status.Text=$"{a.Media.PlayerName(a.Track?.Source)} · {(lyricsProvider!=null?lyricsProvider+" 歌词":MediaLabels.Lyrics(a.LyricsStatus,a.Lines.Count>0))}";_lyricSourceButton.IsEnabled=a.Track!=null;
+        var lyricLabel=a.LyricsStatus.StartsWith("文本预览",StringComparison.Ordinal)?"歌词预览":
+            lyricsProvider!=null?lyricsProvider+" 歌词":MediaLabels.Lyrics(a.LyricsStatus,a.Lines.Count>0);
+        _status.Text=$"{a.Media.PlayerName(a.Track?.Source)} · {lyricLabel}";_lyricSourceButton.IsEnabled=a.Track!=null;
         var translationSources=a.Lines.Select(line=>line.TranslationSource).Where(source=>!string.IsNullOrWhiteSpace(source))
             .Distinct(StringComparer.OrdinalIgnoreCase);
         var translationSource=string.Join("、",translationSources);
         ToolTipService.SetToolTip(_lyricSourceButton,string.Join("\n",new[]{_status.Text,
             translationSource.Length==0?null:$"译文来源 · {translationSource}",a.MediaStatus,
+            lyricLabel=="歌词预览"?a.LyricsStatus:null,
             a.Track==null?null:"点击选择本曲歌词版本"}.Where(s=>!string.IsNullOrWhiteSpace(s))));var timed=a.Track!=null&&a.Lines.Any(line=>double.IsFinite(line.Seconds));_lyricsSlower.IsEnabled=timed&&a.CurrentLyricsOffset>-60;_lyricsFaster.IsEnabled=timed&&a.CurrentLyricsOffset<60;_status.MaxLines=1;_status.TextTrimming=TextTrimming.CharacterEllipsis;if(_play.Content is FontIcon icon)icon.Glyph=App.Instance.Track?.Playing==true?"\uE769":"\uE768";}
     internal void InvalidateLyrics()
     {
@@ -328,7 +392,13 @@ internal sealed class MusicWindow:SurfaceWindow
         _lyrics.Spacing=Math.Clamp(app.Prefs.LyricsFontSize*.5,9,18);
         _lyricsHost.ResetScroll();_lyrics.Children.Clear();_lineViews.Clear();_timedRows.Clear();_countdowns.Clear();
         _visibleCountdown=null;_karaokeRow=-1;
-        if(app.Track==null){_lyrics.Children.Add(Ui.Text("把喜欢的歌\n留在这一刻",30));return;}
+        if(app.Track==null)
+        {
+            _lyrics.Padding=new Thickness(12,24,8,24);
+            _lyricsHost.SetFocusSpan(double.NaN,double.NaN);
+            var welcome=Ui.Text("把喜欢的歌\n留在这一刻",30);welcome.TextAlignment=TextAlignment.Center;
+            _lyrics.Children.Add(welcome);return;
+        }
         if(app.Lines.Count==0)
         {
             var empty=Ui.Text(string.IsNullOrWhiteSpace(app.LyricsStatus)?"暂无同步歌词":app.LyricsStatus,22,.85);
@@ -414,7 +484,7 @@ internal sealed class MusicWindow:SurfaceWindow
 
     internal void UpdatePosition()
     {
-        var a=App.Instance;var t=a.Track;if(t==null){_seek.IsEnabled=false;ShowTime(0,0);return;}
+        var a=App.Instance;var t=a.Track;if(t==null){_updating=true;_seek.IsEnabled=false;_seek.Value=0;_updating=false;ShowTime(0,0);return;}
         var position=t.LivePosition;
         var overridePosition=_dragging||_seekPendingKey==t.Key||_keyboardSeekTarget?.TrackKey==t.Key;
         var duration=double.IsFinite(t.Duration)?Math.Max(0,t.Duration):0;
@@ -477,15 +547,22 @@ internal sealed class MusicWindow:SurfaceWindow
         var dark=Root.ActualTheme==ElementTheme.Dark;
         var sample=App.Instance.Track?.Accent??Ui.Teal;
         var (r,g,b)=AlbumLightColor.Soften(sample.R,sample.G,sample.B,!dark,App.Instance.Prefs.CoverSaturation);
-        var opacity=dark?.22:.34;
+        var opacity=dark?.34:.50;
         if(_spectrum.Opacity!=opacity)_spectrum.Opacity=opacity;
-        if(!dark)
+        if(dark)
+        {
+            // Keep short bars visible over mid-gray acrylic without changing their album hue.
+            static byte Glow(byte channel)=>(byte)Math.Round(channel+(255-channel)*.14);
+            (r,g,b)=(Glow(r),Glow(g),Glow(b));
+        }
+        else
         {
             // Pastel album colors need a little more ink against light glass.
-            static byte Ink(byte channel)=>(byte)Math.Round(channel*.89);
+            static byte Ink(byte channel)=>(byte)Math.Round(channel*.84);
             (r,g,b)=(Ink(r),Ink(g),Ink(b));
         }
         var color=ColorHelper.FromArgb(255,r,g,b);
-        _spectrum.Update(levels??App.Instance.Spectrum.Levels(),App.Instance.Track?.Playing==true,App.Instance.Prefs.Sensitivity,color);
+        var playing=App.Instance.Track?.Playing==true;
+        _spectrum.Update(levels??(playing?App.Instance.Spectrum.Levels():[]),playing,App.Instance.Prefs.Sensitivity,color);
     }
 }

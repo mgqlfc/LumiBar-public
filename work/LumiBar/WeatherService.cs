@@ -57,6 +57,8 @@ internal sealed class WeatherService
         }
         App.Trace("location-source",$"source={pos.Coordinate.PositionSource}; accuracyMeters={pos.Coordinate.Accuracy:0}");
         var latitude=pos.Coordinate.Point.Position.Latitude;var longitude=pos.Coordinate.Point.Position.Longitude;
+        if(!double.IsFinite(latitude)||!double.IsFinite(longitude)||latitude is <-90 or >90||longitude is <-180 or >180)
+            throw new InvalidDataException("系统返回的位置无效，请重试定位或手动选择城市。");
         if(stableCity!=null&&stableCity.Name!="当前位置"&&SavedCities.Same(stableCity,new City("",latitude,longitude)))return stableCity;
         await GeoGate.WaitAsync(ct);
         try
@@ -84,7 +86,11 @@ internal sealed class WeatherService
     {
         var ll=$"latitude={Num(city.Latitude)}&longitude={Num(city.Longitude)}";
         var url=$"https://api.open-meteo.com/v1/forecast?{ll}&current=is_day,temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,dew_point_2m,visibility,precipitation,cloud_cover&hourly=is_day,temperature_2m,weather_code,precipitation_probability,precipitation,apparent_temperature,relative_humidity_2m,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,dew_point_2m,uv_index,cloud_cover&daily=sunrise,sunset,weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,wind_gusts_10m_max&timezone=auto&forecast_days=10&minutely_15=precipitation&forecast_minutely_15=12";
-        using var doc=JsonDocument.Parse(await Http.GetStringAsync(url,ct));
+        using var airRequest=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        airRequest.CancelAfter(TimeSpan.FromSeconds(8));
+        var forecastTask=Http.GetStringAsync(url,ct);
+        var airTask=ReadAir(city,airRequest.Token);
+        using var doc=JsonDocument.Parse(await forecastTask);
         var root=doc.RootElement;var current=root.GetProperty("current");var hourly=root.GetProperty("hourly");var daily=root.GetProperty("daily");
         var timeZone=PublicWeatherPayload.Text(root,"timezone");
         var zone=WeatherClock.Zone(timeZone)??WeatherClock.FixedZone(PublicWeatherPayload.Number(root,"utc_offset_seconds"))??WeatherClock.Zone(city.TimeZone);
@@ -105,7 +111,7 @@ internal sealed class WeatherService
             if(t<cityNow.AddMinutes(-59))continue;
             nextHourRain??=ReadSlot(hourly,"precipitation_probability",i);
             if(stamp<=observation||hours.Count>=48||ReadSlot(hourly,"temperature_2m",i) is not {} temperature)continue;
-            hours.Add(new(t,temperature,(int)(ReadSlot(hourly,"weather_code",i)??3),ReadSlot(hourly,"precipitation_probability",i),
+            hours.Add(new(t,temperature,ConditionCode(ReadSlot(hourly,"weather_code",i)),ReadSlot(hourly,"precipitation_probability",i),
                 ReadSlot(hourly,"is_day",i) is {} day?day==1:null,ReadSlot(hourly,"apparent_temperature",i),
                 ReadSlot(hourly,"relative_humidity_2m",i),ReadSlot(hourly,"pressure_msl",i),ReadSlot(hourly,"wind_speed_10m",i),
                 ReadSlot(hourly,"wind_gusts_10m",i),ReadSlot(hourly,"visibility",i)/1000,ReadSlot(hourly,"dew_point_2m",i),
@@ -119,17 +125,13 @@ internal sealed class WeatherService
             if(WeatherClock.ProviderDay(ReadSlotText(daily,"time",i)) is not {} date||
                 ReadSlot(daily,"temperature_2m_min",i) is not {} low||ReadSlot(daily,"temperature_2m_max",i) is not {} high||low>high)continue;
             days.Add(new(date,low,high,
-                (int)(ReadSlot(daily,"weather_code",i)??3),ReadSlot(daily,"precipitation_probability_max",i),
+                ConditionCode(ReadSlot(daily,"weather_code",i)),ReadSlot(daily,"precipitation_probability_max",i),
                 ReadSlot(daily,"uv_index_max",i),ReadSlot(daily,"wind_gusts_10m_max",i),
                 Astro:new(ReadSlotText(daily,"sunrise",i),ReadSlotText(daily,"sunset",i),null,null,null)));
         }
         if(dayCount>0&&days.Count==0)throw new InvalidDataException("Open-Meteo 未返回有效日期预报。");
-        double? aqi=null,pm25=null,pm10=null,uvIndex=null; string? airError=null;
-        try{
-            using var air=JsonDocument.Parse(await Http.GetStringAsync($"https://air-quality-api.open-meteo.com/v1/air-quality?{ll}&current=us_aqi,pm2_5,pm10,uv_index&timezone=auto",ct));
-            var ac=air.RootElement.GetProperty("current");
-            aqi=ReadNullable(ac,"us_aqi");pm25=ReadNullable(ac,"pm2_5");pm10=ReadNullable(ac,"pm10");uvIndex=ReadNullable(ac,"uv_index");
-        }catch(Exception ex) when(!ct.IsCancellationRequested && ex is (HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)){airError="空气质量暂时无法更新";}
+        var (aqi,pm25,pm10,uvIndex,airError)=await airTask;
+        ct.ThrowIfCancellationRequested();
         var forecast=new Forecast(temperatureNow,feelsNow??temperatureNow,code,humidityNow,windNow,windDirection,
             nextHourRain,hours,days,DateTime.Now,aqi,pm25,pm10,airError,EstimatedFeelsLike:feelsNow==null,
             ShortTermPrecipitation:Precipitation.Parse(root,DateTimeOffset.UtcNow),Sunrise:WeatherClock.DailyTime(daily,"sunrise"),
@@ -141,6 +143,20 @@ internal sealed class WeatherService
         return forecast with{Alerts=WeatherAlerts.Parse(root,"Open-Meteo")};
     }
     static double? ReadNullable(JsonElement e,string p)=>PublicWeatherPayload.Number(e,p);
+    private static int ConditionCode(double? code)=>code is >=0 and <=999?(int)code.Value:3;
+
+    private static async Task<(double? Aqi,double? Pm25,double? Pm10,double? Uv,string? Error)> ReadAir(City city,CancellationToken ct)
+    {
+        try
+        {
+            var ll=$"latitude={Num(city.Latitude)}&longitude={Num(city.Longitude)}";
+            using var air=JsonDocument.Parse(await Http.GetStringAsync($"https://air-quality-api.open-meteo.com/v1/air-quality?{ll}&current=us_aqi,pm2_5,pm10,uv_index&timezone=auto",ct));
+            var current=air.RootElement.GetProperty("current");
+            return(ReadNullable(current,"us_aqi"),ReadNullable(current,"pm2_5"),ReadNullable(current,"pm10"),ReadNullable(current,"uv_index"),null);
+        }
+        catch(Exception ex) when(ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException or InvalidOperationException)
+        {return(null,null,null,null,"空气质量暂时无法更新");}
+    }
     static JsonElement Slot(JsonElement data,string name,int index) =>
         PublicWeatherPayload.Property(data,name) is {ValueKind:JsonValueKind.Array} values&&index<values.GetArrayLength()?values[index]:default;
     static double? ReadSlot(JsonElement data,string name,int index) =>
@@ -150,9 +166,14 @@ internal sealed class WeatherService
     private async Task<Forecast> GetFallback(City city,CancellationToken ct)
     {
         var url=$"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={Num(Math.Round(city.Latitude,4))}&lon={Num(Math.Round(city.Longitude,4))}";
-        using var doc=JsonDocument.Parse(await Http.GetStringAsync(url,ct));
+        using var airRequest=CancellationTokenSource.CreateLinkedTokenSource(ct);
+        airRequest.CancelAfter(TimeSpan.FromSeconds(8));
+        var forecastTask=Http.GetStringAsync(url,ct);
+        var airTask=ReadAir(city,airRequest.Token);
+        using var doc=JsonDocument.Parse(await forecastTask);
         var entries=PublicWeatherPayload.MetSeries(doc.RootElement);
-        var zone=WeatherClock.CityZone(null,city)??TimeZoneInfo.Utc;
+        var cityZone=WeatherClock.CityZone(null,city);
+        var zone=cityZone??TimeZoneInfo.Utc;
         var now=DateTimeOffset.UtcNow;
         var today=WeatherClock.Today(now,zone);
         static int Code(string? raw)
@@ -171,19 +192,13 @@ internal sealed class WeatherService
             DewPointC:item.DewPoint,ForecastTime:item.At,WindDirection:item.WindDirection)).OrderBy(item=>item.ForecastTime).ToList();
         var days=list.Where(hour=>hour.Time.Date>=today).GroupBy(hour=>hour.Time.Date).Select(rows=>new DayForecast(rows.Key,
             rows.Min(hour=>hour.Temperature),rows.Max(hour=>hour.Temperature),rows.GroupBy(hour=>hour.Code).MaxBy(group=>group.Count())!.Key,null)).Take(10).ToList();
-        double? aqi=null,pm25=null,pm10=null,uvIndex=null;string? error=null;
-        try
-        {
-            using var air=JsonDocument.Parse(await Http.GetStringAsync($"https://air-quality-api.open-meteo.com/v1/air-quality?latitude={Num(city.Latitude)}&longitude={Num(city.Longitude)}&current=us_aqi,pm2_5,pm10,uv_index&timezone=auto",ct));
-            var ac=air.RootElement.GetProperty("current");
-            aqi=ReadNullable(ac,"us_aqi");pm25=ReadNullable(ac,"pm2_5");pm10=ReadNullable(ac,"pm10");uvIndex=ReadNullable(ac,"uv_index");
-        }
-        catch(Exception ex) when(!ct.IsCancellationRequested&&ex is (HttpRequestException or TaskCanceledException or JsonException or KeyNotFoundException or InvalidOperationException))
-        {error="空气质量暂时无法更新";}
+        var (aqi,pm25,pm10,uvIndex,error)=await airTask;
+        ct.ThrowIfCancellationRequested();
         var forecast=new Forecast(temperature,feels,Code(current.Condition),humidity,wind*3.6,current.WindDirection!.Value,null,
             list.Where(hour=>hour.ForecastTime>now).Take(48).ToList(),days,DateTime.Now,aqi,pm25,pm10,error,"MET Norway",true,zone.Id,
             PressureHpa:current.Pressure,UvIndex:uvIndex,HourlyTimeZone:zone.Id,ObservedAt:current.At,
-            DewPointC:current.DewPoint,WindGustKmh:current.Gust*3.6);
+            DewPointC:current.DewPoint,WindGustKmh:current.Gust*3.6,
+            ProviderNote:cityZone==null?["城市时区暂缺，预报时间按 UTC 显示。"]:null);
         return forecast with{Alerts=WeatherAlerts.Parse(doc.RootElement,"MET Norway")};
     }
     internal void SaveCache(WeatherRequestIdentity identity,Forecast forecast)

@@ -115,7 +115,7 @@ internal sealed class CapsuleLyricTimeline
         @"^(?:\s*\[(?:ti|ar|al|au|by|offset|length|re|ve|id|language|tool):[^\]\r\n]*\])+$",
         RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     private static readonly Regex HeaderRole=new(
-        @"^(?:作[词詞曲](?:人)?|(?:词曲|詞曲)(?:作者)?|作词作曲|作詞作曲|填[词詞]|編曲|编曲|制作人|製作人|演唱者?|词作者|詞作者|曲作者|copyright|composer|lyricist|songwriter|writer|arranger|producer|performed by|music by|lyrics by|written by|composed by|produced by)\s*[:：]",
+        @"^(?:作[词詞曲](?:人)?|(?:词曲|詞曲)(?:作者)?|作词作曲|作詞作曲|填[词詞]|編曲|编曲|制作人|製作人|演唱者?|词作者|詞作者|曲作者|吉他|貝斯|贝斯|鼓|钢琴|鋼琴|弦乐|弦樂|录音室|錄音室|出品|发行公司|發行公司|统筹|統籌|监制|監製|copyright|composer|lyricist|songwriter|writer|arranger|producer|guitar|bass|drums|piano|strings|engineer|performed by|music by|lyrics by|written by|composed by|produced by)\s*[:：]",
         RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     private static readonly Regex HeaderLabel=new(
         @"^(?:歌名|歌曲(?:名[称稱]|信息|資訊)?|標題|标题|歌手|艺人|藝人|专辑名?|專輯名?|发行|發行|title|song(?:\s+title)?|artist|album)\s*[:：]",

@@ -43,13 +43,14 @@ internal sealed class SpectrumBackdrop:Grid
         for(var i=0;i<_bars.Count;i++)
         {
             var barHeight=height*_levels[i];var bar=_bars[i];
-            bar.Size=new(barWidth,barHeight);bar.Offset=new(i*step,height-barHeight);
+            bar.Size=new(barWidth,barHeight);bar.Offset=new(i*step+(step-barWidth)/2,height-barHeight);
             bar.CornerRadius=new(Math.Min(2,barWidth/2),Math.Min(2,barHeight/2));
         }
     }
     internal void Update(float[] values,bool playing,double sensitivity,Color color)
     {
         var now=Environment.TickCount64;var decay=(float)Math.Exp(-Math.Clamp(now-_last,0,100)/150d);_last=now;
+        if(!playing&&_color==color&&_levels.All(level=>level==0))return;
         var gain=double.IsFinite(sensitivity)?(float)Math.Clamp(sensitivity,0,10):1;
         for(var i=0;i<Count;i++)
         {

@@ -103,6 +103,23 @@ internal sealed record LyricMatchScore(int Percent,bool Automatic,string Reason)
     internal static bool HasWordTiming(LyricLine line)=>line.Words?.Any(word=>double.IsFinite(word.Start)&&
         double.IsFinite(word.End)&&word.End>word.Start&&!string.IsNullOrWhiteSpace(word.Text))==true;
 
+    internal static bool SamePreviewMetadata(LyricLibraryEntry track,string title,string artist,string album)=>
+        Same(track.Title,title)&&Same(track.Artist,artist)&&Same(track.Album,album);
+
+    internal static LyricCandidate? PickTextPreview(LyricLibraryEntry track,IEnumerable<LyricCandidate> candidates)
+    {
+        var exact=candidates.Where(candidate=>candidate.Lines.Length>0&&candidate.Duration is >0&&
+            double.IsFinite(candidate.Duration.Value)&&SamePreviewMetadata(track,candidate.Title,candidate.Artist,candidate.Album)&&
+            SameVersion(track,candidate)).ToArray();
+        if(exact.Length==0||exact.Max(candidate=>candidate.Duration!.Value)-exact.Min(candidate=>candidate.Duration!.Value)>3)
+            return null;
+        return exact.OrderByDescending(candidate=>candidate.Lines.Count(line=>!string.IsNullOrWhiteSpace(line.Translation)))
+            .ThenByDescending(candidate=>candidate.Lines.Length).First();
+    }
+
+    internal static List<LyricLine> WithoutTiming(IEnumerable<LyricLine> lines)=>
+        lines.Select(line=>line with{Seconds=double.PositiveInfinity,Words=null,VocalEnd=null,ParagraphEnd=null}).ToList();
+
     internal static int RankValue(LyricLibraryEntry track,LyricCandidate candidate,bool allowWordTiming=true)
     {
         var score=Compare(track,candidate);

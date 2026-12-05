@@ -43,7 +43,7 @@ internal static class Precipitation
         if(series?.Intervals==null||series.UpdatedAt>now.AddMinutes(5)||now-series.UpdatedAt>TimeSpan.FromHours(3))return null;
         var until=now.AddHours(1);
         var interval=series.Source=="和风天气"?5:15;
-        var items=series.Intervals.Where(x=>x!=null&&x.End-x.Start==TimeSpan.FromMinutes(interval)&&x.End>now&&x.Start<until).Select(x=>x with{AmountMm=x.AmountMm is {} mm&&double.IsFinite(mm)&&mm>=0?mm:null}).OrderBy(x=>x.Start).ToList();
+        var items=series.Intervals.Where(x=>x!=null&&x.End-x.Start==TimeSpan.FromMinutes(interval)&&x.End>now&&x.Start<until).Select(x=>x with{Start=x.Start.ToOffset(now.Offset),End=x.End.ToOffset(now.Offset),AmountMm=x.AmountMm is {} mm&&double.IsFinite(mm)&&mm>=0?mm:null}).OrderBy(x=>x.Start).ToList();
         if(items.Count==0)return null;
         var covered=now;var complete=true;
         foreach(var item in items)

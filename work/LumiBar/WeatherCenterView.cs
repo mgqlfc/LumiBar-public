@@ -39,6 +39,7 @@ internal sealed class WeatherCenterView : Grid
     ];
 
     private readonly ScrollViewer _scroll;
+    private readonly InfoBar _availability=new(){IsOpen=false,IsClosable=false,Severity=InfoBarSeverity.Warning};
     private readonly StackPanel _sections=Ui.Stack(16),_trend=Ui.Stack(10),_trendContent=Ui.Stack(8),_indices=Ui.Stack(8),_days=Ui.Stack(10);
     private readonly TextBlock _trendBadge=Ui.Text("",11,.72),_daysBadge=Ui.Text("",11,.72);
     private readonly Button[] _directory,_metrics;
@@ -70,6 +71,15 @@ internal sealed class WeatherCenterView : Grid
     private DateTime _indexButtonToday;
     private string? _indexSource;
     private bool _indexChromeAttached;
+    private readonly Dictionary<DateTime,IndexDayView> _indexDayViews=[];
+    private Forecast? _indexCacheForecast;
+    private WeatherDetails? _indexCacheDetails;
+    private City? _indexCacheCity;
+    private string? _indexCacheStyle,_indexCacheStatus;
+    private bool _indexCacheRetry;
+    private DateTime _indexCacheToday;
+    private readonly Windows.UI.ViewManagement.UISettings _indexUiSettings=new();
+    private sealed record IndexDayView(StackPanel Body,Dictionary<string,Button> Buttons,Action<string?,bool> Expand);
 
     // Persistent 10-day picker & clipped horizontal slide stage (eliminates button flicker and card jitter).
     private readonly Grid _dayPickerHost=new(){ColumnSpacing=4,RowSpacing=4};
@@ -117,7 +127,7 @@ internal sealed class WeatherCenterView : Grid
         }
         StyleDirectory();
         _directory=ChoiceRow(directory,["逐时趋势","生活指数","十日详报"],i=>Jump(i));
-        Children.Add(directory);
+        var directoryArea=Ui.Stack(6);directoryArea.Children.Add(directory);directoryArea.Children.Add(_availability);Children.Add(directoryArea);
 
         _metricRail=new Grid{ColumnSpacing=4,RowSpacing=4};
         _metrics=ChoiceRow(_metricRail,Metrics,i=>
@@ -140,6 +150,7 @@ internal sealed class WeatherCenterView : Grid
         _trendChartHost.KeyDown+=(_,args)=>
         {
             if(_chartKeyHandler==null)return;
+            if(args.Key==VirtualKey.Escape&&ReleasePinnedHour()){args.Handled=true;return;}
             if(args.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Home or VirtualKey.End)
             {
                 _chartKeyHandler(args.Key);
@@ -184,9 +195,9 @@ internal sealed class WeatherCenterView : Grid
         AddSection("空气与生活指数 · 未来 3 天",_indices,null);
         AddSection("逐日详报与天文 · 未来 10 天",_days,_daysBadge);
 
-        _scroll=new ScrollViewer{Content=_sections,VerticalScrollBarVisibility=ScrollBarVisibility.Hidden,
+        _scroll=new ScrollViewer{Content=_sections,VerticalScrollMode=ScrollMode.Enabled,VerticalScrollBarVisibility=ScrollBarVisibility.Hidden,
             HorizontalScrollMode=ScrollMode.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
-        _scroll.BringIntoViewOnFocusChange=false;
+        _scroll.BringIntoViewOnFocusChange=true;
         _scroll.ViewChanged+=(_,_)=>{UpdateDirectory();if(_pendingAnchor.HasValue)ApplyPendingAnchor();};
         _scroll.SizeChanged+=(_,_)=>ApplyPendingAnchor();
         _sections.SizeChanged+=(_,_)=>ApplyPendingAnchor();
@@ -231,6 +242,11 @@ internal sealed class WeatherCenterView : Grid
             _dayBodyStage.Stop(clearAll:true);
         }
         _forecast=forecast;_details=details;_detailsStatus=status;_canRetry=retry;
+        var stale=forecast!=null&&!WeatherClock.IsFreshObservation(forecast,DateTimeOffset.UtcNow)&&forecast.Source!="MET Norway";
+        var failed=App.Instance.WeatherStatus.StartsWith("更新失败",StringComparison.Ordinal);
+        _availability.IsOpen=stale||failed||!string.IsNullOrWhiteSpace(forecast?.AirError);
+        _availability.Title=stale||failed?"正在显示已保存的天气":"空气质量暂不可用";
+        _availability.Message=stale||failed?"联网更新后会自动恢复最新数据。":forecast?.AirError??"";
         var previous=_scroll.VerticalOffset;
         RenderTrend(animateMetricSwitch:false);RenderIndices();RenderDays(animateSwitch:false);
         if(changed)Jump(0);
@@ -239,6 +255,12 @@ internal sealed class WeatherCenterView : Grid
     }
 
     internal void FocusSection(int index)=>_directory[index].Focus(FocusState.Programmatic);
+
+    internal bool ReleasePinnedHour()
+    {
+        if(!_hourPinned)return false;
+        _hourPinned=false;_hour=0;RenderTrend(animateMetricSwitch:false);return true;
+    }
 
     private Color MetricColor(int metric)
     {
@@ -272,7 +294,7 @@ internal sealed class WeatherCenterView : Grid
         }
         return AccentTheme.Color(aqi switch
         {
-            <=50=>0x25875Bu,<=100=>0x89640Eu,<=150=>0xA45016u,<=200=>0xB63E46u,<=300=>0x805093u,_=>0x962F60u
+            <=50=>0x25875Bu,<=100=>0xD7B943u,<=150=>0xA45016u,<=200=>0xB63E46u,<=300=>0x805093u,_=>0x962F60u
         });
     }
 
@@ -556,7 +578,7 @@ internal sealed class WeatherCenterView : Grid
         var today=WeatherClock.Today(now,zone);
         var fresh=WeatherClock.IsFreshObservation(f,now);
         var isReference=f.Source=="MET Norway";
-        var hours=WeatherClock.FutureHours(f,zone?.Id,now);
+        var hours=WeatherClock.FutureHours(f with{Hours=WeatherDetails.SupplementHours(f,_details?.Forecast)},zone?.Id,now);
         var air=_details?.HourlyAir??[];
         WeatherAirPoint? Air(HourForecast hour)=>air.FirstOrDefault(a=>
         {
@@ -605,7 +627,8 @@ internal sealed class WeatherCenterView : Grid
         _trendChartHost.Content=chart;
 
         var dark=ActualTheme==ElementTheme.Dark;
-        _trendTagText.Foreground=Ui.Brush(primaryColor);
+        if(!dark&&_metric==6&&f.Aqi is >50 and <=100)_trendTagText.ClearValue(TextBlock.ForegroundProperty);
+        else _trendTagText.Foreground=Ui.Brush(primaryColor);
         _trendTagPill.Background=Ui.Brush(ColorHelper.FromArgb(dark?(byte)42:(byte)28,primaryColor.R,primaryColor.G,primaryColor.B));
 
         var mutedDot=dark?ColorHelper.FromArgb(160,186,198,216):ColorHelper.FromArgb(150,100,116,139);
@@ -636,10 +659,12 @@ internal sealed class WeatherCenterView : Grid
                 dot.Visibility=present?Visibility.Visible:Visibility.Collapsed;
                 if(i>0)_trendSeparators[i-1].Visibility=present?Visibility.Visible:Visibility.Collapsed;
                 name.Text=present?facts[i].Name:"";
+                ToolTipService.SetToolTip(name,present?facts[i].Name:null);
                 var nextValue=present?facts[i].Value:"";
                 _numeric.Set(value,nextValue,animateNumbers,emphasizeSwitch:isTabSwitch);
                 ToolTipService.SetToolTip(value,nextValue.Length==0?null:nextValue);
             }
+            ToolTipService.SetToolTip(_trendCaption,_trendCaption.Text);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(_trendChartHost,
                 $"{_trendTagText.Text}，{string.Join("，",facts.Select(item=>$"{item.Name} {item.Value}"))}");
             chart.ShowPoint(index);
@@ -649,6 +674,7 @@ internal sealed class WeatherCenterView : Grid
         chart.SelectionChanged+=index=>{if(!_hourPinned)SelectHour(index,AnimationsEnabled,isTabSwitch:false);};
         chart.PointClicked+=index=>
         {
+            _trendChartHost.Focus(FocusState.Pointer);
             if(_hourPinned&&_hour==index){_hourPinned=false;SelectHour(0,AnimationsEnabled,isTabSwitch:false);}
             else{_hourPinned=index>0;SelectHour(index,AnimationsEnabled,isTabSwitch:false);}
         };
@@ -848,6 +874,7 @@ internal sealed class WeatherCenterView : Grid
     {
         if(_forecast is not {} f)
         {
+            _indexDayViews.Clear();_indexCacheForecast=null;
             _indexBodyStage.Stop(clearAll:true);
             _indices.Children.Clear();
             _indexChromeAttached=false;
@@ -869,8 +896,17 @@ internal sealed class WeatherCenterView : Grid
         var today=WeatherClock.Today(DateTimeOffset.UtcNow,zone);
         var indices=_details?.Indices??[];
         var air=_details?.DailyAir??[];
-        var dates=indices.Select(x=>x.Date.Date).Concat(air.Select(x=>Local(x.Time,zone).Date)).Distinct().Order().Take(3).ToArray();
+        var dates=WeatherDetails.IndexDates(_details,today,zone);
         var dark=ActualTheme==ElementTheme.Dark;
+        var prefs=App.Instance.Prefs;
+        var style=$"{ActualTheme}|{prefs.ChineseFontFamily}|{prefs.WesternFontFamily}|{prefs.FontFamily}|{prefs.LyricsFontSize}|{_indexUiSettings.TextScaleFactor}|{AccessibilityMode.HighContrast}";
+        var changed=_indexCacheCity!=_city||!ReferenceEquals(_indexCacheForecast,f)||!ReferenceEquals(_indexCacheDetails,_details)||
+            _indexCacheStyle!=style||_indexCacheToday!=today||_indexCacheStatus!=_detailsStatus||_indexCacheRetry!=_canRetry;
+        if(changed)
+        {
+            _indexDayViews.Clear();_indexCacheCity=_city;_indexCacheForecast=f;_indexCacheDetails=_details;_indexCacheStyle=style;
+            _indexCacheToday=today;_indexCacheStatus=_detailsStatus;_indexCacheRetry=_canRetry;
+        }
 
         if(_indexSource!=f.Source)
         {
@@ -878,6 +914,8 @@ internal sealed class WeatherCenterView : Grid
             _indexBodyStage.MinHeight=0;
         }
 
+        if(changed)
+        {
         // Compact current air strip if available
         if(f.Aqi is {} curAqi&&double.IsFinite(curAqi))
         {
@@ -936,6 +974,7 @@ internal sealed class WeatherCenterView : Grid
             _indexNoticeHost.Child=null;
             _indexNoticeHost.Visibility=Visibility.Collapsed;
         }
+        }
 
         if(dates.Length==0)
         {
@@ -973,101 +1012,14 @@ internal sealed class WeatherCenterView : Grid
         }
         Select(_indexButtons,dayIndex);
 
-        var body=Ui.Stack(8);
-        body.VerticalAlignment=VerticalAlignment.Top;
-
-        if(air.FirstOrDefault(a=>Local(a.Time,zone).Date==day) is {} outlook&&outlook.Aqi is {} predicted&&double.IsFinite(predicted))
-        {
-            var outlookRow=Ui.Row(6);
-            outlookRow.Children.Add(new Ellipse{Width=6,Height=6,Fill=Ui.Brush(AqiColor(predicted,dark)),VerticalAlignment=VerticalAlignment.Center});
-            var txt=Ui.Tabular(Ui.Text($"预报 {outlook.Standard??f.AqiStandard} {predicted:0} {outlook.Category}".TrimEnd(),12,.84));
-            outlookRow.Children.Add(txt);
-            body.Children.Add(outlookRow);
-        }
-
-        var dayItems=indices.Where(i=>i.Date.Date==day).DistinctBy(i=>i.Type).ToArray();
-        var grid=new Grid{ColumnSpacing=6,RowSpacing=6};
-        grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-        Button? focusTarget=null;
-        for(var start=0;start<dayItems.Length;start+=2)
-        {
-            var row=grid.RowDefinitions.Count;
-            grid.RowDefinitions.Add(new(){Height=GridLength.Auto});
-            WeatherLifeIndex? active=null;
-            var end=Math.Min(start+2,dayItems.Length);
-            for(var i=start;i<end;i++)
-            {
-                var item=dayItems[i];
-                var selected=_expandedIndex==item.Type;
-                if(selected)active=item;
-                var level=WeatherCenterModel.ClassifyLifeIndex(item.Category,item.Type);
-                var tone=LifeIndexColor(level);
-
-                var cell=new Grid{ColumnSpacing=5};
-                cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-                cell.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-                cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-                var icon=WeatherAstronomyVisuals.LifeIndexIcon(item.Type,item.Name,tone,13);
-                var name=Ui.Text(item.Name,12,.82);
-                name.TextWrapping=TextWrapping.NoWrap;name.TextTrimming=TextTrimming.CharacterEllipsis;
-                var badge=IndexCategoryBadge(item.Category,tone,dark);
-                cell.Children.Add(icon);
-                SetColumn(name,1);cell.Children.Add(name);
-                SetColumn(badge,2);cell.Children.Add(badge);
-
-                var button=new Button{Content=cell,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,
-                    Padding=new Thickness(8,6,8,6),CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(1),
-                    Background=selected
-                        ?Ui.Brush(ColorHelper.FromArgb(dark?(byte)34:(byte)22,tone.R,tone.G,tone.B))
-                        :Ui.Brush(dark?ColorHelper.FromArgb(14,255,255,255):ColorHelper.FromArgb(10,0,0,0)),
-                    BorderBrush=selected
-                        ?Ui.Brush(ColorHelper.FromArgb(dark?(byte)110:(byte)85,tone.R,tone.G,tone.B))
-                        :Ui.Brush(dark?ColorHelper.FromArgb(20,255,255,255):ColorHelper.FromArgb(16,0,0,0))};
-                ToolTipService.SetToolTip(button,$"{item.Name} · {item.Category}");
-                SetSolidResource(button,"ButtonBackgroundPointerOver",ColorHelper.FromArgb(selected?(byte)48:(byte)20,tone.R,tone.G,tone.B));
-                SetSolidResource(button,"ButtonBackgroundPressed",ColorHelper.FromArgb(selected?(byte)62:(byte)32,tone.R,tone.G,tone.B));
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"{item.Name} {item.Category}");
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(button,selected?"已展开":"已折叠");
-                button.Click+=(_,_)=>
-                {
-                    _expandedIndex=selected?null:item.Type;
-                    _indexBodyStage.MinHeight=0;
-                    RenderIndices(button.FocusState==FocusState.Keyboard?item.Type:null);
-                };
-                if(item.Type==keyboardFocus)focusTarget=button;
-                SetRow(button,row);SetColumn(button,i-start);grid.Children.Add(button);
-            }
-            if(active==null)continue;
-            grid.RowDefinitions.Add(new(){Height=GridLength.Auto});
-            var activeTone=LifeIndexColor(WeatherCenterModel.ClassifyLifeIndex(active.Category,active.Type));
-            var drawerRow=new Grid{ColumnSpacing=8};
-            drawerRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-            drawerRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
-            drawerRow.Children.Add(new Border{Width=3,CornerRadius=new CornerRadius(2),Background=Ui.Brush(activeTone),Margin=new Thickness(0,2,0,2)});
-            var detail=Ui.Stack(4);
-            var headingRow=Ui.Row(6);
-            headingRow.Children.Add(WeatherAstronomyVisuals.LifeIndexIcon(active.Type,active.Name,activeTone,14));
-            var headingName=Ui.Text(active.Name,12);headingName.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
-            headingRow.Children.Add(headingName);
-            headingRow.Children.Add(IndexCategoryBadge(active.Category,activeTone,dark));
-            detail.Children.Add(headingRow);
-            detail.Children.Add(Ui.Text(string.IsNullOrWhiteSpace(active.Text)?"此指数暂无详细说明。":active.Text,12,.82));
-            SetColumn(detail,1);drawerRow.Children.Add(detail);
-            var drawer=new Border{Padding=new Thickness(10,8,10,8),CornerRadius=new CornerRadius(9),
-                Background=Ui.Brush(ColorHelper.FromArgb(dark?(byte)26:(byte)16,activeTone.R,activeTone.G,activeTone.B)),
-                BorderThickness=new Thickness(1),
-                BorderBrush=Ui.Brush(ColorHelper.FromArgb(dark?(byte)52:(byte)36,activeTone.R,activeTone.G,activeTone.B)),
-                Child=drawerRow};
-            if(AnimationsEnabled)NumericTextAnimator.Nudge(drawer,verticalOffset:5,durationMs:180);
-            SetRow(drawer,row+1);SetColumnSpan(drawer,2);grid.Children.Add(drawer);
-        }
-        if(dayItems.Length==0)body.Children.Add(Ui.Text("该日期暂无生活指数。",12,.72));
-        else body.Children.Add(grid);
-
-        _indexBodyStage.Show(body,animateSwitch&&AnimationsEnabled,slideDirection);
-
-        if(focusTarget is {} target)
+        if(_indexDayViews.TryGetValue(day,out var cached)&&
+            VisualTreeHelper.GetParent(cached.Body)!=null&&!_indexBodyStage.IsCurrent(cached.Body))
+            _indexDayViews.Remove(day); // An outgoing animation still owns this view during an immediate reversal.
+        if(!_indexDayViews.TryGetValue(day,out var view))
+            _indexDayViews[day]=view=BuildIndexDay(day,f,indices,air,zone,dark);
+        view.Expand(_expandedIndex,false);
+        if(!_indexBodyStage.IsCurrent(view.Body))_indexBodyStage.Show(view.Body,animateSwitch&&AnimationsEnabled,slideDirection);
+        if(keyboardFocus is {} type&&view.Buttons.TryGetValue(type,out var target))
         {
             if(target.IsLoaded)target.Focus(FocusState.Keyboard);
             else
@@ -1075,11 +1027,111 @@ internal sealed class WeatherCenterView : Grid
                 void RestoreFocus(object s,RoutedEventArgs e)
                 {
                     target.Loaded-=RestoreFocus;
-                    if(_indexBodyStage.IsCurrent(body))target.Focus(FocusState.Keyboard);
+                    if(_indexBodyStage.IsCurrent(view.Body))target.Focus(FocusState.Keyboard);
                 }
                 target.Loaded+=RestoreFocus;
             }
         }
+    }
+
+    private IndexDayView BuildIndexDay(DateTime day,Forecast f,IReadOnlyList<WeatherLifeIndex> indices,
+        IReadOnlyList<WeatherAirPoint> air,TimeZoneInfo? zone,bool dark)
+    {
+        var body=Ui.Stack(8);
+        body.VerticalAlignment=VerticalAlignment.Top;
+        if(air.FirstOrDefault(a=>Local(a.Time,zone).Date==day) is {} outlook&&outlook.Aqi is {} predicted&&double.IsFinite(predicted))
+        {
+            var outlookRow=Ui.Row(6);
+            outlookRow.Children.Add(new Ellipse{Width=6,Height=6,Fill=Ui.Brush(AqiColor(predicted,dark)),VerticalAlignment=VerticalAlignment.Center});
+            var txt=Ui.Tabular(Ui.Text($"预报 {outlook.Standard??f.AqiStandard} {predicted:0} {outlook.Category}".TrimEnd(),12,.84));
+            ToolTipService.SetToolTip(txt,txt.Text);
+            outlookRow.Children.Add(txt);body.Children.Add(outlookRow);
+        }
+        var dayItems=indices.Where(i=>i.Date.Date==day).DistinctBy(i=>i.Type).ToArray();
+        var grid=new Grid{ColumnSpacing=6,RowSpacing=6};
+        grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        var states=new Dictionary<string,(Button Button,WeatherLifeIndex Item,Color Tone,int Row)>(StringComparer.Ordinal);
+        Action<string?,bool>? updateExpansion=null;
+        for(var i=0;i<dayItems.Length;i++)
+        {
+            var item=dayItems[i];var row=i/2;
+            if(i%2==0)grid.RowDefinitions.Add(new(){Height=GridLength.Auto});
+            var tone=LifeIndexColor(WeatherCenterModel.ClassifyLifeIndex(item.Category,item.Type));
+            var cell=new Grid{ColumnSpacing=5};
+            cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            cell.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+            cell.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            cell.Children.Add(WeatherAstronomyVisuals.LifeIndexIcon(item.Type,item.Name,tone,13));
+            var name=Ui.Text(item.Name,12,.82);name.TextWrapping=TextWrapping.NoWrap;name.TextTrimming=TextTrimming.CharacterEllipsis;
+            ToolTipService.SetToolTip(name,item.Name);
+            SetColumn(name,1);cell.Children.Add(name);
+            var badge=IndexCategoryBadge(item.Category,tone,dark);SetColumn(badge,2);cell.Children.Add(badge);
+            var button=new Button{Content=cell,HorizontalAlignment=HorizontalAlignment.Stretch,HorizontalContentAlignment=HorizontalAlignment.Stretch,
+                Padding=new Thickness(8,6,8,6),CornerRadius=new CornerRadius(9),BorderThickness=new Thickness(1)};
+            Style(button,tone,false);
+            ToolTipService.SetToolTip(button,$"{item.Name} · {item.Category}");
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,$"{item.Name} {item.Category}");
+            button.Click+=(_,_)=>
+            {
+                if(!_indexBodyStage.IsCurrent(body))return;
+                _expandedIndex=_expandedIndex==item.Type?null:item.Type;
+                _indexBodyStage.MinHeight=0;
+                updateExpansion?.Invoke(_expandedIndex,true);
+            };
+            states[item.Type]=(button,item,tone,row);
+            SetRow(button,row);SetColumn(button,i%2);grid.Children.Add(button);
+        }
+        if(dayItems.Length==0)body.Children.Add(Ui.Text("该日期暂无生活指数。",12,.72));
+        else body.Children.Add(grid);
+        string? expanded=null;FrameworkElement? drawer=null;var expandedRow=-1;
+        updateExpansion=(requested,animate)=>
+        {
+            if(requested!=null&&!states.ContainsKey(requested))requested=null;
+            if(expanded==requested)return;
+            if(expanded!=null&&states.TryGetValue(expanded,out var previous))Style(previous.Button,previous.Tone,false);
+            if(drawer!=null){grid.Children.Remove(drawer);grid.RowDefinitions.RemoveAt(expandedRow+1);drawer=null;}
+            expanded=requested;expandedRow=expanded==null?-1:states[expanded].Row;
+            foreach(var state in states.Values)SetRow(state.Button,state.Row+(expandedRow>=0&&state.Row>expandedRow?1:0));
+            if(expanded!=null)
+            {
+                var selected=states[expanded];Style(selected.Button,selected.Tone,true);
+                grid.RowDefinitions.Insert(expandedRow+1,new(){Height=GridLength.Auto});
+                drawer=BuildIndexDrawer(selected.Item,dark);
+                SetRow(drawer,expandedRow+1);SetColumnSpan(drawer,2);grid.Children.Add(drawer);
+                if(animate&&AnimationsEnabled)NumericTextAnimator.Nudge(drawer,verticalOffset:5,durationMs:180);
+            }
+        };
+        return new(body,states.ToDictionary(pair=>pair.Key,pair=>pair.Value.Button,StringComparer.Ordinal),updateExpansion);
+
+        void Style(Button button,Color tone,bool selected)
+        {
+            button.Background=selected?Ui.Brush(ColorHelper.FromArgb(dark?(byte)34:(byte)22,tone.R,tone.G,tone.B)):
+                Ui.Brush(dark?ColorHelper.FromArgb(14,255,255,255):ColorHelper.FromArgb(10,0,0,0));
+            button.BorderBrush=selected?Ui.Brush(ColorHelper.FromArgb(dark?(byte)110:(byte)85,tone.R,tone.G,tone.B)):
+                Ui.Brush(dark?ColorHelper.FromArgb(20,255,255,255):ColorHelper.FromArgb(16,0,0,0));
+            SetSolidResource(button,"ButtonBackgroundPointerOver",ColorHelper.FromArgb(selected?(byte)48:(byte)20,tone.R,tone.G,tone.B));
+            SetSolidResource(button,"ButtonBackgroundPressed",ColorHelper.FromArgb(selected?(byte)62:(byte)32,tone.R,tone.G,tone.B));
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetItemStatus(button,selected?"已展开":"已折叠");
+        }
+    }
+
+    private FrameworkElement BuildIndexDrawer(WeatherLifeIndex active,bool dark)
+    {
+        var activeTone=LifeIndexColor(WeatherCenterModel.ClassifyLifeIndex(active.Category,active.Type));
+        var drawerRow=new Grid{ColumnSpacing=8};
+        drawerRow.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        drawerRow.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
+        drawerRow.Children.Add(new Border{Width=3,CornerRadius=new CornerRadius(2),Background=Ui.Brush(activeTone),Margin=new Thickness(0,2,0,2)});
+        var detail=Ui.Stack(4);var headingRow=Ui.Row(6);
+        headingRow.Children.Add(WeatherAstronomyVisuals.LifeIndexIcon(active.Type,active.Name,activeTone,14));
+        var headingName=Ui.Text(active.Name,12);headingName.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        headingRow.Children.Add(headingName);headingRow.Children.Add(IndexCategoryBadge(active.Category,activeTone,dark));
+        detail.Children.Add(headingRow);detail.Children.Add(Ui.Text(string.IsNullOrWhiteSpace(active.Text)?"此指数暂无详细说明。":active.Text,12,.82));
+        SetColumn(detail,1);drawerRow.Children.Add(detail);
+        return new Border{Padding=new Thickness(10,8,10,8),CornerRadius=new CornerRadius(9),
+            Background=Ui.Brush(ColorHelper.FromArgb(dark?(byte)26:(byte)16,activeTone.R,activeTone.G,activeTone.B)),
+            BorderThickness=new Thickness(1),BorderBrush=Ui.Brush(ColorHelper.FromArgb(dark?(byte)52:(byte)36,activeTone.R,activeTone.G,activeTone.B)),Child=drawerRow};
     }
 
     private void RenderDays(bool animateSwitch,int slideDirection=0)
@@ -1097,7 +1149,7 @@ internal sealed class WeatherCenterView : Grid
             _days.Children.Add(Ui.Text("当前没有逐日预报",12,.72));
             return;
         }
-        var index=Array.FindIndex(days,d=>d.Date==_day);if(index<0)index=0;
+        var index=Array.FindIndex(days,d=>d.Date.Date==_day?.Date);if(index<0)index=0;
         var zone=WeatherClock.CityZone(_forecast,_city);
         var now=DateTimeOffset.UtcNow;
         var today=WeatherClock.Today(now,zone);
@@ -1148,7 +1200,7 @@ internal sealed class WeatherCenterView : Grid
         var body=Ui.Stack(10);
         body.VerticalAlignment=VerticalAlignment.Top;
 
-        var detail=_details?.Forecast.Days.FirstOrDefault(d=>d.Date==day.Date)??day;
+        var detail=_details?.Forecast.Days.FirstOrDefault(d=>d.Date.Date==day.Date.Date)??day;
         var range=new Grid{ColumnSpacing=10};
         range.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         range.ColumnDefinitions.Add(new(){Width=new GridLength(36)});
@@ -1371,6 +1423,7 @@ internal sealed class WeatherCenterView : Grid
             var button=new Button{Content=label,Padding=new Thickness(datePicker?3:4,4,datePicker?3:4,4),MinHeight=26,MinWidth=0,HorizontalAlignment=HorizontalAlignment.Stretch,
                 HorizontalContentAlignment=HorizontalAlignment.Center,CornerRadius=new CornerRadius(11),BorderThickness=new Thickness(0)};
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,labels[i]);
+            ToolTipService.SetToolTip(button,labels[i]);
             button.Click+=(_,_)=>choose(index);result[i]=button;
             SetRow(button,i/columns);SetColumn(button,i%columns);grid.Children.Add(button);
         }

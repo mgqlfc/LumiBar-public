@@ -23,9 +23,11 @@ internal static class WeatherProxyClient
         url+=query;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct);linked.CancelAfter(TimeSpan.FromSeconds(13));
         using var request=new HttpRequestMessage(HttpMethod.Get,url);request.Headers.Add("X-LumiBar-Client","LumiBar");
-        using var response=await WeatherService.Http.SendAsync(request,linked.Token);
+        using var response=await WeatherService.Http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,linked.Token);
         if(!response.IsSuccessStatusCode)throw new HttpRequestException($"云端天气暂不可用（{(int)response.StatusCode}）。");
-        var bytes=await response.Content.ReadAsByteArrayAsync(linked.Token);if(bytes.Length>2000000)throw new InvalidDataException("云端天气响应过大。");
+        if(response.Content.Headers.ContentLength is >BoundedWeatherResponse.MaximumBytes)throw new InvalidDataException("云端天气响应过大。");
+        await using var stream=await response.Content.ReadAsStreamAsync(linked.Token);
+        var bytes=await BoundedWeatherResponse.Read(stream,linked.Token);
         using var doc=JsonDocument.Parse(bytes);return doc.RootElement.Clone();
     }
 }

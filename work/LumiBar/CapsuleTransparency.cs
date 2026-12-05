@@ -32,6 +32,11 @@ internal static class CapsuleTransparency
             var scale=Native.GetDpiForWindow(hwnd)/96d;var x=(short)((long)lParam&0xffff)-bounds.Left;var y=(short)(((long)lParam>>16)&0xffff)-bounds.Top;
             if(CapsuleGeometry.Distance(x,y,bounds.Width,bounds.Height,scale)>0)return -1;
         }
+        if(message==0x84&&data==0&&Native.GetWindowRect(hwnd,out var popup)){
+            var scale=Native.GetDpiForWindow(hwnd)/96d;var gutter=PopupShadow.Gutter*scale;
+            var x=(short)((long)lParam&0xffff)-popup.Left;var y=(short)(((long)lParam>>16)&0xffff)-popup.Top;
+            if(x<gutter||y<gutter||x>=popup.Width-gutter||y>=popup.Height-gutter)return -1;
+        }
         if(message==0x82)RemoveWindowSubclass(hwnd,Callback,id);
         return DefSubclassProc(hwnd,message,wParam,lParam);
     }

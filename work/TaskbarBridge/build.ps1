@@ -1,4 +1,4 @@
-param([string]$MsvcRoot,[string]$WindowsSdkRoot,[string]$WindowsSdkVersion)
+param([string]$MsvcRoot,[string]$WindowsSdkRoot,[string]$WindowsSdkVersion,[switch]$RunTests)
 $ErrorActionPreference='Stop'
 if(-not$MsvcRoot){
     $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -25,4 +25,10 @@ Push-Location $build
 try {
     & "$vs/bin/Hostx64/x64/cl.exe" /nologo /utf-8 /std:c++20 /EHsc /O2 /Zi /Zo /MT /DUNICODE /D_UNICODE /LD ../Bridge.cpp /Fe:LumiBar.TaskbarBridge.v6.dll /link /DEBUG /PDBALTPATH:LumiBar.TaskbarBridge.v6.pdb /DEF:../Bridge.def windowsapp.lib user32.lib ole32.lib oleaut32.lib
     if($LASTEXITCODE -ne 0){throw 'Native bridge build failed'}
+    if($RunTests){
+        & "$vs/bin/Hostx64/x64/cl.exe" /nologo /utf-8 /std:c++20 /EHsc /O2 /MT /DUNICODE /D_UNICODE ../BridgeRulesTests.cpp /Fe:BridgeRulesTests.exe /link user32.lib
+        if($LASTEXITCODE -ne 0){throw 'Native bridge rules tests did not build'}
+        & ./BridgeRulesTests.exe
+        if($LASTEXITCODE -ne 0){throw 'Native bridge rules tests failed'}
+    }
 } finally {Pop-Location}

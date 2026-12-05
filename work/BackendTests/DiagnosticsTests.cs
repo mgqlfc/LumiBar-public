@@ -6,12 +6,12 @@ internal static class DiagnosticsTests
     internal static async Task<List<string>> Run()
     {
         var result=new List<string>();void Check(bool value,string name)=>result.Add($"{(value?"PASS":"FAIL")} {name}");
-        var credentials="apiKey=EXAMPLE_PRIVATE_123 password='not for export' Authorization: Bearer token.secret.signature lat=12.345678 lon=87.654321";
+        var credentials="apiKey=EXAMPLE_PRIVATE_123 password='not for export' Authorization: Bearer token.secret.signature lat=39.363478 lon=117.069352";
         var redacted=DiagnosticPrivacy.Redact(credentials);
         var menuSecret=new string('a',64);var menuJson=JsonNode.Parse("{\"registrationToken\":\""+menuSecret+"\"}");
         Check(!DiagnosticPrivacy.Clean(JsonNode.Parse("{\"locatedCity\":{\"name\":\"PrivatePosition\",\"latitude\":30}}"))!.ToJsonString().Contains("PrivatePosition"),"Diagnostic export removes the separately cached located city");
         Check(!DiagnosticPrivacy.Redact("registrationToken="+menuSecret).Contains(menuSecret)&&!DiagnosticPrivacy.Clean(menuJson)!.ToJsonString().Contains(menuSecret),"Plugin menu registration tokens are redacted in text and structured diagnostic data");
-        Check(!redacted.Contains("EXAMPLE_PRIVATE")&&!redacted.Contains("not for export")&&!redacted.Contains("token.secret")&&!redacted.Contains("12.345678"),"Diagnostic logs redact credentials and location parameters");
+        Check(!redacted.Contains("EXAMPLE_PRIVATE")&&!redacted.Contains("not for export")&&!redacted.Contains("token.secret")&&!redacted.Contains("39.363478"),"Diagnostic logs redact credentials and location parameters");
         Check(!DiagnosticPrivacy.Redact("https://example.com/private/path?key=private&lat=39.3").Contains("example.com"),"Diagnostic URLs omit hosts, query values and paths");
         Check(!DiagnosticPrivacy.Redact(@"C:\Users\Alice\Documents\project\App.cs:line 42").Contains("Alice"),"Diagnostic paths omit Windows account names");
         var pem="-----BEGIN PRIVATE KEY-----\nVERY_PRIVATE_DATA\n-----END PRIVATE KEY-----";

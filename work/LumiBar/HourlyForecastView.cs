@@ -23,8 +23,8 @@ internal sealed class HourlyForecastView : StackPanel
             var index=row.ColumnDefinitions.Count;row.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
             var cell=Ui.Stack(3);cell.HorizontalAlignment=HorizontalAlignment.Center;
             cell.Children.Add(new WeatherGlyph(h.Code,h.IsDay,26){HorizontalAlignment=HorizontalAlignment.Center});
-            var time=Ui.Text(h.IsObservation?"现在":h.Time.ToString("HH:mm"),11,.8);time.HorizontalAlignment=HorizontalAlignment.Center;cell.Children.Add(time);
-            var temperature=Ui.Text(App.Instance.Temperature(h.Temperature),13);
+            var time=Ui.Tabular(Ui.Text(h.IsObservation?"现在":h.Time.ToString("HH:mm"),11,.8));time.TextWrapping=TextWrapping.NoWrap;time.HorizontalAlignment=HorizontalAlignment.Center;cell.Children.Add(time);
+            var temperature=Ui.Tabular(Ui.Text(App.Instance.Temperature(h.Temperature),13));temperature.TextWrapping=TextWrapping.NoWrap;
             temperature.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
             temperature.HorizontalAlignment=HorizontalAlignment.Center;
             cell.Children.Add(temperature);

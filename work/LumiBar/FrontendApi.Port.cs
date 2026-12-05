@@ -57,7 +57,7 @@ internal sealed partial class FrontendApi
 
     private static async Task<object> ReadOutputVolume(CancellationToken ct)
     {
-        try{return await Task.Run(SystemVolume.Read,ct);}
+        try{return await SystemVolume.ReadAsync(ct);}
         catch(Exception ex) when(ex is not OperationCanceledException)
         {throw new FrontendApiException("volume_unavailable","当前输出设备暂时无法读取音量。");}
     }
@@ -68,7 +68,7 @@ internal sealed partial class FrontendApi
         var level=Number(args,"level");
         if(level is <0 or >1)throw new FrontendApiException("invalid_params","level 应在 0 到 1 之间。");
         var device=Text(args,"deviceId",512);
-        try{await Task.Run(()=>SystemVolume.ApplyUserSelection(new OutputVolume(device,level),level),ct);}
+        try{await SystemVolume.ApplyUserSelectionAsync(new OutputVolume(device,level),level,ct:ct);}
         catch(Exception ex) when(ex is not OperationCanceledException)
         {throw new FrontendApiException("volume_unavailable","无法设置该输出设备的音量，请刷新设备后再试。");}
         return new{accepted=true};

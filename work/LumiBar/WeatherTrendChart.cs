@@ -209,6 +209,22 @@ internal sealed class WeatherTrendChart : Canvas
         var maxLabelX=_independentSecondary&&secondaryFinite.Length>0
             ?Math.Max(_left-10,_left+width-58)
             :Math.Max(_left-10,ActualWidth-58);
+        // Keep the endpoints, then reduce intermediate labels until their actual boxes fit.
+        while(labels>1)
+        {
+            var previousEnd=double.NegativeInfinity;
+            var fits=true;
+            for(var i=0;i<labels;i++)
+            {
+                var index=(int)Math.Round(i*(_times.Length-1d)/(labels-1));
+                var center=_left+width*index/Math.Max(1,_values.Length-1);
+                var x=Math.Clamp(center-29,_left-10,maxLabelX);
+                if(x<previousEnd+6){fits=false;break;}
+                previousEnd=x+58;
+            }
+            if(fits)break;
+            labels--;
+        }
         for(var i=0;i<labels;i++)
         {
             var index=labels==1?0:(int)Math.Round(i*(_times.Length-1d)/(labels-1));

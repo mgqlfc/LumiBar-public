@@ -5,8 +5,44 @@ internal static class DuplicateLyricRegression
     internal static void Run(Action<bool,string> check)
     {
         Timeline(check);
+        MissingMediaDetails(check);
         LegacyDisplay(check);
         LyricLibraryCleanupRegression.Run(check);
+    }
+
+    private static void MissingMediaDetails(Action<bool,string> check)
+    {
+        check(MediaRules.CompleteMetadata("","", "椎名林檎","無罪モラトリアム")==("椎名林檎","無罪モラトリアム")&&
+            MediaRules.CompleteMetadata("椎名林檎","", "椎名林檎","無罪モラトリアム")==("椎名林檎","無罪モラトリアム")&&
+            MediaRules.CompleteMetadata("","別のアルバム","椎名林檎","無罪モラトリアム")==("","別のアルバム"),
+            "Transient blanks retain song metadata without borrowing from a contradictory album");
+        check(MediaRules.CanRetainMediaFields(173.466,0)&&MediaRules.CanRetainMediaFields(173.466,173.68)&&
+            !MediaRules.CanRetainMediaFields(173.466,222.412),
+            "Blanks on a same-title recording with a different duration cannot borrow the previous artist or album");
+        check(MediaRules.WithinMediaMetadataGrace(1500,1000)&&!MediaRules.WithinMediaMetadataGrace(3500,1000)&&
+            !MediaRules.WithinMediaMetadataGrace(1000,1500),
+            "A skipped metadata publication has brief recovery without indefinitely retaining a disconnected song");
+
+        var track=new LyricLibraryEntry("zero","歌舞伎町の女王","椎名林檎","無罪モラトリアム",
+            "cloudmusic.exe",0,DateTimeOffset.UtcNow);
+        LyricLine[] lines=[new(2,"歌詞",[new(2,3,"歌詞")],3,"译文","提供方",4)];
+        var known=track with{Key="173",Duration=173.466,Lines=lines,TimelineVerified=true};
+        var empty=track with{Key="222",Duration=222.412};
+        check(LyricLibraryStore.PreviewRecordings(track,[known,empty,known with{Player="other"}]) is [var picked]&&
+            picked.Key==known.Key,"The cache fallback ignores unverified empty duplicate rows and other players");
+        check(LyricLibraryStore.PreviewRecordings(track,[known,empty with{Deleted=true}]).Length==2&&
+            LyricLibraryStore.PreviewRecordings(track,[known,empty with{MatchEpoch=1}]).Length==2,
+            "An alternative removed or cleared recording blocks automatic cached preview selection");
+
+        var candidate=new LyricCandidate(track.Title,track.Artist,track.Album,173.466,"Source",lines);
+        check(LyricMatchScore.PickTextPreview(track,[candidate,candidate with{Album="別のアルバム"}])==candidate&&
+            LyricMatchScore.PickTextPreview(track,[candidate with{Artist="別の歌手"}])==null&&
+            LyricMatchScore.PickTextPreview(track,[candidate,candidate with{Duration=222.412}])==null,
+            "Online preview requires exact metadata and declines distinct recording durations");
+        var preview=LyricMatchScore.WithoutTiming(lines).Single();
+        check(!double.IsFinite(preview.Seconds)&&preview.Words==null&&preview.VocalEnd==null&&preview.ParagraphEnd==null&&
+            preview.Translation=="译文"&&preview.TranslationSource=="提供方"&&lines[0].Seconds==2,
+            "Preview preserves translation while stripping all sync data without modifying saved lyrics");
     }
 
     private static void Timeline(Action<bool,string> check)
@@ -63,6 +99,27 @@ internal static class DuplicateLyricRegression
             gate.Read(true,true,new(160,0,default),5100).Duration==0&&
             gate.Read(true,true,new(160,.5,default),5550).Duration==160,
             "Providers with repeated or zero timestamps need a real rewind for same-length tracks and do not poll fast indefinitely");
+
+        // Replay the measured 2.46 s lead between the player clock and the
+        // late title, including a second quick switch in the opposite direction.
+        gate.Read(false,false,At(335.760,90),0);
+        gate.Read(true,true,At(335.760,90.4,.4),400);
+        check(gate.Read(true,true,At(173.466,0,1),1000) is {Duration:335.760,UseTimeline:false}&&
+            gate.Read(true,true,At(173.466,1.814,2.814),2814) is {Duration:335.760,UseTimeline:false}&&
+            gate.Read(true,false,At(173.466,2.46,3.46),3460).Duration==0&&
+            gate.Read(true,true,At(173.466,2.82,3.82),3820).Duration==173.466&&gate.IsVerified,
+            "A new clock up to 2.46 seconds before metadata stays with the real new title instead of locking it out");
+        check(gate.Read(true,true,At(222.412,0,4),4000).Duration==173.466&&
+            gate.Read(true,false,At(222.412,2.09,6.09),6090).Duration==0&&
+            gate.Read(true,true,At(222.412,2.45,6.45) with{Playing=false},6450).Duration==222.412&&gate.IsVerified,
+            "A second fast switch can still confirm its proper clock after an immediate pause");
+        var correction=At(223.8,3,7);
+        check(gate.Read(true,true,correction,7000).Duration==222.412&&gate.ShouldRetrySoon(10300)&&
+            gate.Read(true,true,correction,10500).Duration==223.8&&gate.IsVerified,
+            "A genuine duration correction with unchanged metadata resolves within a bounded hold");
+        check(gate.Read(true,true,new(0,-1,default),10900) is {Duration:223.8,UseTimeline:false}&&gate.IsVerified&&
+            gate.Read(true,true,At(223.8,4,8),11000) is {Duration:223.8,UseTimeline:true},
+            "A transient failed timeline read preserves the established recording identity");
 
         // A quick metadata change can inherit an unconfirmed clock already
         // delivered by the player. Use the lengths and positions from the real trace.

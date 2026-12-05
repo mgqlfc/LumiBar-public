@@ -114,3 +114,5 @@ internal sealed class FadingLyricsHost:Grid
         return ColorHelper.FromArgb((byte)Math.Round(255*opacity),255,255,255);
     }
 }
+
+

@@ -23,16 +23,19 @@ internal static class Diagnostics
     }
     internal static async Task Export(string path,object snapshot,CancellationToken ct=default)
     {
-        var events=await Task.Run(ReadCrashEvents,ct);
+        var events=await Task.Run(()=>ReadCrashEvents(ct),ct);
         await DiagnosticArchive.Write(path,Preferences.DataPath,snapshot,events,ct);
     }
-    private static object ReadCrashEvents()
+    private static object ReadCrashEvents(CancellationToken ct)
     {
         try{
             var query=new EventLogQuery("Application",PathType.LogName,"*[System[(EventID=1000 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= 86400000]]]"){ReverseDirection=true};
-            using var reader=new EventLogReader(query);var results=new List<object>();
+            using var reader=new EventLogReader(query);
+            using var cancellation=ct.Register(()=>{try{reader.CancelReading();}catch(Exception ex) when(ex is EventLogException or ObjectDisposedException){}});
+            var results=new List<object>();
             for(var i=0;i<512;i++){
-                using var record=reader.ReadEvent();if(record==null)break;
+                ct.ThrowIfCancellationRequested();
+                using var record=reader.ReadEvent(TimeSpan.FromSeconds(2));ct.ThrowIfCancellationRequested();if(record==null)break;
                 var xml=XElement.Parse(record.ToXml());XNamespace ns=xml.Name.Namespace;
                 var data=xml.Descendants(ns+"Data").Where(x=>x.Attribute("Name")!=null).GroupBy(x=>(string)x.Attribute("Name")!,StringComparer.OrdinalIgnoreCase).ToDictionary(g=>g.Key,g=>g.First().Value,StringComparer.OrdinalIgnoreCase);
                 data.TryGetValue("AppName",out var app);app=Path.GetFileName(app);
@@ -42,6 +45,6 @@ internal static class Diagnostics
                 if(results.Count>=40)break;
             }
             return new{status="available",periodHours=24,events=results};
-        }catch(Exception ex) when(ex is EventLogException or UnauthorizedAccessException or System.Security.SecurityException or System.Xml.XmlException){return new{status="unavailable",error=ex.GetType().Name,code=ex.HResult};}
+        }catch(Exception ex) when(ex is EventLogException or UnauthorizedAccessException or System.Security.SecurityException or System.Xml.XmlException){ct.ThrowIfCancellationRequested();return new{status="unavailable",error=ex.GetType().Name,code=ex.HResult};}
     }
 }

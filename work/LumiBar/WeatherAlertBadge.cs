@@ -17,7 +17,7 @@ internal static class WeatherAlertBadge
         var path=Ui.SymbolPath("M10,2 Q12,-1 14,2 L23,18 Q25,22 21,22 L3,22 Q-1,22 1,18 Z");
         path.Fill=new LinearGradientBrush{StartPoint=new(0,0),EndPoint=new(1,1),GradientStops={new(){Color=bright,Offset=0},new(){Color=tint,Offset=1}}};
         var mark=Ui.SymbolPath("M12,7 L12,13 M12,17 L12,17.3");
-        mark.Stroke=Ui.Brush(Colors.White);mark.StrokeThickness=2;
+        mark.Stroke=Ui.Brush(level=="yellow"?ColorHelper.FromArgb(255,53,42,8):Colors.White);mark.StrokeThickness=2;
         mark.StrokeStartLineCap=mark.StrokeEndLineCap=PenLineCap.Round;
         var art=new Grid{Width=24,Height=24};art.Children.Add(path);art.Children.Add(mark);return new Viewbox{Width=15,Height=15,Child=art};
     }

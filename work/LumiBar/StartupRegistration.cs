@@ -6,7 +6,8 @@ internal static class StartupRegistration
     internal static bool IsEnabled()
     {
         using var key=Registry.CurrentUser.OpenSubKey(RunKey);
-        return key?.GetValue("LumiBar")!=null;
+        return key?.GetValue("LumiBar") is string value&&
+            string.Equals(value.Trim(),$"\"{Environment.ProcessPath}\"",StringComparison.OrdinalIgnoreCase);
     }
 
     internal static void Apply(bool enabled)

@@ -5,9 +5,10 @@ namespace LumiBar;
 internal sealed record ReservationSnapshot(string Status,int Error,ScreenRect? Slot,double WidthDip,uint ExplorerPid,long At,int LayerError=0,uint TaskbarBand=0,uint LayerRepairs=0,uint CallbackCount=0,uint CandidateCount=0,int DiscoveryError=0,uint ContainerKind=0)
 {
     internal bool Compatible=>Status is "ready" or "reserved";
-    internal bool Reserved=>Status=="reserved"&&Slot is {} r&&r.Right>r.Left&&Environment.TickCount64-At<800;
+    internal const int FreshnessMs=1500;
+    internal bool Reserved=>Status=="reserved"&&Slot is {} r&&r.Right>r.Left&&Environment.TickCount64-At<=FreshnessMs;
 
-    internal static bool IsStale(long now,long heartbeat)=>heartbeat>0&&now-heartbeat>1500;
+    internal static bool IsStale(long now,long heartbeat)=>heartbeat>0&&now-heartbeat>FreshnessMs;
     internal static bool ConnectionExpired(long now,long connectedAt,long heartbeat,int status)=>
         heartbeat>0&&now-heartbeat>6000||
         now-connectedAt>8000&&(heartbeat<=0||status<2);

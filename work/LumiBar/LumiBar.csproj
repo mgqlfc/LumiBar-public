@@ -4,7 +4,7 @@
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>LumiBar</RootNamespace>
-    <Version>0.7.74</Version>
+    <Version>0.7.83</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets/LumiBar.ico</ApplicationIcon>
     <Platforms>x64</Platforms>
@@ -31,12 +31,22 @@
     <Content Remove="Assets/weather-atlas.png;Assets/Weather/**" />
     <Content Update="Assets/weather-icons-clean.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Update="Assets/LumiBar.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Update="Assets/LumiBar.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../TaskbarBridge/build/LumiBar.TaskbarBridge.v6.dll" Link="LumiBar.TaskbarBridge.v6.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.251106002" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
+  <Target Name="IncludeMergedResourceIndex" AfterTargets="ComputeFilesToPublish">
+    <Error Condition="!Exists('$(TargetDir)$(AssemblyName).pri')" Text="The merged WinUI resource index is missing." />
+    <ItemGroup>
+      <ResolvedFileToPublish Include="$(TargetDir)$(AssemblyName).pri">
+        <RelativePath>$(AssemblyName).pri</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+  </Target>
   <Target Name="PrepareBundledChineseFont" BeforeTargets="PrepareForBuild;AssignTargetPaths" Condition="'$(DesignTimeBuild)' != 'true'">
     <GetFileHash Files="$(SourceHanSansFile)" Condition="Exists('$(SourceHanSansFile)')">
       <Output TaskParameter="Hash" PropertyName="_ExistingSourceHanSansHash" />
@@ -49,13 +59,5 @@
     </GetFileHash>
     <Error Condition="'$(_SourceHanSansHash)' != '$(SourceHanSansSha256)'" Text="The bundled Source Han Sans font failed SHA-256 verification." />
   </Target>
-  <Target Name="IncludeMergedResourceIndex" AfterTargets="ComputeFilesToPublish">
-    <Error Condition="!Exists('$(TargetDir)$(AssemblyName).pri')" Text="The merged WinUI resource index is missing." />
-    <ItemGroup>
-      <ResolvedFileToPublish Include="$(TargetDir)$(AssemblyName).pri">
-        <RelativePath>$(AssemblyName).pri</RelativePath>
-        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-      </ResolvedFileToPublish>
-    </ItemGroup>
-  </Target>
 </Project>
+

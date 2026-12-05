@@ -13,6 +13,28 @@ internal sealed record WeatherDetails(
 {
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
+    internal static DateTime[] IndexDates(WeatherDetails? details,DateTime today,TimeZoneInfo? zone) =>
+        (details?.Indices.Select(item=>item.Date.Date)??[])
+            .Concat(details?.DailyAir.Select(item=>WeatherClock.Local(item.Time,zone).Date)??[])
+            .Where(date=>date>=today.Date).Distinct().Order().Take(3).ToArray();
+
+    internal static List<HourForecast> SupplementHours(Forecast primary,Forecast? details)
+    {
+        if(details==null||details.Source!=primary.Source||details.Updated<primary.Updated)
+            return primary.Hours;
+        var supplements=details.Hours;
+        return primary.Hours.Select(hour=>
+        {
+            if(hour.FeelsLike is {} value&&double.IsFinite(value))return hour;
+            var compatible=supplements.FirstOrDefault(candidate=>
+                candidate.FeelsLike is {} feels&&double.IsFinite(feels)&&
+                Math.Abs(candidate.Temperature-hour.Temperature)<=.5&&
+                (hour.ForecastTime is {} at&&candidate.ForecastTime is {} other?at==other:
+                    primary.HourlyTimeZone==details.HourlyTimeZone&&hour.Time==candidate.Time));
+            return compatible==null?hour:hour with{FeelsLike=compatible.FeelsLike};
+        }).ToList();
+    }
+
     internal static WeatherDetails Read(JsonElement root,City? city=null)
     {
         var forecast=WeatherProxyPayload.Read(root);

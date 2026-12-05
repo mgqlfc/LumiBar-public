@@ -74,7 +74,7 @@ internal sealed partial class LyricLibraryWindow
 
     private static MenuFlyoutItem DestructiveSongCommand(string label)
     {
-        if(new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+        if(AccessibilityMode.HighContrast)
             return new MenuFlyoutItem{Text=label,FontFamily=Typography.Default};
         var command=(MenuFlyoutItem)XamlReader.Load("""
             <MenuFlyoutItem xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"

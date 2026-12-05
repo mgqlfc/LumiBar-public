@@ -15,6 +15,8 @@ namespace LumiBar;
 internal sealed partial class LyricLibraryWindow
 {
     private sealed record InspectionCase(string Name,bool Pass,object? Detail);
+    private Func<LyricLibraryEntry,LyricSearchTerms,bool,CancellationToken,
+        Task<(LyricCandidate[] Items,bool PartialFailure)>>? _candidateSearchInspection;
 
     internal async Task RunLibraryInspection(string outputPath)
     {
@@ -56,6 +58,8 @@ internal sealed partial class LyricLibraryWindow
         var initialAutoLyrics=Owner.Prefs.AutoLyrics;
         Owner.Prefs.AutoLyrics=false;
         var anchor=Owner.MusicWindow;
+        var previousCandidateSearch=_candidateSearchInspection;
+        _candidateSearchInspection=(recording,terms,_,token)=>Service.SearchCandidates(recording,terms,false,token);
         try
         {
             await Step("空库与不可定位媒体",async()=>
@@ -91,12 +95,24 @@ internal sealed partial class LyricLibraryWindow
             Directory.CreateDirectory(Path.GetDirectoryName(cached)!);
             File.WriteAllText(cached,"[00:01.00]A third source from the lyric cache");
 
+            Record("窗口不在正文显示父级快捷键提示，Ctrl+F 搜索快捷键仍保留",
+                _root.KeyboardAcceleratorPlacementMode==KeyboardAcceleratorPlacementMode.Hidden&&
+                _root.KeyboardAccelerators.Any(key=>key.Key==Windows.System.VirtualKey.F&&
+                    key.Modifiers==Windows.System.VirtualKeyModifiers.Control));
+
             await Step("冷启动候选弹窗",async()=>
             {
                 Owner.Track=music with{Playing=true};
                 Owner.Prefs.Theme="Dark";
                 var previousAccent=AccentTheme.Current.Id;
                 AccentTheme.Apply("berry",false);
+                var onlineSearches=0;
+                var previousSearch=_candidateSearchInspection;
+                _candidateSearchInspection=(recording,terms,online,token)=>
+                {
+                    if(online)Interlocked.Increment(ref onlineSearches);
+                    return Service.SearchCandidates(recording,terms,false,token);
+                };
                 var opening=Show(anchor,true,true);
                 ContentDialog? dialog=null;
                 try
@@ -110,7 +126,7 @@ internal sealed partial class LyricLibraryWindow
                     var content=(FrameworkElement)dialog.Content;
                     await WaitForInspection(()=>content.ActualWidth>0);
                     var buttons=InspectionTree(content).OfType<Button>().Where(button=>
-                        InspectionButtonLabel(button) is "联网搜索" or "自动匹配" or "查找本地").ToArray();
+                        InspectionButtonLabel(button) is "刷新来源" or "自动匹配" or "本地版本").ToArray();
                     await WaitForInspection(()=>buttons.All(button=>button.ActualWidth>0));
                     var bounds=buttons.Select(button=>
                     {
@@ -139,6 +155,23 @@ internal sealed partial class LyricLibraryWindow
                         .FirstOrDefault(item=>Equals(item.Tag,"lyric-candidate-score")||
                             AutomationProperties.GetName(item)=="歌词评分详情");
                     var fullPreview=await WaitForInspection(()=>preview.Items.Count==timed.Length&&candidates.Items.Count==3);
+                    var refreshSources=FindInspectionButton(content,"刷新来源");
+                    var onlineInitial=await WaitForInspection(()=>Volatile.Read(ref onlineSearches)==1&&refreshSources?.IsEnabled==true);
+                    Record("打开切换歌词即查找在线来源，本地已有歌词也不跳过",onlineInitial&&fullPreview,
+                        new{onlineRequests=onlineSearches,candidates=candidates.Items.Count});
+                    Record("刷新来源使用简短提示且不会默认选用歌词",refreshSources!=null&&
+                        Equals(ToolTipService.GetToolTip(refreshSources),"重新查找在线歌词")&&
+                        dialog.DefaultButton==ContentDialogButton.None,
+                        new{label=refreshSources==null?null:InspectionButtonLabel(refreshSources),
+                            tooltip=refreshSources==null?null:ToolTipService.GetToolTip(refreshSources)?.ToString(),
+                            defaultButton=dialog.DefaultButton.ToString()});
+                    var localVersions=FindInspectionButton(content,"本地版本");
+                    Record("本地版本说明缓存和导入范围",localVersions!=null&&
+                        Equals(ToolTipService.GetToolTip(localVersions),"查看已缓存或导入的歌词"));
+                    if(refreshSources is {IsEnabled:true})InvokeInspectionButton(refreshSources);
+                    var refreshed=await WaitForInspection(()=>Volatile.Read(ref onlineSearches)==2&&
+                        refreshSources?.IsEnabled==true&&preview.Items.Count==timed.Length);
+                    Record("刷新来源重新发出在线查询并保留完整候选预览",refreshed,new{onlineRequests=onlineSearches});
                     var sourceViewport=InspectionTree(candidates).OfType<ScrollViewer>().FirstOrDefault();
                     var thirdVisible=await WaitForInspection(()=>sourceViewport is {ViewportHeight:>0}&&
                         candidates.ContainerFromIndex(0) is ListViewItem firstItem&&
@@ -151,6 +184,10 @@ internal sealed partial class LyricLibraryWindow
                     if(fullPreview)await WaitForInspection(()=>
                         (previewScroll=InspectionTree(preview).OfType<ScrollViewer>().FirstOrDefault())?.ScrollableHeight>0);
                     var hasTranslation=preview.Items.FirstOrDefault() is LineRow first&&first.Translation==timed[0].Translation;
+                    Record("歌词来源列表显示固定类型与译文标签",
+                        candidates.Items.OfType<CandidateRow>().Any(row=>row.Format=="逐字"&&row.HasTranslation)&&
+                        candidates.Items.OfType<CandidateRow>().Any(row=>row.Format=="逐行")&&
+                        InspectionTree(candidates).Any(node=>AutomationProperties.GetName(node)=="有译文"));
                     var initialTop=ScoreTop();
                     var initialScore=score?.Text??"";
                     Record("候选同时说明排序分与满分 100 的匹配度",initialScore.Contains("排序分")&&initialScore.Contains("/100"),
@@ -230,7 +267,7 @@ internal sealed partial class LyricLibraryWindow
                     searchTitle.Text=originalTerms;
                     // A real click occurs after WinUI delivers the edit's TextChanged event.
                     await Task.Delay(100);
-                    var localButton=FindInspectionButton(content,"查找本地");
+                    var localButton=FindInspectionButton(content,"本地版本");
                     var localReady=localButton is {IsEnabled:true,ActualHeight:>0};
                     if(localReady)InvokeInspectionButton(localButton!);
                     var reopened=await WaitForInspection(()=>dialog.IsPrimaryButtonEnabled&&
@@ -251,7 +288,39 @@ internal sealed partial class LyricLibraryWindow
                 {
                     (dialog??InspectionPopup())?.Hide();
                     await opening.WaitAsync(TimeSpan.FromSeconds(5));
+                    _candidateSearchInspection=previousSearch;
                     AccentTheme.Apply(previousAccent,false);
+                }
+            });
+
+            await Step("关闭选词弹窗取消在线查询",async()=>
+            {
+                var previousSearch=_candidateSearchInspection;
+                var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var cancelled=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _candidateSearchInspection=async(recording,terms,online,token)=>
+                {
+                    if(!online)return await Service.SearchCandidates(recording,terms,false,token);
+                    started.TrySetResult();
+                    try{await Task.Delay(Timeout.Infinite,token);return ([],false);}
+                    catch(OperationCanceledException) when(token.IsCancellationRequested){cancelled.TrySetResult();throw;}
+                };
+                var opening=CandidateDialog(entry);
+                ContentDialog? dialog=null;
+                try
+                {
+                    var shown=await WaitForInspection(()=> (dialog=InspectionPopup()) is {ActualWidth:>0}&&started.Task.IsCompleted);
+                    dialog?.Hide();
+                    await opening.WaitAsync(TimeSpan.FromSeconds(5));
+                    var stopped=await WaitForInspection(()=>cancelled.Task.IsCompleted&&!OperationInProgress);
+                    Record("关闭正在搜索的弹窗会取消请求并恢复曲库操作",shown&&stopped,
+                        new{started=started.Task.IsCompleted,cancelled=cancelled.Task.IsCompleted,busy=OperationInProgress});
+                }
+                finally
+                {
+                    (dialog??InspectionPopup())?.Hide();
+                    await opening.WaitAsync(TimeSpan.FromSeconds(5));
+                    _candidateSearchInspection=previousSearch;
                 }
             });
 
@@ -308,17 +377,26 @@ internal sealed partial class LyricLibraryWindow
                 var located=await WaitForInspection(()=>_entry?.Key==music.Key&&!OperationInProgress);
                 Record("从顶栏定位按钮选中当前播放记录",located,_entry?.Key);
                 ListViewItem? row=null;
-                TextBlock? duration=null;
-                var timestampVisible=await WaitForInspection(()=>
+                var realized=await WaitForInspection(()=>(row=_songs.ContainerFromItem(marker) as ListViewItem) is {ActualWidth:>0});
+                Record("列表卡片不占用时长位置，悬停以分隔点显示歌曲资料和时长",
+                    realized&&!InspectionTree(row).OfType<TextBlock>().Any(block=>Equals(block.Tag,"library-tabular"))&&
+                    marker?.AccessibleName.Contains(" · 03:02 · 网易云音乐",StringComparison.Ordinal)==true&&
+                    marker.AccessibleName.StartsWith(music.Title+" · "+music.Artist+" · "+music.Album+" · ",StringComparison.Ordinal),
+                    new{tooltip=marker?.AccessibleName,rowWidth=row?.ActualWidth});
+                var coverLoaded=await WaitForInspection(()=>marker?.Artwork!=null&&
+                    InspectionTree(row).OfType<Image>().Any(image=>image.Source!=null));
+                Record("歌曲列表使用实际封面且成功替代原占位图标",coverLoaded&&marker?.GlyphVisibility==Visibility.Collapsed);
+                if(marker!=null)
                 {
-                    row=_songs.ContainerFromItem(marker) as ListViewItem;
-                    duration=InspectionTree(row).OfType<TextBlock>().FirstOrDefault(block=>Equals(block.Tag,"library-tabular"));
-                    return duration is { Visibility:Visibility.Visible,ActualWidth:>0 };
-                });
-                var timeRight=timestampVisible&&row!=null&&duration!=null
-                    ?duration.TransformToVisual(row).TransformPoint(new(0,0)).X+duration.ActualWidth:double.NaN;
-                Record("列表时长独立留位，歌手名较长时仍可见",timestampVisible&&duration!.Text.EndsWith("03:02",StringComparison.Ordinal)
-                    &&timeRight<=row!.ActualWidth+1,new{time=duration?.Text,timeRight,rowWidth=row?.ActualWidth});
+                    var overlay=marker.SoftArtwork!=null&&marker.PlaybackVisibility==Visibility.Visible&&
+                        ReferenceEquals(marker.ArtworkSource,marker.SoftArtwork);
+                    marker.SetPlaying(true,false);
+                    var paused=marker.Glyph=="\uE769"&&marker.PlaybackVisibility==Visibility.Visible;
+                    marker.SetPlaying(false,false);
+                    var sharp=marker.PlaybackVisibility==Visibility.Collapsed&&ReferenceEquals(marker.ArtworkSource,marker.Artwork);
+                    marker.SetPlaying(true,true);
+                    Record("播放与暂停图标覆盖轻微模糊封面，其他歌曲仍用清晰封面",overlay&&paused&&sharp);
+                }
 
             });
 
@@ -408,7 +486,11 @@ internal sealed partial class LyricLibraryWindow
             await Step("连续刷新与逐字时间条",async()=>
             {
                 _timeline.SelectedIndex=0;
-                if(_wordInspectorToggle.Visibility==Visibility.Visible)InvokeInspectionButton(_wordInspectorToggle);
+                Record("选择逐字歌词自动展开，工具栏没有独立逐词按钮",
+                    _showWordInspector&&_wordPanel.Visibility==Visibility.Visible&&
+                    !InspectionTree(_actions).Contains(_wordInspectorToggle)&&
+                    InspectionTree(_wordPanel).Contains(_wordInspectorToggle));
+                if(!_showWordInspector&&_wordInspectorToggle.Visibility==Visibility.Visible)InvokeInspectionButton(_wordInspectorToggle);
                 await WaitForInspection(()=>_wordInspector.ActualHeight>0);
                 var previousCover=_artworkSlot?.Content;
                 var previousWords=_wordInspector.Items.Count;
@@ -429,7 +511,7 @@ internal sealed partial class LyricLibraryWindow
                     stageReady&&_readingStage.Children.Contains(_timeline)&&_wordPanel.Visibility==Visibility.Visible&&
                     ScrollViewer.GetHorizontalScrollMode(_wordInspector)==ScrollMode.Enabled&&
                     _wordInspector.Items.OfType<WordTimeRow>().Any()&&tags.Contains("逐字")&&
-                    tags.Any(tag=>tag.Contains("译文"))&&tags.Contains("已锁定"),
+                    InspectionTree(_detailTags).Any(node=>AutomationProperties.GetName(node)=="有译文")&&tags.Contains("已锁定"),
                     new{timelineHeight=_timeline.ActualHeight,wordHeight=_wordInspector.ActualHeight,tags});
                 var timing=_timingTools;
                 var stepper=timing?.Children.OfType<Border>()
@@ -444,8 +526,7 @@ internal sealed partial class LyricLibraryWindow
                 var more=FindInspectionButton(_actions,"更多歌词操作");
                 double CenterY(FrameworkElement? item)=>item==null?double.NaN:
                     item.TransformToVisual(_actions).TransformPoint(new(0,item.ActualHeight*.5)).Y;
-                var rowCenters=new[]{CenterY(choose),CenterY(edit),CenterY(more),CenterY(_timeSlot),
-                    CenterY(_wordInspectorToggle)};
+                var rowCenters=new[]{CenterY(choose),CenterY(edit),CenterY(more),CenterY(_timeSlot)};
                 Record("时移减号、当前值与加号组成一组，与其它歌词工具同排",
                     timing is {Visibility:Visibility.Visible,ActualWidth:>0}&&ReferenceEquals(_timeSlot.Content,timing)&&
                     _actions.Children.Contains(_timeSlot)&&toggleOrder&&rowCenters.All(double.IsFinite)&&
@@ -453,6 +534,12 @@ internal sealed partial class LyricLibraryWindow
                     FindInspectionButton(_actions,"归零")==null,new{timingWidth=timing?.ActualWidth,toggleOrder,rowCenters});
 
                 var rowTarget=-1;
+                var lyricMenu=LyricContextMenu(0);
+                var lyricActions=lyricMenu.Items.OfType<MenuFlyoutItem>().Select(command=>command.Text).ToArray();
+                Record("歌词右键菜单围绕编辑和播放，不重复歌曲管理菜单",
+                    lyricActions.Contains("编辑这句歌词")&&lyricActions.Contains("跳到这句")&&
+                    lyricActions.Contains("复制原文")&&lyricActions.Contains("复制译文")&&
+                    !lyricActions.Contains("删除此曲信息")&&_timeline.ContextFlyout==null,lyricActions);
                 var blankTarget=TimelineTarget(_timeline);
                 TextBlock? clickedText=null;
                 var realized=await WaitForInspection(()=>
@@ -494,13 +581,14 @@ internal sealed partial class LyricLibraryWindow
                         new{expanded,expandedSidebarBottom,expandedReadBottom,wordBottom});
                     if(_showWordInspector&&_wordInspectorToggle.Visibility==Visibility.Visible)
                         InvokeInspectionButton(_wordInspectorToggle);
-                    var collapsed=await WaitForInspection(()=>_wordPanel.Visibility==Visibility.Collapsed);
+                    var collapsed=await WaitForInspection(()=>_wordPanel.Visibility==Visibility.Visible&&
+                        _wordInspector.Visibility==Visibility.Collapsed&&_wordInspectorToggle.Visibility==Visibility.Visible);
                     await Task.Delay(85);
                     var closedSidebarBottom=Edge(_sidebarSurface,_layout,true);
                     var closedReadBottom=Edge(_readingCard,_layout,true);
                     var sidebarTop=Edge(_sidebarSurface,_layout);
                     var detailTop=Edge(_detailHeading,_layout);
-                    Record("收起逐字时间时左右两栏的上边和底边对齐",
+                    Record("收起逐字时间仅留下标题，左右两栏上边和底边仍对齐",
                         collapsed&&Math.Abs(closedSidebarBottom-closedReadBottom)<=1.25&&Math.Abs(sidebarTop-detailTop)<=1.25,
                         new{collapsed,closedSidebarBottom,closedReadBottom,sidebarTop,detailTop});
 
@@ -634,7 +722,7 @@ internal sealed partial class LyricLibraryWindow
                     var moreRight=X(more)+(more?.ActualWidth??0);
                     var followLeft=X(_follow);
                     var followRight=followLeft+_follow.ActualWidth;
-                    var centers=new[]{Center(choose),Center(edit),Center(_timeSlot),Center(more),Center(_wordInspectorToggle),Center(_follow)};
+                    var centers=new[]{Center(choose),Center(edit),Center(_timeSlot),Center(more),Center(_follow)};
                     var original=_followEnabled;
                     string? FollowGlyph()=>InspectionTree(_follow).OfType<FontIcon>().FirstOrDefault()?.Glyph;
                     bool CorrectGlyph(bool active)=>FollowGlyph()==(active?"\uE73A":"\uE739");
@@ -751,21 +839,39 @@ internal sealed partial class LyricLibraryWindow
                 _search.Text="";
             });
 
+            Control? InlineControl(int index,string name)
+            {
+                if(_draftLines==null||index<0||index>=_inlineRows.Count)return null;
+                return _draftLines.ContainerFromItem(_inlineRows[index]) is ListViewItem {ContentTemplateRoot:FrameworkElement row}
+                    ?row.FindName(name) as Control:null;
+            }
+            async Task<TextBox> InlineInput(int index,string name)
+            {
+                TextBox? input=null;
+                FocusEditorLine(index,name);
+                if(!await WaitForInspection(()=>(input=InlineControl(index,name) as TextBox) is {ActualWidth:>0})||input==null)
+                    throw new InvalidOperationException($"第 {index+1} 行的 {name} 编辑框没有出现。");
+                return input;
+            }
+
             await Step("纯文本编辑与曲库持久化",async()=>
             {
                 await RefreshEntries(plain.Key);
                 await BeginEditor(_entry!);
                 if(_editor==null)
                 {
-                    Record("缺词曲目打开纯文本草稿",false);
+                    Record("缺词曲目打开页内草稿",false);
                     return;
                 }
-                _editor.Text="Under the moon\nThere's a familiar tune";
+                (await InlineInput(0,"Original")).Text="Under the moon";
+                await AddEditorLine();
+                (await InlineInput(1,"Original")).Text="There's a familiar tune";
                 await SaveEditor();
                 var installed=Service.Library.Find(plain.Key);
                 var reopened=new LyricLibraryStore(Path.Combine(Preferences.DataPath,"lyric-library")).Find(plain.Key);
                 Record("无时间戳歌词可保存、重开且保持两行",_editor==null&&installed?.Lines is {Length:2} lines&&
-                    lines.All(line=>!double.IsFinite(line.Seconds))&&reopened?.Lines?.Length==2,
+                    lines.All(line=>!double.IsFinite(line.Seconds))&&reopened?.Lines?.Length==2&&
+                    lines[0].Text=="Under the moon"&&lines[1].Text=="There's a familiar tune",
                     new{lines=installed?.Lines?.Length,feedback=_feedback.Text});
             });
 
@@ -778,53 +884,54 @@ internal sealed partial class LyricLibraryWindow
                     return;
                 }
                 await BeginEditor(_entry!);
-                var sourceHidden=_editor?.Visibility==Visibility.Collapsed;
-                var edit=EditLine();
-                ContentDialog? dialog=null;
                 try
                 {
-                    await WaitForInspection(()=> (dialog=InspectionPopup()) is {ActualWidth:>0});
-                    if(dialog==null)
-                    {
-                        Record("逐字稿从可读的逐行编辑器打开",false,_feedback.Text);
-                        return;
-                    }
-                    var content=(FrameworkElement)dialog.Content;
-                    var selection=InspectionTree(content).OfType<ComboBox>().Single();
-                    if(selection.Items.Count!=timed.Length+1)
-                    {
-                        Record("逐行编辑列出原曲的全部歌词行",false,new{expected=timed.Length+1,actual=selection.Items.Count,
-                            key=_editorEntry?.Key});
-                        return;
-                    }
-                    var fields=InspectionTree(content).OfType<TextBox>().ToArray();
-                    var translation=fields.Single(field=>field.Header as string=="译文");
-                    var original=fields.Single(field=>field.Header as string=="原文");
-                    var enter1=selection.SelectedIndex=0;
-                    var protectedWords=original.IsReadOnly;
-                    translation.Text="验收译文第一行";
-                    selection.SelectedIndex=1;
-                    translation.Text="验收译文第二行";
-                    selection.SelectedIndex=enter1;
-                    Record("默认显示逐行编辑，逐字原文受保护且切行保留草稿",
-                        sourceHidden&&protectedWords&&translation.Text=="验收译文第一行",
-                        new{sourceHidden,protectedWords,savedDraft=translation.Text});
-                    var apply=FindInspectionButton(dialog,"应用到草稿")
-                        ??throw new InvalidOperationException("The dialog primary action is not visible.");
-                    InvokeInspectionButton(apply);
-                    await edit.WaitAsync(TimeSpan.FromSeconds(4));
+                    var sourceHidden=_editor?.Visibility==Visibility.Collapsed;
+                    var original=await InlineInput(0,"Original");
+                    var originalText=original.Text;
+                    var editable=!original.IsReadOnly;
+                    original.Text=originalText+" 验收原文";
+                    await SaveEditor();
+                    var invalidStayed=_editor!=null&&IsDirty&&_editorError is {IsOpen:true}&&
+                        _editorError.Message.Contains("原文与逐字片段不同")&&_inlineRows[0].DetailsExpanded&&
+                        Service.Library.Find(music.Key)?.Lines?[0].Words?.SequenceEqual(timed[0].Words!)==true;
+                    Record("逐字歌词原文可直接输入，不一致时留在页内指出逐字片段并保护原记录",
+                        editable&&invalidStayed,new{editable,invalidStayed});
+                    (await InlineInput(0,"Original")).Text=originalText;
+                    (await InlineInput(0,"Translation")).Text="验收译文第一行";
+                    (await InlineInput(1,"Translation")).Text="验收译文第二行";
+                    var remembered=(await InlineInput(0,"Translation")).Text;
+                    Record("逐字稿通过页内编辑打开，切换焦点保留草稿",
+                        sourceHidden&&remembered=="验收译文第一行"&&IsDirty&&InspectionPopup()==null,
+                        new{sourceHidden,remembered});
                     await SaveEditor();
                     var saved=Service.Library.Find(music.Key);
                     Record("两行译文同时保存并保留逐字时间",saved?.Lines?[0].Translation=="验收译文第一行"&&
-                        saved.Lines[1].Translation=="验收译文第二行"&&saved.HasWords,
+                        saved.Lines[1].Translation=="验收译文第二行"&&saved.HasWords&&
+                        saved.Lines[0].Words!.SequenceEqual(timed[0].Words!),
                         new{editorClosed=_editor==null,feedback=_feedback.Text});
                 }
-                finally
+                finally{if(_editor!=null){EndEditor();RenderDetail();}}
+            });
+
+            await Step("清空逐字片段后直接修改原文",async()=>
+            {
+                var target=Service.Observe(Sample("inline-clear-words","Clear word timing"));
+                target=Service.Library.Replace(target,target with{Source="逐字歌词 · 验收",Lines=[timed[0]]});
+                await RefreshEntries(target.Key,force:true);
+                await BeginEditor(_entry!);
+                try
                 {
-                    if(!edit.IsCompleted)(dialog??InspectionPopup())?.Hide();
-                    await edit.WaitAsync(TimeSpan.FromSeconds(5));
-                    if(_editor!=null){EndEditor();RenderDetail();}
+                    _inlineRows[0].Words="";
+                    (await InlineInput(0,"Original")).Text="A revised line";
+                    await SaveEditor();
+                    var updated=Service.Library.Find(target.Key);
+                    Record("明确清空片段后成功保存逐行歌词，时间与译文仍保留",
+                        _editor==null&&updated is {HasWords:false,Lines:[var line]}&&
+                        line.Text=="A revised line"&&line.Seconds==timed[0].Seconds&&line.Translation==timed[0].Translation);
                 }
+                finally{if(_editor!=null){EndEditor();RenderDetail();}}
+                await RefreshEntries(music.Key,force:true);
             });
 
             await Step("紧凑窗口布局与可逆视图",async()=>
@@ -841,11 +948,13 @@ internal sealed partial class LyricLibraryWindow
                 Owner.Track=music;
                 await Show(anchor,true);
                 Record("原生紧凑宽度正确进入歌词详情",_compact&&_detail.Visibility==Visibility.Visible&&
-                    _sidebarSurface.Visibility==Visibility.Collapsed&&_paneSwitch.Visibility==Visibility.Visible,
+                    _sidebarSurface.Visibility==Visibility.Collapsed&&_paneSwitch.Visibility==Visibility.Visible&&
+                    Equals(_paneSwitch.Content,"歌曲列表"),
                     new{width=_root.ActualWidth,compact=_compact});
                 ShowCompactPane(false);
                 Record("从紧凑歌词详情可返回歌曲列表",_compact&&_sidebarSurface.Visibility==Visibility.Visible&&
-                    _detail.Visibility==Visibility.Collapsed,new{button=_paneSwitch.Content?.ToString()});
+                    _detail.Visibility==Visibility.Collapsed&&Equals(_paneSwitch.Content,"歌词详情"),
+                    new{button=_paneSwitch.Content?.ToString()});
                 try
                 {
                     var size=new SizeInt32((int)Math.Round(MinimumWidth*scale),
@@ -871,8 +980,21 @@ internal sealed partial class LyricLibraryWindow
                         titleEnd<=currentX+1.25&&currentEnd<=toggleX+1.25&&toggleEnd<=captionStart+1.25&&
                         !_titleHeader.Children.Contains(_follow),
                         new{minimum,width=_titleHeader.ActualWidth,titleEnd,currentX,currentEnd,toggleX,toggleEnd,captionStart});
+                    var dragArea=toggleX-currentEnd-_titleHeader.ColumnSpacing*2;
+                    var narrowTip=ToolTipService.GetToolTip(_locate)?.ToString()??"";
+                    Record("最窄窗只缩短左置播放胶囊，保留状态图标与歌名并留下拖拽空白",
+                        _narrowTitle&&_now.Text==music.Title&&_locate.MaxWidth<=112&&dragArea>=38&&
+                        narrowTip.Contains(music.Title)&&narrowTip.Contains(music.Playing?"正在播放":"已暂停")&&
+                        (_meter.Visibility==Visibility.Visible||_pausedIcon.Visibility==Visibility.Visible),
+                        new{dragArea,title=_now.Text,_locate.MaxWidth,narrowTip});
                 }
-                finally{AppWindow.Resize(wide);await WaitForInspection(()=>!_compact);}
+                finally
+                {
+                    AppWindow.Resize(wide);await WaitForInspection(()=>!_compact&&!_narrowTitle);
+                    UpdatePlayback();
+                    Record("返回宽窗后播放胶囊恢复原状态文案与宽度",
+                        !_narrowTitle&&_locate.MaxWidth==210&&_now.Text.Contains("已暂停")&&_now.Text.Contains(music.Title));
+                }
             });
 
             await Step("离线偏移提示和归零",async()=>
@@ -886,7 +1008,8 @@ internal sealed partial class LyricLibraryWindow
                 var icon=_offsetResetIcon;
                 _offsetHovered=false;
                 UpdateOffsetResetVisual();
-                var explainsOffline=offset!=null&&AutomationProperties.GetHelpText(offset)=="此曲未播放";
+                var explainsOffline=offset!=null&&AutomationProperties.GetHelpText(offset).Contains("此曲未播放")&&
+                    AutomationProperties.GetHelpText(offset).Contains("归零");
                 var readoutVisible=_offsetReadout is {Visibility:Visibility.Visible,Opacity:>.5};
                 var iconAtRest=icon is {Visibility:Visibility.Visible,Opacity:>.5};
                 var available=offset is {IsEnabled:true,IsTabStop:true}&&explainsOffline&&readoutVisible&&!iconAtRest;
@@ -1027,59 +1150,61 @@ internal sealed partial class LyricLibraryWindow
                 await RefreshEntries(edited.Key);
                 if(_entry?.Key!=edited.Key)throw new InvalidOperationException("The LRC song could not be selected.");
                 await BeginEditor(_entry);
-                var visual=await WaitForInspection(()=>_editor?.Visibility==Visibility.Collapsed&&
-                    _draftLines is {Visibility:Visibility.Visible,ActualHeight:>0}&&_draftLines.Items.Count==2);
-                Record("普通 LRC 默认看到歌词行而非源码",visual&&FindInspectionButton(_actions,"LRC 源码")!=null,
-                    new{visual,lineCount=_draftLines?.Items.Count});
-                var focusedBefore=InspectionFocusIsInside(_editorPane);
-                var edit=EditLine();
-                ContentDialog? modal=null;
                 try
                 {
-                    if(!await WaitForInspection(()=>(modal=InspectionPopup()) is {ActualWidth:>0})||modal==null)
-                        throw new InvalidOperationException("The LRC line edit dialog did not open.");
-                    var picker=InspectionTree(modal).OfType<ComboBox>().Single();
-                    var remove=InspectionTree(modal).OfType<CheckBox>().Single(box=>Equals(box.Content,"删除这一行"));
-                    var apply=FindInspectionButton(modal,modal.PrimaryButtonText)
-                        ??throw new InvalidOperationException("The apply button was not visible.");
-                    Record("逐行弹窗默认强调应用按钮",modal.DefaultButton==ContentDialogButton.Primary&&
-                        modal.PrimaryButtonText=="应用到草稿"&&modal.CloseButtonText=="取消",modal.DefaultButton.ToString());
-                    for(var index=0;index<edited.Lines!.Length;index++)
+                    var visual=await WaitForInspection(()=>_editor?.Visibility==Visibility.Collapsed&&
+                        _draftLines is {Visibility:Visibility.Visible,ActualHeight:>0}&&_draftLines.Items.Count==2);
+                    Record("普通 LRC 默认看到可直接输入的歌词行",
+                        visual&&FindInspectionButton(_actions,"LRC 源码")!=null&&!(await InlineInput(0,"Original")).IsReadOnly,
+                        new{visual,lineCount=_draftLines?.Items.Count});
+                    var pristine=!IsDirty;
+                    await ToggleEditorSource();
+                    await ToggleEditorSource();
+                    Record("未改歌词时往返源码不制造未保存草稿",pristine&&!IsDirty&&!_editorSourceVisible&&
+                        (await InlineInput(0,"Original")).Text=="Keep the first line");
+
+                    await ToggleEditorSource();
+                    var originalSource=_editor!.Text;
+                    _editor.Text=originalSource.Replace("Keep the first line","Temporary edit",StringComparison.Ordinal);
+                    await ToggleEditorSource();
+                    await ToggleEditorSource();
+                    _editor.Text=originalSource;
+                    await ToggleEditorSource();
+                    Record("源码改写后恢复原文再返回逐行，不残留假脏态",!IsDirty&&!_editorSourceVisible&&
+                        (await InlineInput(0,"Original")).Text=="Keep the first line");
+
+                    var timing=await InlineInput(0,"Timestamp");
+                    timing.Text="not a time";
+                    await SaveEditor();
+                    Record("无效时间给出行号并保留原稿",_editorError is {IsOpen:true}&&_editorError.Message.Contains("第 1 行")&&
+                        Service.Library.Find(edited.Key)?.Lines?[0].Seconds==6);
+                    timing.Text="6";
+                    for(var index=0;index<2;index++)
                     {
-                        picker.SelectedIndex=index;
+                        FocusEditorLine(index);
+                        if(InlineControl(index,"Remove") is not Microsoft.UI.Xaml.Controls.Primitives.ToggleButton remove)
+                            throw new InvalidOperationException("没有找到删除行按钮。");
                         remove.IsChecked=true;
                     }
-                    InvokeInspectionButton(apply);
-                    var vetoed=await WaitForInspection(()=>!edit.IsCompleted&&InspectionPopup()==modal&&
-                        InspectionTree(modal).OfType<InfoBar>().Any(bar=>bar.IsOpen&&bar.ActualHeight>0&&
-                            bar.Message.Contains("请保留一行歌词")));
+                    await SaveEditor();
                     Record("逐行编辑禁止移除全部歌词并给出可见提示",
-                        vetoed&&Service.Library.Find(edited.Key)?.Lines?.Length==2,
-                        new{vetoed,selected=picker.SelectedIndex,storedLines=Service.Library.Find(edited.Key)?.Lines?.Length});
-                    if(!vetoed)return;
-                    // Keep the displayed row and confirm that focus moves back into the draft area.
-                    remove.IsChecked=false;
-                    InvokeInspectionButton(apply);
-                    await edit.WaitAsync(TimeSpan.FromSeconds(5));
+                        _editorError is {IsOpen:true}&&_editorError.Message.Contains("请保留一行歌词")&&
+                        Service.Library.Find(edited.Key)?.Lines?.Length==2);
+                    if(InlineControl(1,"Remove") is Microsoft.UI.Xaml.Controls.Primitives.ToggleButton restore)
+                        restore.IsChecked=false;
+                    FocusEditorLine(1);
                     var focused=await WaitForInspection(()=>InspectionFocusIsInside(_editorPane));
                     var shortcut=_root.KeyboardAccelerators.Any(accelerator=>
                         accelerator.Key==Windows.System.VirtualKey.S&&
                         accelerator.Modifiers==Windows.System.VirtualKeyModifiers.Control&&
                         ReferenceEquals(accelerator.ScopeOwner,_root));
-                    Record("应用草稿后焦点回到可用 Ctrl+S 的编辑区",focused&&shortcut&&
-                        _draftLines?.Items.Count==1&&_editor?.Visibility==Visibility.Collapsed,
-                        new{focused,focusedBefore,shortcut,draftLines=_draftLines?.Items.Count,
-                            focusedControl=(_root.XamlRoot is {} root?FocusManager.GetFocusedElement(root):null)?.GetType().Name,
-                            editorFocus=_draftLines?.FocusState.ToString(),foreground=_foreground});
+                    Record("焦点留在页内编辑区，保留 Ctrl+S",focused&&shortcut&&_editor?.Visibility==Visibility.Collapsed,
+                        new{focused,shortcut,foreground=_foreground});
                     await SaveEditor();
-                    Record("保留的 LRC 歌词成功写回原曲",Service.Library.Find(edited.Key)?.Lines?.Length==1&&_editor==null);
+                    Record("保留的 LRC 歌词成功写回原曲",Service.Library.Find(edited.Key)?.Lines is [{Text:"Keep the second line"}]&&
+                        _editor==null);
                 }
-                finally
-                {
-                    if(!edit.IsCompleted)(modal??InspectionPopup())?.Hide();
-                    await edit.WaitAsync(TimeSpan.FromSeconds(5));
-                    if(_editor!=null){EndEditor();RenderDetail();}
-                }
+                finally{if(_editor!=null){EndEditor();RenderDetail();}}
             });
 
             await Step("旧版缺词重复项与原曲",async()=>
@@ -1295,26 +1420,40 @@ internal sealed partial class LyricLibraryWindow
                 Record("歌曲信息卡只显示四个复制操作",heroMenu.Items.OfType<MenuFlyoutItem>()
                     .Select(item=>item.Text).SequenceEqual(copies));
                 heroMenu.Hide();
-                var targetRow=_songRows.Single(row=>row.Key==other.Key);
-                _songs.ScrollIntoView(targetRow);
-                ListViewItem? container=null;
-                await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem)?.ContextFlyout is MenuFlyout);
-                if(container?.ContextFlyout is not MenuFlyout rowMenu)throw new InvalidOperationException("没有找到歌曲行菜单");
-                async Task<MenuFlyoutItem> OpenRemove()
+                MenuFlyout? rowMenu=null;
+                bool IsMenuItemReady(MenuFlyoutItem item)=>item.IsLoaded&&item.IsEnabled&&item.ActualHeight>0&&
+                    _root.XamlRoot is {} root&&VisualTreeHelper.GetOpenPopupsForXamlRoot(root)
+                        .Any(popup=>popup.IsOpen&&InspectionTree(popup.Child).Any(node=>ReferenceEquals(node,item)));
+                async Task<MenuFlyoutItem> OpenRowCommand(string key,string label)
                 {
-                    rowMenu.ShowAt(container);
-                    if(!await WaitForInspection(()=>rowMenu.Items.OfType<MenuFlyoutItem>().LastOrDefault()?.IsLoaded==true))
-                        throw new InvalidOperationException("歌曲行菜单未打开");
-                    return rowMenu.Items.OfType<MenuFlyoutItem>().Single(item=>item.Text=="删除此曲信息");
+                    if(!await WaitForInspection(()=>!OperationInProgress&&!_selecting&&!_locating&&!_refreshing&&
+                        !_multiple&&_editor==null&&!heroMenu.Items.OfType<MenuFlyoutItem>().Any(IsMenuItemReady)))
+                        throw new InvalidOperationException($"曲库仍忙，无法检查歌曲行菜单：忙碌={OperationInProgress}，"+
+                            $"选择={_selecting}，定位={_locating}，刷新={_refreshing}，多选={_multiple}，编辑={_editor!=null}。");
+                    var targetRow=_songRows.Single(row=>row.Key==key);
+                    _songs.ScrollIntoView(targetRow);
+                    ListViewItem? container=null;
+                    if(!await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem) is
+                        {IsLoaded:true,IsEnabled:true,ContextFlyout:MenuFlyout}&&ReferenceEquals(container.Content,targetRow))||
+                        container?.ContextFlyout is not MenuFlyout menu)
+                        throw new InvalidOperationException("没有找到当前歌曲行的菜单。");
+                    rowMenu=menu;
+                    menu.ShowAt(container);
+                    MenuFlyoutItem? command=null;
+                    if(!await WaitForInspection(()=>(command=menu.Items.OfType<MenuFlyoutItem>()
+                        .SingleOrDefault(item=>item.Text==label)) is {} item&&IsMenuItemReady(item)&&
+                        FrameworkElementAutomationPeer.CreatePeerForElement(item)?.IsEnabled()==true)||command==null)
+                        throw new InvalidOperationException($"歌曲行菜单的《{label}》未就绪。可用={command?.IsEnabled}，已加载={command?.IsLoaded}。");
+                    return command;
                 }
                 async Task<bool> DeleteFromRow(MenuFlyoutItem remove,LyricLibraryEntry target,bool accept)
                 {
-                    if(FrameworkElementAutomationPeer.CreatePeerForElement(remove)?.GetPattern(PatternInterface.Invoke)
-                        is not IInvokeProvider invoke)return false;
-                    invoke.Invoke();
                     ContentDialog? dialog=null;
                     try
                     {
+                        if(FrameworkElementAutomationPeer.CreatePeerForElement(remove)?.GetPattern(PatternInterface.Invoke)
+                            is not IInvokeProvider invoke)return false;
+                        invoke.Invoke();
                         if(!await WaitForInspection(()=>(dialog=InspectionPopup()) is {ActualWidth:>0})||dialog==null)return false;
                         var namesTarget=dialog.Content is TextBlock message&&message.Text.Contains(target.Title)&&
                             !message.Text.Contains(music.Title)&&dialog.DefaultButton==ContentDialogButton.Close;
@@ -1327,50 +1466,49 @@ internal sealed partial class LyricLibraryWindow
                     finally
                     {
                         dialog?.Hide();
-                        rowMenu.Hide();
-                        await WaitForInspection(()=>!remove.IsLoaded&&InspectionPopup()==null);
+                        rowMenu?.Hide();
+                        await WaitForInspection(()=>!IsMenuItemReady(remove)&&InspectionPopup()==null&&!OperationInProgress);
                     }
                 }
-                var command=await OpenRemove();
-                var labels=rowMenu.Items.Select(item=>item is MenuFlyoutItem cmd?cmd.Text:"—").ToArray();
-                Record("列表右键含四种复制、分隔、纯音乐与红色删除，缺专辑时禁用复制专辑",
-                    labels.SequenceEqual(copies.Concat(new[]{"—","标记为纯音乐","删除此曲信息"}))&&
-                    rowMenu.Items[2] is MenuFlyoutItem {IsEnabled:false}&&
-                    command.Foreground is SolidColorBrush critical&&critical.Color.R>critical.Color.G,
-                    labels);
-                var cancelled=await DeleteFromRow(command,other,false);
-                Record("右键非当前歌曲取消删除后两首曲目都保留",cancelled&&_entry?.Key==music.Key&&
-                    Service.Library.Find(other.Key)?.Deleted==false&&Service.Library.Find(music.Key)?.Deleted==false);
-                await OpenRemove();
-                var mark=rowMenu.Items.OfType<MenuFlyoutItem>().Single(item=>item.Text=="标记为纯音乐");
-                var playbackKey=Owner.Track?.Key;
-                if(FrameworkElementAutomationPeer.CreatePeerForElement(mark)?.GetPattern(PatternInterface.Invoke)
-                    is not IInvokeProvider markAction)throw new InvalidOperationException("纯音乐菜单无法调用");
-                markAction.Invoke();
-                await WaitForInspection(()=>!OperationInProgress&&Service.Library.Find(other.Key)?.Instrumental==true);
-                Record("右键标记另一首为纯音乐时保留歌曲详情和播放器，底栏提示带歌名",
-                    _entry?.Key==music.Key&&(_songs.SelectedItem as SongRow)?.Key==music.Key&&Owner.Track?.Key==playbackKey&&
-                    Service.Library.Find(other.Key)?.Instrumental==true&&_feedback.Text==$"《{other.Title}》已标记为纯音乐");
-                rowMenu.Hide();
-                await WaitForInspection(()=>!mark.IsLoaded);
-                targetRow=_songRows.Single(row=>row.Key==other.Key);
-                _songs.ScrollIntoView(targetRow);
-                await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem)?.ContextFlyout is MenuFlyout);
-                rowMenu=(MenuFlyout)container!.ContextFlyout!;
-                var accepted=await DeleteFromRow(await OpenRemove(),other,true);
-                Record("二次确认只删除右键的曲目，保留原详情并显示被删除的歌名",accepted&&
-                    Service.Library.Find(other.Key)?.Deleted==true&&Service.Library.Find(music.Key)?.Deleted==false&&
-                    _entry?.Key==music.Key&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{other.Title}》的歌词记录");
-                var selected=Service.Observe(Sample("library-menu-selected","Selected menu test"));
-                await RefreshEntries(selected.Key,force:true);
-                targetRow=_songRows.Single(row=>row.Key==selected.Key);
-                _songs.ScrollIntoView(targetRow);
-                await WaitForInspection(()=>(container=_songs.ContainerFromItem(targetRow) as ListViewItem)?.ContextFlyout is MenuFlyout);
-                rowMenu=(MenuFlyout)container!.ContextFlyout!;
-                var selectedRemove=await OpenRemove();
-                var acceptedSelected=await DeleteFromRow(selectedRemove,selected,true);
-                Record("右键删除当前曲后保留它的已删除详情",acceptedSelected&&_entry is {Deleted:true} deleted&&deleted.Key==selected.Key&&
-                    _songs.SelectedIndex==-1&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{selected.Title}》的歌词记录");
+                try
+                {
+                    const string removeLabel="删除此曲信息";
+                    var command=await OpenRowCommand(other.Key,removeLabel);
+                    var labels=rowMenu!.Items.Select(item=>item is MenuFlyoutItem cmd?cmd.Text:"—").ToArray();
+                    Record("列表右键含四种复制、分隔、纯音乐与红色删除，缺专辑时禁用复制专辑",
+                        labels.SequenceEqual(copies.Concat(new[]{"—","标记为纯音乐",removeLabel}))&&
+                        rowMenu.Items[2] is MenuFlyoutItem {IsEnabled:false}&&
+                        command.Foreground is SolidColorBrush critical&&critical.Color.R>critical.Color.G,
+                        labels);
+                    var cancelled=await DeleteFromRow(command,other,false);
+                    Record("右键非当前歌曲取消删除后两首曲目都保留",cancelled&&_entry?.Key==music.Key&&
+                        Service.Library.Find(other.Key)?.Deleted==false&&Service.Library.Find(music.Key)?.Deleted==false);
+                    var mark=await OpenRowCommand(other.Key,"标记为纯音乐");
+                    var playbackKey=Owner.Track?.Key;
+                    if(FrameworkElementAutomationPeer.CreatePeerForElement(mark)?.GetPattern(PatternInterface.Invoke)
+                        is not IInvokeProvider markAction)throw new InvalidOperationException("纯音乐菜单无法调用");
+                    markAction.Invoke();
+                    await WaitForInspection(()=>!OperationInProgress&&Service.Library.Find(other.Key)?.Instrumental==true);
+                    Record("右键标记另一首为纯音乐时保留歌曲详情和播放器，底栏提示带歌名",
+                        _entry?.Key==music.Key&&(_songs.SelectedItem as SongRow)?.Key==music.Key&&Owner.Track?.Key==playbackKey&&
+                        Service.Library.Find(other.Key)?.Instrumental==true&&_feedback.Text==$"《{other.Title}》已标记为纯音乐");
+                    rowMenu?.Hide();
+                    await WaitForInspection(()=>!IsMenuItemReady(mark));
+                    var accepted=await DeleteFromRow(await OpenRowCommand(other.Key,removeLabel),other,true);
+                    Record("二次确认只删除右键的曲目，保留原详情并显示被删除的歌名",accepted&&
+                        Service.Library.Find(other.Key)?.Deleted==true&&Service.Library.Find(music.Key)?.Deleted==false&&
+                        _entry?.Key==music.Key&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{other.Title}》的歌词记录");
+                    var selected=Service.Observe(Sample("library-menu-selected","Selected menu test"));
+                    await RefreshEntries(selected.Key,force:true);
+                    var acceptedSelected=await DeleteFromRow(await OpenRowCommand(selected.Key,removeLabel),selected,true);
+                    Record("右键删除当前曲后保留它的已删除详情",acceptedSelected&&_entry is {Deleted:true} deleted&&deleted.Key==selected.Key&&
+                        _songs.SelectedIndex==-1&&Owner.Track?.Key==playbackKey&&_feedback.Text==$"已删除《{selected.Title}》的歌词记录");
+                }
+                finally
+                {
+                    rowMenu?.Hide();heroMenu.Hide();InspectionPopup()?.Hide();
+                    await WaitForInspection(()=>InspectionPopup()==null&&!OperationInProgress);
+                }
             });
 
             await Step("空歌词草稿识别 LRC 与 TTML",async()=>
@@ -1378,40 +1516,48 @@ internal sealed partial class LyricLibraryWindow
                 var entryToEdit=Service.Observe(Sample("library-inspection-paste-format","Pasted lyrics"));
                 ResetFilters(apply:false);
                 await RefreshEntries(entryToEdit.Key,force:true);
+                if(!await WaitForInspection(()=>_entry?.Key==entryToEdit.Key&&!OperationInProgress&&!_selecting&&!_locating&&!_multiple))
+                    throw new InvalidOperationException("没有选中测试草稿对应的歌曲。");
                 await BeginEditor(_entry!);
                 if(_editor is not {} editor)throw new InvalidOperationException("没有打开空草稿");
                 try
                 {
+                    await ToggleEditorSource();
                     editor.Text="[00:02.10]Pasted from LRC";
-                    var lrc=await WaitForInspection(()=>FindInspectionButton(_actions,"返回逐行视图")!=null);
-                    Record("空草稿粘贴 LRC 后启用等宽、逐行视图和时间戳操作",lrc&&
+                    var lrc=await WaitForInspection(()=>_editorSourceTimed&&!_editorTtml&&
+                        FindInspectionButton(_actions,"返回逐行视图")!=null&&
                         editor.FontFamily.Source.Contains("Cascadia Mono")&&FindInspectionButton(_actions,"插入播放时间")!=null);
+                    Record("空草稿粘贴 LRC 后启用等宽和时间戳操作",lrc,
+                        new{_editorSourceTimed,_editorTtml,font=editor.FontFamily.Source});
                     editor.Text="<tt><body><div><p begin=\"1s\" end=\"3s\">Pasted from TTML</p></div></body></tt>";
                     var ttml=await WaitForInspection(()=>_editorTtml&&FindInspectionButton(_actions,"插入播放时间")==null);
                     var serialized=editor.Text;
                     await CaptureTime();
                     await ToggleEditorSource();
-                    var parsed=_draftLines?.Items.OfType<LineRow>().FirstOrDefault();
-                    Record("空草稿粘贴 TTML 后保护 XML，并可打开逐行视图",ttml&&editor.Text==serialized&&
-                        !_editorSourceVisible&&parsed?.Text=="Pasted from TTML",new{ttml,_editorSourceVisible});
+                    var parsed=await InlineInput(0,"Original");
+                    Record("空草稿粘贴 TTML 后保护 XML，并可回到同页的编辑行",ttml&&editor.Text==serialized&&
+                        !_editorSourceVisible&&parsed.Text=="Pasted from TTML"&&IsDirty,new{ttml,_editorSourceVisible});
                     await ToggleEditorSource();
                     editor.Text="<tt><body>";
-                    await EditLine();
+                    await ToggleEditorSource();
                     Record("无效 TTML 给出可关闭的草稿错误",_editorError is {IsOpen:true,IsClosable:true}&&
-                        editor.Text=="<tt><body>");
+                        _editorSourceVisible&&editor.Text=="<tt><body>");
                 }
                 finally{EndEditor();RenderDetail();}
             });
 
             await Step("已删除记录支持批量恢复",async()=>
             {
+                var fixtures=Enumerable.Range(1,3).Select(index=>Service.Clear(Service.Observe(
+                    Sample($"library-batch-restore-{index}",$"Batch restore {index}")))).ToArray();
                 ResetFilters(9,false);
                 await RefreshEntries(force:true);
                 await SetMultiple(true);
-                var targets=_shown.Where(item=>item.Deleted).Take(2).ToArray();
-                if(targets.Length<2)throw new InvalidOperationException("缺少已删除的验收曲目");
                 try
                 {
+                    var targets=fixtures.Take(2).ToArray();
+                    if(targets.Any(target=>_shown.All(item=>item.Key!=target.Key||!item.Deleted)))
+                        throw new InvalidOperationException("缺少已删除的验收曲目");
                     foreach(var target in targets)_checked.Add(target.Key);
                     ApplyFilter();
                     var restore=RestoreChecked();
@@ -1425,6 +1571,7 @@ internal sealed partial class LyricLibraryWindow
                         Record("批量恢复仅恢复已选记录，并从已删除视图移除",
                             targets.All(target=>Service.Library.Find(target.Key) is {Deleted:false,HasLyrics:false})&&
                             targets.All(target=>_shown.All(row=>row.Key!=target.Key)&&!_checked.Contains(target.Key))&&
+                            Service.Library.Find(fixtures[2].Key)?.Deleted==true&&
                             _feedback.Text.Contains("已恢复 2 首"));
                     }
                     finally{dialog?.Hide();await restore.WaitAsync(TimeSpan.FromSeconds(5));}
@@ -1438,6 +1585,7 @@ internal sealed partial class LyricLibraryWindow
             Owner.Prefs.Theme=initialTheme;
             Owner.Track=initialTrack;
             Owner.Prefs.AutoLyrics=initialAutoLyrics;
+            _candidateSearchInspection=previousCandidateSearch;
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
             await File.WriteAllTextAsync(outputPath,JsonSerializer.Serialize(new
             {

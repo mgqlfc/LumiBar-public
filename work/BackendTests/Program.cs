@@ -33,6 +33,15 @@ if(args.Contains("--catalog-source-qa"))
         .All(source=>catalog.Any(item=>item.Source==source&&item.Lines.Any(line=>double.IsFinite(line.Seconds))))?0:1;
 }
 LyricMatchingHandoffTests.Run(Check);
+Qa077MediaTests.Run(Check);
+Qa077WeatherTests.Run(Check);
+results.AddRange(await Qa077LibraryTests.Run());
+await Qa077InfraTests.Run(Check);
+Qa078InfraTests.Run(Check);
+await Qa078AudioTests.Run(Check);
+Qa078WeatherTests.Run(Check);
+results.AddRange(await Qa078LibraryTests.Run());
+Qa079LyricDocumentReviewTests.Run(Check);
 if(args.Contains("--online-lyric-qa"))
 {
     using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(18));
@@ -347,6 +356,7 @@ Check(Preferences.Load().Gap==24,"Interrupted/corrupt settings recover from last
 Check(Directory.GetFiles(folder,"*.tmp").Length==0,"Atomic writes leave no temporary files");
 results.AddRange(RainTests.Run());
 results.AddRange(await ExtensionTests.Run());
+results.AddRange(await LibraryArtworkTests.Run());
 results.AddRange(AudioTests.Run());
 results.AddRange(AppearanceCityTests.Run());
 results.AddRange(PreferenceUpdateTests.Run());

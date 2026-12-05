@@ -31,6 +31,9 @@ internal static class WeatherClock
     internal static DateTime Local(DateTimeOffset time,TimeZoneInfo? zone) =>
         zone==null?time.DateTime:TimeZoneInfo.ConvertTime(time,zone).DateTime;
 
+    internal static string IntervalLabel(RainInterval interval,TimeZoneInfo? zone) =>
+        $"{Local(interval.Start,zone):HH:mm}–{Local(zone==null?interval.End.ToOffset(interval.Start.Offset):interval.End,zone):HH:mm}";
+
     internal static DateTime Today(DateTimeOffset now,TimeZoneInfo? zone) =>
         Local(zone==null?now.ToLocalTime():now,zone).Date;
 

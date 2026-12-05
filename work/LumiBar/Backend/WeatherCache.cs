@@ -17,21 +17,33 @@ internal static class WeatherCache
             var file = current.CacheName(source);
             ReadFile(file, source);
             var previous = legacy.CacheName(source);
-            if (previous != file) ReadFile(previous, source);
+            if (previous != file) ReadFile(previous, source, file);
         }
         return newest;
 
-        void ReadFile(string file, string source)
+        void ReadFile(string file, string source,string? migrateTo=null)
         {
             var forecast = AtomicStore.Read<Forecast>(Path.Combine(directory, file));
             if (forecast?.Source == source && (newest == null || forecast.Updated > newest.Updated))
+            {
                 newest = forecast;
+                if(migrateTo!=null)
+                {
+                    try
+                    {
+                        AtomicStore.Write(Path.Combine(directory,migrateTo),System.Text.Json.JsonSerializer.Serialize(forecast));
+                        File.Delete(Path.Combine(directory,file));
+                    }
+                    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException){}
+                }
+            }
         }
     }
 
     internal static void Prune(string directory, DateTime utcNow)
     {
         var cutoff = utcNow.AddDays(-7);
+        if(!Directory.Exists(directory))return;
         var files = new DirectoryInfo(directory).EnumerateFiles("weather-*.json")
             .Where(file => CacheName.IsMatch(file.Name))
             .OrderByDescending(file => file.LastWriteTimeUtc)
@@ -39,7 +51,9 @@ internal static class WeatherCache
         var kept = 0;
         foreach (var file in files)
         {
-            if (file.LastWriteTimeUtc >= cutoff && kept < 32)
+            var isLegacyCoordinates=!file.Name.StartsWith("weather-",StringComparison.Ordinal)||
+                !Regex.IsMatch(file.Name,@"^weather-[A-Fa-f0-9]{64}-",RegexOptions.CultureInvariant);
+            if (!isLegacyCoordinates && file.LastWriteTimeUtc >= cutoff && kept < 32)
             {
                 kept++;
                 continue;

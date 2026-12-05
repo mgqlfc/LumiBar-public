@@ -34,6 +34,8 @@ internal sealed partial class GlassBackdrop : SystemBackdrop
     private Windows.UI.Composition.CompositionSpriteShape? _shape;
     private Windows.UI.Composition.CompositionSurfaceBrush? _surfaceBrush;
     private TaskCompletionSource<bool>? _pendingFade;
+    private XamlRoot? _xamlRoot;
+    private bool _opaqueFallback;
     private readonly SystemBackdropConfiguration _configuration=new(){IsInputActive=true};
     internal GlassBackdrop(FrameworkElement root,bool capsule=false)
     {
@@ -44,7 +46,10 @@ internal sealed partial class GlassBackdrop : SystemBackdrop
     }
     protected override void OnTargetConnected(ICompositionSupportsSystemBackdrop target,XamlRoot xamlRoot)
     {
-        GlassDiagnostics.Connected(_name);base.OnTargetConnected(target,xamlRoot);if(!DesktopAcrylicController.IsSupported())return;
+        GlassDiagnostics.Connected(_name);base.OnTargetConnected(target,xamlRoot);
+        _xamlRoot=xamlRoot;_xamlRoot.Changed+=RootChanged;
+        _opaqueFallback=!DesktopAcrylicController.IsSupported();
+        if(_opaqueFallback){_root.ActualThemeChanged+=ThemeChanged;Refresh();return;}
         _target=target;_root.SizeChanged+=ResizeMask;_root.Loaded+=Loaded;_brushTarget=new BrushTarget(brush=>{GlassDiagnostics.Source();GlassDiagnostics.Event("source",_name);_source=brush;ApplyMask();});
         _controller=new DesktopAcrylicController{Kind=DesktopAcrylicKind.Thin};_controller.SetSystemBackdropConfiguration(_configuration);_controller.AddSystemBackdropTarget(_brushTarget??target);
         _root.ActualThemeChanged+=ThemeChanged;Update(target,xamlRoot);
@@ -53,14 +58,25 @@ internal sealed partial class GlassBackdrop : SystemBackdrop
     // The acrylic controller owns our configuration. Hidden HWNDs can deliver a
     // late default-config callback after WinUI has detached its target; forwarding
     // that callback to the base implementation throws E_INVALIDARG.
-    protected override void OnDefaultSystemBackdropConfigurationChanged(ICompositionSupportsSystemBackdrop target,XamlRoot root){GlassDiagnostics.Configuration();GlassDiagnostics.Event("config",_name);if(_controller!=null)Update(target,root);}
-    private void Update(ICompositionSupportsSystemBackdrop target,XamlRoot root){var highContrast=new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;if(_configuration.IsHighContrast!=highContrast)_configuration.IsHighContrast=highContrast;Refresh();}
+    protected override void OnDefaultSystemBackdropConfigurationChanged(ICompositionSupportsSystemBackdrop target,XamlRoot root){GlassDiagnostics.Configuration();GlassDiagnostics.Event("config",_name);if(_controller!=null||_opaqueFallback)Update(target,root);}
+    private void RootChanged(XamlRoot sender,XamlRootChangedEventArgs args)=>ApplyMask();
+    private void Update(ICompositionSupportsSystemBackdrop target,XamlRoot root){var highContrast=AccessibilityMode.HighContrast;if(_configuration.IsHighContrast!=highContrast)_configuration.IsHighContrast=highContrast;Refresh();}
     private void Loaded(object sender,RoutedEventArgs args)=>ApplyMask();
     internal void Refresh([System.Runtime.CompilerServices.CallerMemberName]string caller="")
     {
         GlassDiagnostics.Refresh();
         GlassDiagnostics.Event("refresh-caller",caller);
-        if(_controller==null)return;var light=_root.ActualTheme!=ElementTheme.Dark;
+        var light=_root.ActualTheme!=ElementTheme.Dark;
+        var highContrast=AccessibilityMode.HighContrast;
+        if(_configuration.IsHighContrast!=highContrast)_configuration.IsHighContrast=highContrast;
+        if(_opaqueFallback||highContrast)
+        {
+            _materialTheme=null;
+            var ui=new Windows.UI.ViewManagement.UISettings();
+            _densityWash.Background=new SolidColorBrush(highContrast?ui.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background):light?Colors.White:ColorHelper.FromArgb(255,24,27,35));
+            _densityWash.Opacity=1;return;
+        }
+        if(_controller==null)return;
         var theme=light?ElementTheme.Light:ElementTheme.Dark;
         if(_materialTheme!=theme){
             GlassDiagnostics.Theme(_name);
@@ -153,6 +169,7 @@ internal sealed partial class GlassBackdrop : SystemBackdrop
         GlassDiagnostics.Disconnected(_name);
         _pendingFade?.TrySetResult(true);
         _pendingFade=null;
+        if(_xamlRoot!=null)_xamlRoot.Changed-=RootChanged;_xamlRoot=null;
         _root.ActualThemeChanged-=ThemeChanged;
         _root.SizeChanged-=ResizeMask;
         _root.Loaded-=Loaded;

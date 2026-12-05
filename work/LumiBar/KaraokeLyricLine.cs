@@ -21,6 +21,7 @@ internal sealed class KaraokeLyricLine : Grid
     private readonly TextBlock _text;
     private readonly List<(Run Run,bool Chinese)> _runs=[];
     private readonly List<(LyricWord Word,Run[] Runs)> _words=[];
+    private readonly List<(Run[] Runs,double At)> _untimed=[];
     private readonly List<(TextBlock Text,RectangleGeometry Clip)> _overlays=[];
     private readonly SolidColorBrush _pendingInk=new(),_fallbackInk=new();
     private List<SweepSegment>? _segments;
@@ -35,6 +36,7 @@ internal sealed class KaraokeLyricLine : Grid
         if(_usesAccentInk)_text.FontFamily=Typography.Default;
         else _text.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
         Children.Add(_text);
+        var precedingEnd=double.NaN;
         foreach(var word in words)
         {
             var firstRun=_runs.Count;
@@ -59,7 +61,12 @@ internal sealed class KaraokeLyricLine : Grid
             }
             AppendRun();
             if(double.IsFinite(word.Start)&&double.IsFinite(word.End)&&word.End>word.Start&&_runs.Count>firstRun)
+            {
                 _words.Add((word,_runs.Skip(firstRun).Select(item=>item.Run).ToArray()));
+                precedingEnd=word.End;
+            }
+            else if(_runs.Count>firstRun)
+                _untimed.Add((_runs.Skip(firstRun).Select(item=>item.Run).ToArray(),precedingEnd));
         }
         _text.SizeChanged+=(_,_)=>InvalidateGeometry();
         ActualThemeChanged+=(_,_)=>{UpdateInk();if(_position.HasValue)SetPosition(_position);};
@@ -99,6 +106,7 @@ internal sealed class KaraokeLyricLine : Grid
             _completed=0;
             _current=-1;
             _segments=null;
+            foreach(var (runs,_) in _untimed)foreach(var run in runs)run.ClearValue(TextElement.ForegroundProperty);
             _text.ClearValue(TextBlock.ForegroundProperty);
             HideOverlays();
             return;
@@ -141,6 +149,15 @@ internal sealed class KaraokeLyricLine : Grid
         for(var i=completed;i<_completed;i++)SetWordInk(i,null);
         for(var i=_completed;i<completed;i++)SetWordInk(i,_sungInk);
         _completed=completed;
+        foreach(var (runs,at) in _untimed)
+        {
+            var boundary=double.IsFinite(at)?at:_words.Count>0?_words[0].Word.Start:double.PositiveInfinity;
+            foreach(var run in runs)
+            {
+                if(seconds.Value>=boundary)run.Foreground=_sungInk;
+                else run.ClearValue(TextElement.ForegroundProperty);
+            }
+        }
         Sweep(progress);
     }
 

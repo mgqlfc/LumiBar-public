@@ -19,7 +19,7 @@ internal sealed class SystemFontCatalog
     }
     internal async Task<string?> Resolve(string requested,CancellationToken ct=default)
     {
-        if (FontDefaults.IsChinese(requested)) return FontDefaults.Chinese;
+        if(FontDefaults.IsChinese(requested))return FontDefaults.Chinese;
         static InstalledFont? Find(InstalledFont[] fonts,string name)=>fonts.FirstOrDefault(x=>x.Family.Equals(name,StringComparison.OrdinalIgnoreCase)||
             x.DisplayName.Equals(name,StringComparison.OrdinalIgnoreCase)||x.Aliases.Contains(name,StringComparer.OrdinalIgnoreCase));
         var font=Find(await Get(ct:ct),requested.Trim());font??=Find(await Get(true,ct),requested.Trim());return font?.Family;

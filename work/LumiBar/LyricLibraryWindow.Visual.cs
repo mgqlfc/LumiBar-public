@@ -50,6 +50,11 @@ internal sealed partial class LyricLibraryWindow
 
         static void Visit(DependencyObject node)
         {
+            if(node is FrameworkElement {Name:"SongArtwork"} cover&&cover.Tag is not true)
+            {
+                cover.Tag=true;
+                Ui.ClipRounded(cover,7);
+            }
             if(node is TextBlock block&&Equals(block.Tag,"library-tabular"))
             {
                 Ui.Tabular(block);
@@ -61,7 +66,7 @@ internal sealed partial class LyricLibraryWindow
     }
 
     private static DataTemplate SongTemplate()=>_songTemplate??=LoadLibraryTemplate<DataTemplate>(nameof(SongTemplate),"""
-        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+        <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
             <Grid Padding="2,5" ColumnSpacing="8" RowSpacing="2" MinHeight="50" AutomationProperties.Name="{Binding AccessibleName}"
                 ToolTipService.ToolTip="{Binding AccessibleName}">
                 <Grid.ColumnDefinitions>
@@ -73,24 +78,28 @@ internal sealed partial class LyricLibraryWindow
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
-                <Grid Grid.RowSpan="2" Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.Name="{Binding StateName}">
+                <Grid x:Name="SongArtwork" Grid.RowSpan="2" Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.Name="{Binding StateName}">
                     <Border CornerRadius="8" Background="{ThemeResource ControlFillColorSecondaryBrush}"/>
                     <Border CornerRadius="8" Background="{Binding StateFill}"/>
-                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="{Binding Glyph}" FontSize="12"/>
+                    <FontIcon FontFamily="Segoe Fluent Icons" Glyph="{Binding Glyph}" FontSize="12" Visibility="{Binding GlyphVisibility}"/>
+                    <Image Source="{Binding ArtworkSource}" Stretch="UniformToFill"/>
+                    <Border Background="#7A000000" Visibility="{Binding PlaybackVisibility}">
+                        <FontIcon FontFamily="Segoe Fluent Icons" Glyph="{Binding Glyph}" FontSize="13" Foreground="White"/>
+                    </Border>
                 </Grid>
-                <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
-                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                <Grid Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" HorizontalAlignment="Left" VerticalAlignment="Center">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="{Binding Artist}" FontSize="12"
-                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock Grid.Column="1" Text="{Binding TimeLabel}" Visibility="{Binding TimeVisibility}"
-                            FontSize="12" Tag="library-tabular" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                <Grid Grid.Column="1" Grid.ColumnSpan="2" ColumnSpacing="5">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold"
+                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                    <Border Grid.Column="1" Visibility="{Binding TranslationBadgeVisibility}" Background="{Binding TranslationBadgeFill}"
+                        AutomationProperties.Name="有译文" ToolTipService.ToolTip="有译文" CornerRadius="8" Padding="6,3"
+                        HorizontalAlignment="Right" VerticalAlignment="Center">
+                        <TextBlock Text="译文" FontSize="11"/>
+                    </Border>
                 </Grid>
-                <Grid Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MaxWidth="94">
+                <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding Artist}" FontSize="12" VerticalAlignment="Center"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                <Grid Grid.Row="1" Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right" MaxWidth="94">
                     <Border CornerRadius="10" Background="{ThemeResource ControlFillColorSecondaryBrush}"/>
                     <Border CornerRadius="10" Background="{Binding BadgeFill}" Padding="7,3">
                         <TextBlock Text="{Binding Source}" FontSize="11" TextTrimming="CharacterEllipsis"/>
@@ -102,7 +111,8 @@ internal sealed partial class LyricLibraryWindow
 
     private static DataTemplate LineTemplate()=>_lineTemplate??=LoadLibraryTemplate<DataTemplate>(nameof(LineTemplate),"""
         <DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
-            <Grid Padding="5,3" MinHeight="40" AutomationProperties.Name="{Binding AccessibleName}">
+            <Grid Padding="5,3" MinHeight="40" AutomationProperties.Name="{Binding AccessibleName}"
+                ToolTipService.ToolTip="{Binding AccessibleName}">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="2"/>
                     <ColumnDefinition Width="Auto"/>
@@ -137,8 +147,20 @@ internal sealed partial class LyricLibraryWindow
                 </Grid.ColumnDefinitions>
                 <StackPanel Spacing="4" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Title}" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock Text="{Binding Subtitle}" FontSize="11" TextTrimming="CharacterEllipsis"
-                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                    <Grid ColumnSpacing="7">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding Subtitle}" FontSize="11" TextTrimming="CharacterEllipsis"
+                            VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5">
+                            <Border CornerRadius="8" Padding="6,2" Background="{Binding BadgeFill}">
+                                <TextBlock Text="{Binding Format}" FontSize="11"/>
+                            </Border>
+                            <Border CornerRadius="8" Padding="6,3" Background="{Binding TranslationBadgeFill}"
+                                Visibility="{Binding TranslationBadgeVisibility}" AutomationProperties.Name="有译文" ToolTipService.ToolTip="有译文">
+                                <TextBlock Text="译文" FontSize="11"/>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
                 </StackPanel>
                 <Border Grid.Column="1" CornerRadius="10" Padding="5,4" VerticalAlignment="Center"
                     Background="{ThemeResource ControlFillColorSecondaryBrush}">
@@ -230,20 +252,33 @@ internal sealed partial class LyricLibraryWindow
         catch(Exception ex){App.Log("lyric library artwork",ex);}
     }
 
+    private async Task ReadSavedArtwork(Border tile,Image image,LyricLibraryEntry entry)
+    {
+        try
+        {
+            var bytes=await Task.Run(()=>Service.Artwork.GetAsync(entry,false,_songArtworkLifetime.Token));
+            if(bytes==null)return;
+            var source=await AlbumArtwork.Load(bytes,128);
+            if(IsOpen&&_entry?.Key==entry.Key&&ReferenceEquals(_artworkSlot?.Content,tile))image.Source=source;
+        }
+        catch(OperationCanceledException){}
+        catch(Exception ex){App.Log("lyric library saved artwork",ex);}
+    }
+
     private Button TimingButton(string glyph,string description,double delta,string key)
     {
         var button=new Button{Content=glyph,Width=32,Height=32,Padding=new Thickness(0),FontFamily=Typography.Default,
             CornerRadius=new CornerRadius(8)};
         ToolTipService.SetToolTip(button,description);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button,description);
-        if(!new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
+        if(!AccessibilityMode.HighContrast)
         {
             button.Background=Ui.Brush(Microsoft.UI.Colors.Transparent);
             button.BorderThickness=new Thickness(0);
             Ui.SoftAccentHover(button);
         }
         Ui.PressFeedback(button);
-        button.Click+=(_,_)=>Owner.SetLyricsOffset(Owner.CurrentLyricsOffset+delta,key);
+        button.Click+=(_,_)=>{if(!OperationInProgress&&!_locating&&!_selecting&&_entry?.Key==key)Owner.SetLyricsOffset(Owner.CurrentLyricsOffset+delta,key);};
         return button;
     }
 
@@ -331,8 +366,31 @@ internal sealed partial class LyricLibraryWindow
         public string AccessibleName=>$"{Word} · {Time}";
     }
 
-    private sealed record CandidateRow(string Score,string Grade,string Title,string Subtitle)
+    private static Brush LyricBadgeFill(string label)
     {
-        public string AccessibleName=>$"{Score} {Grade} {Title} {Subtitle}";
+        if(label=="已删除")return Ui.Brush(Microsoft.UI.ColorHelper.FromArgb(32,217,79,110));
+        var colors=label=="缺词"?(0xE4C144u,0xD8B54Du):
+            label.Contains("逐字",StringComparison.Ordinal)?(0x3DB88Au,0x80CAA1u):
+            label.Contains("逐行",StringComparison.Ordinal)?(0x5D99E2u,0x9784DEu):
+            label=="纯音乐"?(0xE99D57u,0xE08596u):
+            label=="译文"?(0x58BBD9u,0x86CCDFu):(0x9B9EAAu,0xBCBFCBu);
+        return new LinearGradientBrush
+        {
+            StartPoint=new(0,0),EndPoint=new(1,1),
+            GradientStops=
+            {
+                new GradientStop{Color=AccentTheme.Color(colors.Item1,38)},
+                new GradientStop{Offset=1,Color=AccentTheme.Color(colors.Item2,29)}
+            }
+        };
+    }
+
+    private sealed record CandidateRow(string Score,string Grade,string Title,string Subtitle,string Format,bool HasTranslation)
+    {
+        public Brush BadgeFill=>LyricBadgeFill(Format);
+        public Brush TranslationBadgeFill=>LyricBadgeFill("译文");
+        public Visibility TranslationBadgeVisibility=>HasTranslation?Visibility.Visible:Visibility.Collapsed;
+        public string AccessibleName=>string.Join(" · ",new[]{Score,Grade,Title,Subtitle,Format,HasTranslation?"有译文":""}
+            .Where(part=>part.Length>0));
     }
 }

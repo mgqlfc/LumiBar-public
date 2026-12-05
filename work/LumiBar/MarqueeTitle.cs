@@ -161,6 +161,7 @@ internal sealed class MarqueeTitle : Grid
     {
         if(_reserved==reserved)return;
         _reserved=reserved;
+        _visibleWidth=Math.Max(1,ActualWidth-reserved);
         if(_state==null)return;
         if(!animate||!_system.AnimationsEnabled||!_animate)
         {
