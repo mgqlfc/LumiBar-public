@@ -4,7 +4,7 @@
 
 后续跨端更新在 [Mac ↔ Windows / Antigravity 对接表](CROSS_PLATFORM_HANDOFF.md)登记和回填。
 
-- **下一棒** · `W-20261205-12` 本机 0.8.1.0 修复 Firefox 来源和播放名称，单屏物理恢复已通过。网页滑块校时与混合 DPI 仍待复验。
+- **下一棒** · `W-20261205-13` Firefox 受控网页滑块接管通过。网易云与 Apple Music 实测页面仍待兼容复验；T-37 双屏不同缩放和系统高对比度留专项。L05、U04 暂缓，L07 当前硬件不适用。
 - **Windows 当前构建** · 0.8.1.0 本机已安装，后端 747/747。公开 Windows 安装包见 [0.7.83 预发布](https://github.com/mgqlfc/LumiBar-public/releases/tag/v0.7.83-preview.1)。 [验收](outputs/qa/windows-firefox-music-origin-0.8.1-2026-12-05.md)
 - **双端对齐** · Windows 栏 58/65 完成、7 部分，加权 94%。Mac 当前公开 build 202，见 `M-20261205-05`。
 - **专项实机** · Antigravity H11 的 SDK 联调见 `W-20261130-04`。多人共用同机验收时，外置任务栏接管、混合 DPI 多屏、真播放器切换和明确确认后写音量单独跑，当前内置使用环境保留。
