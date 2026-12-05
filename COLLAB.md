@@ -4,8 +4,9 @@
 
 后续跨端更新在 [Mac ↔ Windows / Antigravity 对接表](CROSS_PLATFORM_HANDOFF.md)登记和回填。
 
-- **下一棒** · `W-20261205-08` 已按用户反馈清理设置右栏标题与留白，修复搜索建议裁切，关于卡片合并版本和 GitHub 入口。`T-37` 硬件和系统专项仍按 `W-20261205-04` 记录。
-- **Windows 当前构建** · `W-20261205-08` 本机 0.7.82.0，原生设置 47/47。公开 Windows 11 x64 EXE 仍为 0.7.74。
+- **下一棒** · `W-20261205-09` 对齐设置和歌词管理的明暗玻璃。T-37 保留 Windows 混合 DPI、真实系统高对比度及硬件专项。
+- **Windows 当前构建** · 0.7.83.0 本机已替换，公开 [Windows 11 x64 EXE](https://github.com/mgqlfc/LumiBar-public/releases/tag/v0.7.83-preview.1)已核验通过。 [验收](outputs/qa/windows-settings-glass-0.7.83-2026-12-05.md)
+- **双端对齐** · Windows 已对齐 54/66 项，10 部分、2 待排，页面加权 88%。Mac 0.2.1 build 202 最新源码及实测记录见 `M-20261205-05`。 [双端复核](outputs/qa/lumibar-cross-platform-alignment-2026-12-05.md)
 - **专项实机** · Antigravity H11 的 SDK 联调见 `W-20261130-04`。多人共用同机验收时，外置任务栏接管、混合 DPI 多屏、真播放器切换和明确确认后写音量单独跑，当前内置使用环境保留。
 - **Mac 源码** · 当前公开分支为 build 180。本机用于构建的质检提交为 `50f2c96`，验收记录为 `94dd64d`。[构建与逐提交索引](work/LumiBarMac/docs/Mac更新逐提交索引.md)包括 0.1.54 之后的本地历史细节。
 - **外观核对** · [视觉参考](work/LumiBarMac/docs/visual/README.md)区分原生截图、样本和较早预览，现行细节见[行为基准](MACOS_BEHAVIOR.md)。
