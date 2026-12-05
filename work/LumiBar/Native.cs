@@ -39,7 +39,7 @@ internal static partial class Native
         return hit!=0&&(contentOnly?GetAncestor(hit,2)!=h&&GetAncestor(hit,3)==h:hit==h||GetAncestor(hit,3)==h);
     }
 
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd,out uint processId);
+    [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(nint hwnd,out uint processId);
     [DllImport("user32.dll")]private static extern nint GetAncestor(nint hwnd,uint flags);
     internal static bool ForegroundWithin(Window window){var h=WinRT.Interop.WindowNative.GetWindowHandle(window);var foreground=GetForegroundWindow();return foreground==h||GetAncestor(foreground,3)==h;}
     [DllImport("user32.dll")] private static extern nint MonitorFromWindow(nint h,uint flags);

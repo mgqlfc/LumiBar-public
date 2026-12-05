@@ -260,8 +260,7 @@ internal sealed partial class LyricLibraryWindow
                         var synced=candidate.Lines.Any(line=>double.IsFinite(line.Seconds));
                         var timing=candidate.Lines.Any(LyricMatchScore.HasWordTiming)?"逐字":synced?"逐行":"纯文本";
                         var translated=candidate.Lines.Any(line=>!string.IsNullOrWhiteSpace(line.Translation));
-                        var rank=LyricMatchScore.RankValue(reference,candidate);
-                        return new CandidateRow($"{rank}",score.Automatic?"自动推荐":score.Percent<35?"弱匹配":"排序分",candidate.Title,
+                        return new CandidateRow($"{score.Percent}",score.Automatic?"自动推荐":score.Percent<35?"弱匹配":"匹配度",candidate.Title,
                             string.Join(" · ",new[]{candidate.Source,candidate.Artist}.Where(value=>!string.IsNullOrWhiteSpace(value))),timing,translated);
                     }).ToArray();
                     results.Visibility=found.Length>0?Visibility.Visible:Visibility.Collapsed;
@@ -324,9 +323,7 @@ internal sealed partial class LyricLibraryWindow
                 }
                 var candidate=candidates[index];
                 var score=LyricMatchScore.Compare(scoreReference,candidate);
-                var rank=LyricMatchScore.RankValue(scoreReference,candidate);
-                var weighting=rank-score.Percent;
-                explanation.Text=$"排序分 {rank} · 匹配度 {score.Percent}/100 · 加权 {weighting:+0;-0;0}\n{score.Reason}";
+                explanation.Text=$"匹配度 {score.Percent}/100 · 排序依据：录音核对、时间轴、译文覆盖\n{score.Reason}";
                 var rows=candidate.Lines.Select(line=>new LineRow(Clock(line.Seconds),line.Text,line.Translation,line.TranslationSource)).ToArray();
                 preview.ItemsSource=rows;
                 if(rows.Length>0)preview.ScrollIntoView(rows[0],ScrollIntoViewAlignment.Leading);

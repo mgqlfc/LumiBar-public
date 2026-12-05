@@ -31,6 +31,17 @@ internal static class MediaPortRegression
             BrowserMediaSites.FromAddress("https://music.163.com.other.example/song")==BrowserMediaSite.Unknown&&
             BrowserMediaSites.FromAddress("https://music.163.com@other.example/song")==BrowserMediaSite.Unknown,
             "Music-site videos and misleading host strings are not treated as songs");
+        check(BrowserMediaSites.FromGeckoDocument("https://music.163.com/#/discover/recommend/taste")==BrowserMediaSite.Music&&
+            BrowserMediaSites.FromGeckoDocument("https://music.163.com/#/song?id=1")==BrowserMediaSite.Music&&
+            BrowserMediaSites.FromGeckoDocument("https://music.163.com/#/my/m/music/playlist?id=1")==BrowserMediaSite.Music&&
+            BrowserMediaSites.FromGeckoDocument("https://open.spotify.com/track/123")==BrowserMediaSite.Music,
+            "Gecko's committed document URL can identify recommendations, favorites and multiple music services");
+        check(BrowserMediaSites.FromGeckoDocument("https://www.bilibili.com/video/BV1")==BrowserMediaSite.Video&&
+            BrowserMediaSites.FromGeckoDocument("https://music.163.com/#/mv?id=1")==BrowserMediaSite.Video&&
+            BrowserMediaSites.FromGeckoDocument("music.163.com/#/song?id=1")==BrowserMediaSite.Unknown&&
+            BrowserMediaSites.FromGeckoDocument("about:blank")==BrowserMediaSite.Unknown&&
+            BrowserMediaSites.FromGeckoDocument("https://music.163.com@other.example/#/song?id=1")==BrowserMediaSite.Unknown,
+            "Gecko document evidence preserves video exclusion and requires a genuine absolute URL");
         check(BrowserMediaSites.FromMetadata("QQ 音乐人视频精选","artist")==BrowserMediaSite.Unknown&&
             BrowserMediaSites.FromMetadata("网易云音乐")==BrowserMediaSite.MusicServiceLabel&&
             BrowserMediaSites.FromMetadata(null,"网易云音乐","QQ音乐")==BrowserMediaSite.Unknown&&
@@ -99,6 +110,9 @@ internal static class MediaPortRegression
     {
         var firefox=BrowserApplicationIds.StandardFirefoxId;
         var privateFirefox=firefox+";PrivateBrowsingAUMID";
+        check(MediaLabels.Player(firefox)=="Firefox"&&MediaLabels.Player(privateFirefox.ToLowerInvariant())=="Firefox"&&
+            MediaLabels.Player("ZenBrowser.Sample")=="Zen Browser"&&MediaLabels.Player("msedge.exe")=="Microsoft Edge",
+            "Browser session names are readable for Firefox hashes and normal browser IDs");
         check(BrowserApplicationIds.MatchesWindow("ZenBrowser.app","zen-browser",()=>null)&&
             BrowserApplicationIds.MatchesWindow("MicrosoftEdge.App","msedge",()=>null)&&
             !BrowserApplicationIds.MatchesWindow("ZenBrowser.app","firefox",()=>null),

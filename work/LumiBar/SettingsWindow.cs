@@ -339,6 +339,7 @@ internal sealed partial class SettingsWindow:SurfaceWindow
                     Toggle("自动查找歌词","用歌名、歌手和时长匹配在线歌词",p.AutoLyrics,v=>{p.AutoLyrics=v;_=a.LoadLyrics();});
                     Toggle("自动补逐字歌词","核对当前歌曲的逐字时间",p.AutoWordLyrics,v=>{p.AutoWordLyrics=v;_=a.LoadLyrics();},()=>p.AutoLyrics);
                     Toggle("浏览器仅信网站地址","开启后仅匹配可识别的音乐网站",p.StrictBrowserLyrics,v=>{p.StrictBrowserLyrics=v;_=a.LoadLyrics();},()=>p.AutoLyrics);
+                    Toggle("网页进度辅助","系统未提供有效进度时，读取当前可信音乐网页的播放滑块",p.BrowserPlaybackFallback,v=>p.BrowserPlaybackFallback=v);
                 });
                 Action("打开音乐浮窗",a.OpenMusic);
             }

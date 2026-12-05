@@ -291,6 +291,7 @@ internal sealed partial class LyricLibraryWindow
         public KaraokeLyricLine? KaraokeContent{get;private set;}
         public Visibility PlainTextVisibility=>KaraokeContent==null?Visibility.Visible:Visibility.Collapsed;
         public string Timestamp=>timestamp;
+        internal string? LineId=>timedLine?.LineId;
         public Visibility TimestampVisibility=>timestamp.Length==0?Visibility.Collapsed:Visibility.Visible;
         public string Text=>text;
         public string? Translation=>translation;

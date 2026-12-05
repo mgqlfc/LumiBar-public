@@ -151,6 +151,34 @@ internal static class LyricDocument
         return result.ToString();
     }
 
+    internal static List<LyricLine> EnsureLineIds(IEnumerable<LyricLine> lines)
+    {
+        var seen=new HashSet<string>(StringComparer.Ordinal);
+        return lines.Select(line=>
+        {
+            var identity=line.LineId;
+            if(identity!=null&&Guid.TryParseExact(identity,"N",out _)&&seen.Add(identity))return line;
+            do{identity=Guid.NewGuid().ToString("N");}while(!seen.Add(identity));
+            return line with{LineId=identity};
+        }).ToList();
+    }
+
+    internal static void RecoverUnambiguousLineIds(IList<LyricLine> lines,IEnumerable<LyricLine> previous)
+    {
+        static (double Time,string Text) Anchor(LyricLine line)=>
+            (Math.Round(EditableStart(line),6),NormalizeNewlines(line.Text));
+        var old=previous.GroupBy(Anchor).Where(group=>group.Count()==1)
+            .ToDictionary(group=>group.Key,group=>group.Single().LineId);
+        var duplicates=lines.GroupBy(Anchor).Where(group=>group.Count()>1).Select(group=>group.Key).ToHashSet();
+        for(var index=0;index<lines.Count;index++)
+        {
+            var line=lines[index];
+            var key=Anchor(line);
+            if(line.LineId==null&&!duplicates.Contains(key)&&old.TryGetValue(key,out var identity)&&identity!=null)
+                lines[index]=line with{LineId=identity};
+        }
+    }
+
     internal static LyricLine EditedLine(double start,string text,string translation,string words,LyricLine? previous=null)
     {
         if(!double.IsFinite(start)||start is <0 or >86400)throw new InvalidDataException("请输入有效的入唱时间。");

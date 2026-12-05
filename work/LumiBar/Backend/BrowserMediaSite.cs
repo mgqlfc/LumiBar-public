@@ -4,9 +4,44 @@ internal enum BrowserMediaSite { Unknown, MusicServiceLabel, Music, Video, Check
 
 internal readonly record struct BrowserWindowEvidence(BrowserMediaSite Site,bool TitleMatches,bool Foreground,
     bool PreviouslyVerified,int Tabs,int AudibleTabs,bool SelectedAudible,bool Complete);
+internal readonly record struct BrowserPlaybackClock(double Position,double Duration,DateTimeOffset Observed)
+{
+    internal static BrowserPlaybackClock? ReadLabel(string? value,DateTimeOffset observed)
+    {
+        if(string.IsNullOrWhiteSpace(value)||value.Length>96)return null;
+        var match=System.Text.RegularExpressions.Regex.Match(value,
+            @"^\s*(\d{1,2}(?::\d{2}){1,2})\s*(?:/|of|共|／)\s*(\d{1,2}(?::\d{2}){1,2})\s*$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase|System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+        if(!match.Success||!Seconds(match.Groups[1].Value,out var position)||
+            !Seconds(match.Groups[2].Value,out var duration)||duration<=0||duration>86400||position>duration)return null;
+        return new(position,duration,observed);
+
+        static bool Seconds(string text,out int result)
+        {
+            result=0;
+            var parts=text.Split(':');
+            for(var i=0;i<parts.Length;i++)
+            {
+                if(!int.TryParse(parts[i],out var unit)||unit<0||i>0&&unit>=60)return false;
+                result=result*60+unit;
+            }
+            return true;
+        }
+    }
+}
 
 internal static class BrowserMediaSites
 {
+    // Gecko exposes the committed URL on the top-level browser document.
+    // Unlike the address bar, this source must supply a full URL.
+    internal static BrowserMediaSite FromGeckoDocument(string? value)
+    {
+        if(value==null||value.Length>2048||
+            !Uri.TryCreate(value,UriKind.Absolute,out var url)||!url.IsWellFormedOriginalString()||
+            url.Scheme is not ("http" or "https"))return BrowserMediaSite.Unknown;
+        return FromAddress(value);
+    }
+
     internal static BrowserMediaSite FromAddress(string? address)
     {
         var text=address?.Trim();

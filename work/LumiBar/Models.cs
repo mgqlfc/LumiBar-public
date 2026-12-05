@@ -24,6 +24,7 @@ internal sealed class Preferences
     public bool HideInFullscreen {get;set;}=PreferenceDefaults.Get(nameof(HideInFullscreen),true);
     public bool AutoLyrics {get;set;}=PreferenceDefaults.Get(nameof(AutoLyrics),true);
     public bool StrictBrowserLyrics {get;set;}
+    public bool BrowserPlaybackFallback {get;set;}
     public bool AutoWordLyrics {get;set;}=PreferenceDefaults.Get(nameof(AutoWordLyrics),true);
     public bool CompactLyrics {get;set;} // Keep the established disk and IPC key for the capsule toggle.
     // Retained for older settings clients. The built-in capsule owns pause, type and color behavior.
@@ -101,7 +102,11 @@ internal record WeatherPeriod(string? Text,double? Min,double? Max,double? Humid
 internal record WeatherAstro(string? Sunrise,string? Sunset,string? Moonrise,string? Moonset,string? MoonPhaseLabel);
 internal record Forecast(double Temperature,double FeelsLike,int Code,double Humidity,double Wind,double WindDirection,double? Rain,List<HourForecast> Hours,List<DayForecast> Days,DateTime Updated,double? Aqi,double? Pm25,double? Pm10,string? AirError,string Source="Open-Meteo",bool EstimatedFeelsLike=false,string TimeZoneLabel="城市当地时间",PrecipitationSeries? ShortTermPrecipitation=null,DateTime? Sunrise=null,DateTime? Sunset=null,bool? IsDay=null,double? PressureHpa=null,double? UvIndex=null,List<WeatherAlert>? Alerts=null,string AqiStandard="US AQI",string? AqiCategory=null,string? ConditionText=null,List<string>? Attributions=null,List<string>? ProviderNote=null,string? HourlyTimeZone=null,DateTimeOffset? ObservedAt=null,double? DewPointC=null,double? VisibilityKm=null,double? WindGustKmh=null,double? PrecipitationMm=null,double? CloudCover=null);
 internal record LyricWord(double Start,double End,string Text);
-internal record LyricLine(double Seconds,string Text,IReadOnlyList<LyricWord>? Words=null,double? VocalEnd=null,string? Translation=null,string? TranslationSource=null,double? ParagraphEnd=null);
+internal record LyricLine(double Seconds,string Text,IReadOnlyList<LyricWord>? Words=null,double? VocalEnd=null,string? Translation=null,string? TranslationSource=null,double? ParagraphEnd=null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? LineId {get;init;}
+}
 internal static class Lrc
 {
     private static readonly Regex Tags=new(@"\[([0-9]{1,3}):([0-9]{2})(?:[.:]([0-9]{1,3}))?\]",RegexOptions.Compiled);

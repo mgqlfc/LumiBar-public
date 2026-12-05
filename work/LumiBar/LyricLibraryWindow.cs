@@ -1522,8 +1522,9 @@ internal sealed partial class LyricLibraryWindow : Window
             _timeline.ItemsSource=rows;
             if(preserveSelection&&index>=0&&previous!=null)
             {
-                var same=Array.FindIndex(rows,r=>r.Timestamp==previous.Timestamp&&r.Text==previous.Text);
-                _timeline.SelectedIndex=same>=0?same:Math.Min(index,rows.Length-1);
+                var same=previous.LineId is {} id?Array.FindIndex(rows,row=>row.LineId==id):
+                    Array.FindIndex(rows,row=>row.Timestamp==previous.Timestamp&&row.Text==previous.Text);
+                _timeline.SelectedIndex=same>=0?same:previous.LineId!=null?-1:Math.Min(index,rows.Length-1);
                 _showWordInspector=wasExpanded;
             }
         }

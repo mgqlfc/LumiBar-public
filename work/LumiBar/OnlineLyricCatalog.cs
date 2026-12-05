@@ -17,7 +17,8 @@ internal static partial class OnlineLyricCatalog
 
     internal static string? SourceName(string source)=>
         source.Split('·',StringSplitOptions.TrimEntries).FirstOrDefault(value=>
-            value is "LRCLIB" or "LRCLIB 歌词" or "AMLL" or NeteaseName or QqName or KugouName or KuwoName) switch { "LRCLIB 歌词"=>"LRCLIB",var value=>value };
+            value is "LRCLIB" or "LRCLIB 歌词" or "AMLL" or NeteaseName or QqName or KugouName or KuwoName
+                or MiguName or SodaName or MegalobizName) switch { "LRCLIB 歌词"=>"LRCLIB",var value=>value };
 
     internal static Task<(LyricCandidate[] Items,bool PartialFailure)> Search(LyricLibraryEntry track,string query,CancellationToken token)=>
         Search(track,new LyricSearchTerms(null,null,query),token);
@@ -34,16 +35,32 @@ internal static partial class OnlineLyricCatalog
             Try(()=>Netease(track,terms,ct),token),
             Try(()=>Qq(track,terms,ct),token),
             Try(()=>Kugou(track,terms,ct),token),
-            Try(()=>Kuwo(track,terms,ct),token)
+            Try(()=>Kuwo(track,terms,ct),token),
+            Try(()=>Migu(track,terms,ct),token),
+            Try(()=>Soda(track,terms,ct),token),
+            Try(()=>Megalobiz(track,terms,ct),token)
         };
         if(includeLrclib)calls.Insert(0,Try(()=>Lrclib(track,terms,ct),token));
         var results=await Task.WhenAll(calls);
         token.ThrowIfCancellationRequested();
         if(results.All(items=>items==null))throw new HttpRequestException("暂时连不上在线歌词来源。");
-        return (results.OfType<LyricCandidate[]>().SelectMany(items=>items).ToArray(),results.Any(items=>items==null));
+        var candidates=results.OfType<LyricCandidate[]>().SelectMany(items=>items).ToArray();
+        var partial=results.Any(items=>items==null);
+        if(terms.HasFields||terms.Query.Length>0||ct.IsCancellationRequested||
+           LyricMatchScore.VerifiedSearchArtist(track,candidates) is not {} artist)
+            return (candidates,partial);
+
+        var alias=new LyricSearchTerms(null,artist);
+        var extra=new List<Task<LyricCandidate[]?>>{Try(()=>Netease(track,alias,ct),token),Try(()=>Qq(track,alias,ct),token)};
+        if(includeLrclib)extra.Add(Try(()=>Lrclib(track,alias,ct),token));
+        var alternatives=await Task.WhenAll(extra);
+        token.ThrowIfCancellationRequested();
+        var verified=alternatives.OfType<LyricCandidate[]>().SelectMany(items=>items)
+            .Select(item=>LyricMatchScore.VerifyAliasResult(track,artist,item)).OfType<LyricCandidate>();
+        return (verified.Concat(candidates).DistinctBy(item=>(item.Source,item.CatalogId)).ToArray(),partial);
     }
 
-    private static async Task<LyricCandidate[]?> Try(Func<Task<LyricCandidate[]>> operation,CancellationToken userToken)
+    private static async Task<T[]?> Try<T>(Func<Task<T[]>> operation,CancellationToken userToken)
     {
         try{return await operation();}
         catch(Exception ex) when(!userToken.IsCancellationRequested&&ex is
@@ -114,10 +131,21 @@ internal static partial class OnlineLyricCatalog
 
     private static async Task<JsonDocument?> Read(string url,CancellationToken token,string? referer=null,bool allowJsonp=false)
     {
-        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
         using var request=new HttpRequestMessage(HttpMethod.Get,url);
         if(referer!=null)request.Headers.Referrer=new Uri(referer);
+        var payload=await ReadPayload(request,token);
+        if(payload==null)return null;
+        if(!allowJsonp)return JsonDocument.Parse(payload);
+        var first=System.Array.IndexOf(payload,(byte)'{');
+        var last=System.Array.LastIndexOf(payload,(byte)'}');
+        if(first<0||last<=first)throw new JsonException("歌词服务返回的 JSON 无效。");
+        return JsonDocument.Parse(payload.AsMemory(first,last-first+1));
+    }
+
+    private static async Task<byte[]?> ReadPayload(HttpRequestMessage request,CancellationToken token)
+    {
+        using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
         using var response=await Client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,timeout.Token);
         if(response.StatusCode==HttpStatusCode.NotFound)return null;
         response.EnsureSuccessStatusCode();
@@ -130,16 +158,8 @@ internal static partial class OnlineLyricCatalog
             if(body.Length+count>4*1024*1024)throw new InvalidDataException("歌词服务返回的数据过大。");
             body.Write(buffer,0,count);
         }
-        if(allowJsonp)
-        {
-            var payload=body.ToArray();
-            var first=System.Array.IndexOf(payload,(byte)'{');
-            var last=System.Array.LastIndexOf(payload,(byte)'}');
-            if(first<0||last<=first)throw new JsonException("歌词服务返回的 JSON 无效。");
-            return JsonDocument.Parse(payload.AsMemory(first,last-first+1));
-        }
-        body.Position=0;
-        return await JsonDocument.ParseAsync(body,cancellationToken:timeout.Token);
+        timeout.Token.ThrowIfCancellationRequested();
+        return body.ToArray();
     }
 
     private static string Text(JsonElement item,string name)=>item.ValueKind==JsonValueKind.Object&&item.TryGetProperty(name,out var value)&&

@@ -190,7 +190,7 @@ internal sealed partial class LyricLibraryWindow
                         InspectionTree(candidates).Any(node=>AutomationProperties.GetName(node)=="有译文"));
                     var initialTop=ScoreTop();
                     var initialScore=score?.Text??"";
-                    Record("候选同时说明排序分与满分 100 的匹配度",initialScore.Contains("排序分")&&initialScore.Contains("/100"),
+                    Record("候选同时说明排序依据与满分 100 的匹配度",initialScore.Contains("排序依据")&&initialScore.Contains("/100"),
                         initialScore);
 
                     var initialPreviewReady=fullPreview&&await WaitForInspection(()=>VisibleLyricRows(preview)>=2);

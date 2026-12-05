@@ -8,14 +8,23 @@ internal static class BrowserApplicationIds
     // lyric records even if Firefox is no longer installed on this machine.
     internal const string StandardFirefoxId="308046B0AF4A39CB";
     private const string PrivateSuffix=";PrivateBrowsingAUMID";
-    private static readonly string[] MozillaKeys=
-        [@"SOFTWARE\Mozilla\Firefox\TaskBarIDs",@"SOFTWARE\Mozilla\Zen\TaskBarIDs",@"SOFTWARE\Mozilla\Zen Browser\TaskBarIDs"];
+    private static readonly (string Key,string Name)[] MozillaKeys=
+        [(@"SOFTWARE\Mozilla\Firefox\TaskBarIDs","Firefox"),(@"SOFTWARE\Mozilla\Zen\TaskBarIDs","Zen Browser"),
+         (@"SOFTWARE\Mozilla\Zen Browser\TaskBarIDs","Zen Browser")];
     private static readonly string[] BrowserNames=["msedge","chrome","firefox","brave","vivaldi","opera","chromium"];
-    private static readonly Lazy<Dictionary<string,HashSet<string>>> Registrations=new(ReadRegistrations);
+    private sealed record RegisteredBrowsers(Dictionary<string,HashSet<string>> Paths,Dictionary<string,string?> Names);
+    private static readonly Lazy<RegisteredBrowsers> Registrations=new(ReadRegistrations);
 
     internal static bool IsRegisteredBrowser(string source)=>
         TaskbarId(source) is {} id&&(StandardFirefoxId.Equals(id,StringComparison.OrdinalIgnoreCase)||
-            Registrations.Value.ContainsKey(id));
+            Registrations.Value.Paths.ContainsKey(id));
+
+    internal static string? DisplayName(string source)
+    {
+        if(TaskbarId(source) is not {} id)
+            return IsZen(source)||source.StartsWith("ZenBrowser.",StringComparison.OrdinalIgnoreCase)?"Zen Browser":null;
+        return StandardFirefoxId.Equals(id,StringComparison.OrdinalIgnoreCase)?"Firefox":Registrations.Value.Names.GetValueOrDefault(id);
+    }
 
     internal static bool NameLooksLikeBrowser(string source)
     {
@@ -36,7 +45,7 @@ internal static class BrowserApplicationIds
             return NameLooksLikeBrowser(processName)&&source.Contains(processName,StringComparison.OrdinalIgnoreCase);
         }
         if(!IsGeckoExecutable(processName)||!IsRegisteredBrowser(source)||executablePath() is not {} path)return false;
-        return MatchesRegisteredExecutable(id,path,Registrations.Value)||
+        return MatchesRegisteredExecutable(id,path,Registrations.Value.Paths)||
             StandardFirefoxId.Equals(id,StringComparison.OrdinalIgnoreCase)&&IsDefaultFirefoxPath(path);
     }
 
@@ -83,13 +92,15 @@ internal static class BrowserApplicationIds
         catch(Exception ex) when(ex is ArgumentException or IOException or NotSupportedException){return null;}
     }
 
-    private static Dictionary<string,HashSet<string>> ReadRegistrations()
+    private static RegisteredBrowsers ReadRegistrations()
     {
-        var known=new Dictionary<string,HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var pathsById=new Dictionary<string,HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var namesById=new Dictionary<string,string?>(StringComparer.OrdinalIgnoreCase);
+        var known=new RegisteredBrowsers(pathsById,namesById);
         if(!OperatingSystem.IsWindows())return known;
         foreach(var hive in new[]{RegistryHive.CurrentUser,RegistryHive.LocalMachine})
         foreach(var view in new[]{RegistryView.Registry64,RegistryView.Registry32})
-        foreach(var registryPath in MozillaKeys)
+        foreach(var (registryPath,browserName) in MozillaKeys)
         {
             try
             {
@@ -100,8 +111,9 @@ internal static class BrowserApplicationIds
                 {
                     if(DirectoryName(name) is not {} directory||key.GetValue(name) is not string value||
                         TaskbarId(value) is not {} id)continue;
-                    if(!known.TryGetValue(id,out var paths))known[id]=paths=new(StringComparer.OrdinalIgnoreCase);
+                    if(!pathsById.TryGetValue(id,out var paths))pathsById[id]=paths=new(StringComparer.OrdinalIgnoreCase);
                     paths.Add(directory);
+                    if(!namesById.TryAdd(id,browserName)&&namesById[id]!=browserName)namesById[id]=null;
                 }
             }
             catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException){}

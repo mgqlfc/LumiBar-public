@@ -76,6 +76,32 @@ internal static class LyricMatchingHandoffTests
         check(new LyricSearchTerms("  New Title  ",null).Reference(track) is {Title:"New Title",Artist:"Artiste"}&&
             new LyricSearchTerms(null,"New Singer").Combined(track)=="Clair de lune New Singer",
             "Manual search can revise the title and artist independently");
+        var credited=donor with{Artist="Artiste Alias",ArtistAliases=[track.Artist]};
+        check(LyricMatchScore.VerifiedSearchArtist(track,[credited])=="Artiste Alias"&&
+            LyricMatchScore.VerifiedSearchArtist(track,[credited,credited with{Artist="Another Credit"}])==null&&
+            LyricMatchScore.VerifiedSearchArtist(track,[credited with{Duration=130}])==null&&
+            LyricMatchScore.VerifiedSearchArtist(track,[credited with{ArtistAliases=[]}])==null,
+            "Alias searches require a unique, catalog-confirmed credit for the same recording");
+        var extra=credited with{ArtistAliases=[]};
+        var verifiedAlias=LyricMatchScore.VerifyAliasResult(track,"Artiste Alias",extra);
+        check(verifiedAlias!=null&&LyricMatchScore.Compare(track,verifiedAlias).Automatic&&
+            LyricMatchScore.VerifyAliasResult(track,"Artiste Alias",extra with{Title=extra.Title+" Live"})==null&&
+            LyricMatchScore.VerifyAliasResult(track,"Artiste Alias",extra with{Duration=null})==null&&
+            LyricMatchScore.VerifyAliasResult(track,"Artiste Alias",extra with{Artist="Different"})==null,
+            "Alias results retain original identity and reject different versions, unknown duration and unrelated artists");
+        var parsedClock=BrowserPlaybackClock.ReadLabel("1:08 of 3:55",DateTimeOffset.UtcNow);
+        check(parsedClock is {Position:68,Duration:235}&&
+            BrowserPlaybackClock.ReadLabel("35%",DateTimeOffset.UtcNow)==null&&
+            BrowserPlaybackClock.ReadLabel("2:00 / 0:45",DateTimeOffset.UtcNow)==null&&
+            BrowserPlaybackClock.ReadLabel("1:80 / 3:05",DateTimeOffset.UtcNow)==null,
+            "The read-only browser clock accepts explicit playback times and rejects percentages or impossible values");
+        var duplicateStamps=LyricDocument.EnsureLineIds([new(10,"First"),new(10,"Second"),new(20,"Repeat"),new(20,"Repeat")]);
+        var revised=new List<LyricLine>{new(8,"Added"),new(10,"Second"),new(20,"Repeat"),new(20,"Repeat")};
+        LyricDocument.RecoverUnambiguousLineIds(revised,duplicateStamps);
+        check(revised[1].LineId==duplicateStamps[1].LineId&&revised[2].LineId==null&&
+            duplicateStamps.Select(line=>line.LineId).Distinct().Count()==4&&
+            LyricDocument.EnsureLineIds(duplicateStamps).SequenceEqual(duplicateStamps),
+            "Lyric editing retains the exact repeated-timestamp row and never assigns ambiguous duplicate IDs");
         using var json=JsonDocument.Parse("""
             {"lrc":{"lyric":"[00:10]First line\n[00:30]Second line"},
              "tlyric":{"lyric":"[00:10]第一句\n[00:30]第二句"},
@@ -148,6 +174,13 @@ internal static class LyricMatchingHandoffTests
             [new(10,"Écoute le vent",Translation:"听风"),new(24,"Nous longeons la rive",Translation:"沿着河岸"),new(39,"Fais venir le jour",Translation:"天将亮")]};
         check(LyricMatchScore.RankValue(track,translatedSame)>LyricMatchScore.RankValue(track,bare),
             "Translated candidates outrank untranslated candidates with identical recording metadata");
+        var richButLoose=translatedSame with{Duration=122.8};
+        var preciseWords=primary with{Duration=120,Lines=lines.Select(line=>line with{Translation=null}).ToArray()};
+        var wronglyCreditedWords=preciseWords with{Artist="Other artist"};
+        check(LyricMatchScore.RankValue(track,bare)>LyricMatchScore.RankValue(track,richButLoose)&&
+            LyricMatchScore.RankValue(track,preciseWords)>LyricMatchScore.RankValue(track,translatedSame)&&
+            LyricMatchScore.RankValue(track,bare)>LyricMatchScore.RankValue(track,wronglyCreditedWords),
+            "Trust outranks translation richness, and only verified word timing ranks above verified line timing");
         check(!LyricMatchScore.SameArtist("Artist A / Artist B","Artist C / Artist B")&&
             !LyricMatchScore.SameArtist("Simon & Garfunkel","Simon")&&
             !LyricMatchScore.SameArtist("AC/DC","AC")&&

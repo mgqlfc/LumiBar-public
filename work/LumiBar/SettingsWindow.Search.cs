@@ -10,6 +10,7 @@ namespace LumiBar;
 
 internal sealed partial class SettingsWindow
 {
+    private static readonly object SettingsGroupMarker=new();
     private Panel? _highlightedSetting;
     private Brush? _settingBackground;
     private Control? _highlightedControl;
@@ -69,6 +70,7 @@ internal sealed partial class SettingsWindow
         new("音乐与歌词","歌词管理","TTML LRC 导入 导出 编辑 批量 匹配",1),
         new("音乐与歌词","自动查找歌词","LRCLIB 歌词来源",1),
         new("音乐与歌词","浏览器仅信网站地址","网页 视频 browser",1),
+        new("音乐与歌词","网页进度辅助","播放进度 网页校时 browser",1),
         new("音乐与歌词","自动补逐字歌词","AMLL 卡拉OK TTML",1),
         new("音乐与歌词","胶囊两行歌词","常驻 双行 卡拉 OK 译文 暂停",1),
         new("音乐与歌词","歌词字号","浮窗歌词字号 字大小 字体",1),
@@ -170,7 +172,11 @@ internal sealed partial class SettingsWindow
         _settingsSearchMatches=[];
         ShowSettingsSearchFeedback(false);
         Render(match.Page,match.Tab);
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>BringSettingIntoView(match));
+        var revision=_pageRevision;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,()=>
+        {
+            if(revision==_pageRevision&&IsOpen)BringSettingIntoView(match);
+        });
     }
     private bool FocusInside(Control scope)
     {
@@ -217,31 +223,43 @@ internal sealed partial class SettingsWindow
 
     private void BringSettingIntoView(SearchItem match)
     {
-        static bool Contains(DependencyObject element,string name)
+        static IEnumerable<FrameworkElement> LogicalChildren(FrameworkElement element) => element switch
         {
-            if(AutomationProperties.GetName(element)==name||element is TextBlock label&&label.Text==name)return true;
-            if(element is Panel panel)return panel.Children.Any(child=>Contains(child,name));
-            if(element is Border {Child:DependencyObject child})return Contains(child,name);
-            return element switch
-            {
-                ContentControl {Content:string caption}=>caption==name,
-                ContentControl {Content:DependencyObject content}=>Contains(content,name),
-                _=>false
-            };
+            Panel panel=>panel.Children.OfType<FrameworkElement>(),
+            Border {Child:FrameworkElement child}=>[child],
+            ContentControl {Content:FrameworkElement child}=>[child],
+            _=>[]
+        };
+        static IEnumerable<FrameworkElement> VisibleElements(FrameworkElement element)
+        {
+            if(element.Visibility!=Visibility.Visible)yield break;
+            yield return element;
+            foreach(var child in LogicalChildren(element))
+                foreach(var descendant in VisibleElements(child))yield return descendant;
         }
         if(_selected!=match.Page||_activeSettingsTab!=match.Tab)return;
         if(match.Page.StartsWith(PluginPagePrefix,StringComparison.Ordinal)){_pageScroll.ChangeView(null,0,null,true);return;}
-        var target=_page.Children.OfType<FrameworkElement>().FirstOrDefault(element=>Contains(element,match.Name));
+        var rows=_page.Children.OfType<FrameworkElement>().SelectMany(element=>
+            element is Border {Child:StackPanel group}&&ReferenceEquals(element.Tag,SettingsGroupMarker)
+                ?group.Children.OfType<FrameworkElement>():[element]);
+        var matches=rows.SelectMany(row=>VisibleElements(row).Select(element=>(Row:row,Element:element)))
+            .Where(pair=>AutomationProperties.GetName(pair.Element)==match.Name||
+                pair.Element is TextBlock label&&label.Text==match.Name||
+                pair.Element is ContentControl {Content:string caption}&&caption==match.Name)
+            .ToArray();
+        var named=matches.FirstOrDefault(pair=>pair.Element is Control);
+        var target=named.Row??matches.FirstOrDefault(pair=>pair.Row is Panel or Control).Row??matches.FirstOrDefault().Row;
         if(target==null)return;
         static Control? FindFocusable(DependencyObject element)
         {
             if(element is FrameworkElement {Visibility:Visibility.Collapsed})return null;
-            if(element is Control {IsEnabled:true,IsTabStop:true} control)return control;
+            if(element is Control {IsEnabled:false})return null;
+            if(element is Control {IsTabStop:true} control&&element is not AutoSuggestBox)return control;
             for(var i=0;i<VisualTreeHelper.GetChildrenCount(element);i++)
                 if(FindFocusable(VisualTreeHelper.GetChild(element,i)) is {} child)return child;
             return null;
         }
-        FindFocusable(target)?.Focus(FocusState.Programmatic);
+        FindFocusable(named.Element??target)?.Focus(FocusState.Programmatic);
         target.StartBringIntoView(new BringIntoViewOptions{AnimationDesired=App.Instance.Prefs.Animations,VerticalAlignmentRatio=.3});
         _settingHighlightTimer?.Stop();
         RestoreSettingHighlight();

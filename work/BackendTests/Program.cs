@@ -12,6 +12,12 @@ if(args.Contains("--catalog-source-qa"))
     var (catalog,partial)=await OnlineLyricCatalog.Search(testRecording,default(LyricSearchTerms),timeout.Token);
     foreach(var source in catalog.GroupBy(item=>item.Source))
         Console.WriteLine($"{source.Key}: {source.Count()} candidates; synchronized {source.Count(item=>item.Lines.Any(line=>double.IsFinite(line.Seconds)))}; word synchronized {source.Count(item=>item.Lines.Any(LyricMatchScore.HasWordTiming))}; translated {source.Count(item=>item.Lines.Any(line=>!string.IsNullOrWhiteSpace(line.Translation)))}");
+    if(args.Contains("--ranking-evidence"))
+        foreach(var item in catalog.OrderByDescending(candidate=>LyricMatchScore.RankValue(testRecording,candidate)).Take(8))
+        {
+            var score=LyricMatchScore.Compare(testRecording,item);
+            Console.WriteLine($"Ranked {item.Source}: recording {score.Percent}/100; eligible {score.Automatic}; words {LyricMatchScore.HasWordCoverage(item.Lines)}; translated {item.Lines.Count(line=>line.Translation!=null)}");
+        }
     var exact=await OnlineLyricCatalog.FindLrclib(testRecording,timeout.Token);
     var primary=exact.Candidate;
     if(primary==null)Console.WriteLine("Direct LRCLIB lookup did not return a matching song.");

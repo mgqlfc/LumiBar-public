@@ -174,6 +174,31 @@ internal sealed class MediaService : IDisposable
             last.Title==title&&last.Artist==artist&&last.Album==album?last:null;
         var playing=play.PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
         var rate=play.PlaybackRate is {} reportedRate&&double.IsFinite(reportedRate)?Math.Clamp(reportedRate,.1,4):1;
+        var coverKey=MediaRules.TrackKey(source,title,artist,album,0);
+        var kind=MediaRules.Classify(props.PlaybackType?.ToString());
+        var site=BrowserMediaSite.Unknown;
+        if(MediaRules.IsBrowser(source))
+        {
+            site=BrowserMediaSites.FromMetadata(props.Subtitle,props.Artist,props.AlbumTitle,props.AlbumArtist);
+            var readClock=App.Instance.Prefs.BrowserPlaybackFallback&&kind!=PlaybackKind.Video&&site!=BrowserMediaSite.Video&&
+                (reported<=0||raw<0||updated.Year<2000||DateTimeOffset.UtcNow-updated>TimeSpan.FromSeconds(5));
+            if((site is BrowserMediaSite.Unknown or BrowserMediaSite.MusicServiceLabel)&&kind!=PlaybackKind.Video||readClock)
+            {
+                var observed=_browserOrigin.Read(coverKey,Interlocked.Read(ref _browserOriginRevision),source,title,
+                    ()=>OnChanged(this,EventArgs.Empty),readClock,out var clock);
+                if(observed is BrowserMediaSite.Music or BrowserMediaSite.Video||site==BrowserMediaSite.Unknown)site=observed;
+                if(observed==BrowserMediaSite.Music&&clock is {} browser&&
+                    (reported<=0||Math.Abs(reported-browser.Duration)<=1.05))
+                {
+                    if(reported<=0)reported=browser.Duration;
+                    raw=Math.Min(browser.Position,reported);
+                    updated=browser.Observed;
+                    if(!_timelineIdentity.IsVerified)App.Trace("browser-clock","verified music slider supplied a missing media clock");
+                }
+            }
+            if(site==BrowserMediaSite.Video)kind=PlaybackKind.Video;
+            else if((site is BrowserMediaSite.Music or BrowserMediaSite.MusicServiceLabel)&&kind==PlaybackKind.Unknown)kind=PlaybackKind.Music;
+        }
         var identity=_timelineIdentity.Read(previous==session,retained!=null,new(reported,raw,updated,playing,rate),Environment.TickCount64);
         var duration=identity.Duration;
         if(retained==null||_lastTimelineStatus!=identity.Status)
@@ -182,7 +207,6 @@ internal sealed class MediaService : IDisposable
             _lastTimelineStatus=identity.Status;
         }
         var key=MediaRules.TrackKey(source,title,artist,album,duration);
-        var coverKey=MediaRules.TrackKey(source,title,artist,album,0);
         if(coverKey!=_coverKey){
             var previousLoad=_artworkCts;_artworkCts=null;previousLoad?.Cancel();
             var sameAlbum=_lastReported is {} albumTrack&&albumTrack.Source==source&&albumTrack.Artist==artist&&
@@ -220,20 +244,6 @@ internal sealed class MediaService : IDisposable
         var position=(!identity.UseTimeline||updated.Year<2000)&&retained?.Key==key?
             retained.LivePosition:identity.UseTimeline?MediaRules.Position(raw,duration,playing,rate,updated,DateTimeOffset.Now):0;
         var controls=play.Controls;
-        var kind=MediaRules.Classify(props.PlaybackType?.ToString());
-        var site=BrowserMediaSite.Unknown;
-        if(MediaRules.IsBrowser(source))
-        {
-            site=BrowserMediaSites.FromMetadata(props.Subtitle,props.Artist,props.AlbumTitle,props.AlbumArtist);
-            if((site is BrowserMediaSite.Unknown or BrowserMediaSite.MusicServiceLabel)&&kind!=PlaybackKind.Video)
-            {
-                var observed=_browserOrigin.Read(key,Interlocked.Read(ref _browserOriginRevision),source,title,
-                    ()=>OnChanged(this,EventArgs.Empty));
-                if(observed is BrowserMediaSite.Music or BrowserMediaSite.Video||site==BrowserMediaSite.Unknown)site=observed;
-            }
-            if(site==BrowserMediaSite.Video)kind=PlaybackKind.Video;
-            else if((site is BrowserMediaSite.Music or BrowserMediaSite.MusicServiceLabel)&&kind==PlaybackKind.Unknown)kind=PlaybackKind.Music;
-        }
         return _lastReported=new(title,artist,album,source,playing,position,duration,_cover,_accent,key,new(controls.IsPlayPauseToggleEnabled,controls.IsPreviousEnabled,controls.IsNextEnabled,controls.IsPlaybackPositionEnabled,controls.IsShuffleEnabled,controls.IsRepeatEnabled),play.IsShuffleActive,play.AutoRepeatMode?.ToString(),_secondaryAccent,System.Diagnostics.Stopwatch.GetTimestamp(),rate,kind,site,_timelineIdentity.IsVerified);
     }
     private async Task LoadArtwork(string key,GlobalSystemMediaTransportControlsSessionMediaProperties properties,CancellationTokenSource work)

@@ -4,6 +4,7 @@ internal static class MediaLabels
     internal static string Player(string? source,string? displayName=null)
     {
         if(string.IsNullOrWhiteSpace(source))return "播放器";
+        if(BrowserApplicationIds.DisplayName(source) is {} browser)return browser;
         var id=source.ToLowerInvariant();
         foreach(var (match,label) in new[]{("cloudmusic","网易云音乐"),("netease","网易云音乐"),("qqmusic","QQ 音乐"),("spotify","Spotify"),("applemusic","Apple Music"),("itunes","iTunes"),("msedge","Microsoft Edge"),("chrome","Chrome"),("firefox","Firefox"),("zunemusic","Windows 媒体播放器"),("foobar","foobar2000"),("musicbee","MusicBee"),("potplayer","PotPlayer"),("aimp","AIMP")})if(id.Contains(match))return label;
         if(!string.IsNullOrWhiteSpace(displayName))return displayName;

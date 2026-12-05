@@ -34,6 +34,16 @@ internal sealed partial class SettingsWindow
         if(target!=null)NavigateToSettingsSearchItem(target);
         return (_selected,_activeSettingsTab,target!=null);
     }
+    internal (bool Focused,bool Highlighted,bool OtherHighlighted) InspectExactSetting(string name,string other)
+    {
+        var controls=InspectSettingsElements(_page).OfType<Control>().ToArray();
+        var target=controls.FirstOrDefault(control=>AutomationProperties.GetName(control)==name);
+        var marked=(DependencyObject?)_highlightedSetting??_highlightedControl;
+        var highlighted=marked==null?[]:InspectSettingsElements(marked);
+        return(target!=null&&FocusInside(target),
+            highlighted.Any(element=>AutomationProperties.GetName(element)==name),
+            highlighted.Any(element=>AutomationProperties.GetName(element)==other));
+    }
     internal (bool Sidebar,bool Stretch,bool Focused,int Rows,double StatusHeight) InspectSettingsSearchLayout()
     {
         var sidebar=InspectSettingsElements(_nav).Contains(_settingsSearch!);
@@ -248,6 +258,13 @@ public partial class App
                 Record($"Sidebar search routes {item.Name} to its exact tab",route.Found&&route.Page==item.Page&&route.Tab==item.Tab,new{route.Found,route.Page,route.Tab});
             }
             var rowsBefore=SettingsWindow.InspectSettingsSearchLayout().Rows;
+            Prefs.CoverGlow=true;
+            foreach(var (name,other) in new[]{("西文字体","中文字体"),("封面饱和度","玻璃密度")})
+            {
+                SettingsWindow.InspectSettingsSearch(name,name);await Task.Delay(160);
+                var exact=SettingsWindow.InspectExactSetting(name,other);
+                Record($"Search focuses and highlights only {name}",exact.Focused&&exact.Highlighted&&!exact.OtherHighlighted,exact);
+            }
             SettingsWindow.InspectOpenLongSuggestion();await Task.Delay(160);
             var longSuggestion=SettingsWindow.InspectLongSuggestion();
             Record("Long search suggestion renders its name and destination on multiple lines",

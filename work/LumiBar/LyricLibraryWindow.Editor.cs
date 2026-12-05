@@ -106,7 +106,8 @@ internal sealed partial class LyricLibraryWindow
     private bool EditorHasChanges()=>_editor is {} editor&&
         (LyricDocument.NormalizeNewlines(editor.Text)!=LyricDocument.NormalizeNewlines(_original??"")||
             !_editorSourceVisible&&_inlineRows.Any(row=>row.Changed)||
-            _structuredDraft?.SequenceEqual(_editorEntry?.Lines??[])==false);
+            _structuredDraft?.Select(line=>line with{LineId=null})
+                .SequenceEqual((_editorEntry?.Lines??[]).Select(line=>line with{LineId=null}))==false);
 
     private async Task CancelEditor()
     {
@@ -279,7 +280,7 @@ internal sealed partial class LyricLibraryWindow
     {
         if(_editor is not {} editor||_editorEntry is not {} expected||OperationInProgress)return;
         IReadOnlyList<LyricLine> lines;
-        try{lines=_editorSourceVisible?ReadEditorLines(editor.Text):ReadInlineRows();}
+        try{lines=LyricDocument.EnsureLineIds(_editorSourceVisible?ReadEditorLines(editor.Text):ReadInlineRows());}
         catch(Exception ex)
         {
             ShowEditorError("保存歌词失败",ex);
@@ -323,8 +324,13 @@ internal sealed partial class LyricLibraryWindow
                     throw new InvalidDataException("确认期间歌词又有更新。草稿仍在，再点保存时可核对最新版本。");
                 }
             }
+            var editedLine=!_editorSourceVisible&&_editorRow>=0&&_editorRow<_inlineRows.Count
+                ?_inlineRows[_editorRow].LineId:null;
             EndEditor();
             await AfterChange(committed.Key,"歌词已保存");
+            if(editedLine!=null&&_entry?.Key==committed.Key&&
+                _timeline.Items.OfType<LineRow>().FirstOrDefault(row=>row.LineId==editedLine) is {} selected)
+                _timeline.SelectedItem=selected;
         }
         catch(Exception ex){ClearFeedback();ShowEditorError("保存歌词失败",ex);}
         finally
@@ -364,12 +370,13 @@ internal sealed partial class LyricLibraryWindow
                 if(row.Previous is {} previous&&!row.OriginalOrTimeChanged)
                 {
                     var translation=string.IsNullOrWhiteSpace(row.Translation)?null:row.Translation;
-                    lines.Add(!row.TranslationChanged||translation==previous.Translation?previous:
-                        previous with{Translation=translation,TranslationSource=null});
+                    var saved=!row.TranslationChanged||translation==previous.Translation?previous:
+                        previous with{Translation=translation,TranslationSource=null};
+                    lines.Add(saved with{LineId=row.LineId});
                 }
                 else
                 {
-                    var line=LyricDocument.EditedLine(seconds,row.Text,row.Translation,row.Words,row.Previous);
+                    var line=LyricDocument.EditedLine(seconds,row.Text,row.Translation,row.Words,row.Previous) with{LineId=row.LineId};
                     lines.Add(hasTime?line:line with{Seconds=double.PositiveInfinity,Words=null,VocalEnd=null,ParagraphEnd=null});
                 }
             }
@@ -422,9 +429,15 @@ internal sealed partial class LyricLibraryWindow
         if(_editorEntry?.Lines is {Length:>0} original&&normalized==LyricDocument.NormalizeNewlines(_original??""))return original.ToList();
         var looksLikeTtml=LooksLikeTtml(normalized);
         var looksLikeLrc=!looksLikeTtml&&LooksLikeLrc(text);
-        if(!looksLikeLrc&&!looksLikeTtml&&_editorPlain)return LyricDocument.ParsePlain(text,_structuredDraft??_editorEntry?.Lines);
+        if(!looksLikeLrc&&!looksLikeTtml&&_editorPlain)
+        {
+            var plain=LyricDocument.ParsePlain(text,_structuredDraft??_editorEntry?.Lines);
+            LyricDocument.RecoverUnambiguousLineIds(plain,_structuredDraft??_editorEntry?.Lines??[]);
+            return plain;
+        }
         var lines=LyricDocument.Parse(text,looksLikeTtml||_editorTtml&&!looksLikeLrc);
         if(_structuredDraft==null)return lines;
+        LyricDocument.RecoverUnambiguousLineIds(lines,_structuredDraft);
         static (double Time,string? Translation) Anchor(LyricLine line)=>(Math.Round(LyricDocument.EditableStart(line),6),line.Translation);
         var previousSources=_structuredDraft.Where(line=>line.TranslationSource!=null&&!string.IsNullOrWhiteSpace(line.Translation))
             .GroupBy(Anchor).Where(group=>group.Count()==1).ToDictionary(group=>group.Key,group=>group.Single().TranslationSource);
@@ -549,6 +562,7 @@ internal sealed partial class LyricLibraryWindow
         internal InlineLyricRow(LyricLine? line)
         {
             Previous=line;
+            LineId=line?.LineId??Guid.NewGuid().ToString("N");
             _time=_initialTime=line!=null&&double.IsFinite(line.Seconds)
                 ?LyricDocument.EditableStart(line).ToString("0.#########",CultureInfo.CurrentCulture):"";
             _text=_initialText=LyricDocument.NormalizeNewlines(line?.Text??"");
@@ -557,6 +571,7 @@ internal sealed partial class LyricLibraryWindow
         }
 
         internal LyricLine? Previous {get;}
+        internal string LineId {get;}
         internal bool Changed=>Previous==null?!Removed&&!IsUnused:Removed||OriginalOrTimeChanged||TranslationChanged;
         internal bool OriginalOrTimeChanged=>Time!=_initialTime||Text!=_initialText||Words!=_initialWords;
         internal bool TranslationChanged=>Translation!=_initialTranslation;

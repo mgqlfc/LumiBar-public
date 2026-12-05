@@ -87,20 +87,53 @@ internal sealed class TaskbarWatcher : IDisposable
     [DllImport("user32.dll")]private static extern nint SetWinEventHook(uint min,uint max,nint module,WinEvent callback,uint process,uint thread,uint flags);
     [DllImport("user32.dll")]private static extern bool UnhookWinEvent(nint hook);
     [DllImport("user32.dll")]private static extern nint GetAncestor(nint hwnd,uint flags);
-    private readonly WinEvent _callback;private nint _hook;
-    public TaskbarWatcher(Action changed,Action? layerChanged=null){_callback=(_,ev,hwnd,obj,child,thread,time)=>{
+    private readonly WinEvent _callback;private nint _hook,_foregroundHook;
+    private bool _shellForeground;
+    public TaskbarWatcher(Action changed,Action? layerChanged=null,Action? shellTransition=null){_callback=(_,ev,hwnd,obj,child,thread,time)=>{
         // A top-level reorder can be reported on the desktop rather than the
         // taskbar HWND. Overflow dismissal also raises Explorer's taskbar.
         // Repair the order in this callback, before queued geometry work.
-        if(Volatile.Read(ref _hook)==0)return;
+        if(Volatile.Read(ref _hook)==0&&Volatile.Read(ref _foregroundHook)==0)return;
         try
         {
+            if(ev==0x0003)
+            {
+                var shell=IsShellForeground(hwnd);
+                var transitioning=shell||_shellForeground;
+                _shellForeground=shell;
+                if(transitioning)shellTransition?.Invoke();
+                return;
+            }
             if(ev is 0x8004 or 0x8003)layerChanged?.Invoke();
             if(hwnd==0||obj!=0||child!=0)return;
             var taskbar=Native.FindWindow("Shell_TrayWnd",null);
             if(taskbar!=0&&(hwnd==taskbar||GetAncestor(hwnd,2)==taskbar))changed();
         }
         catch(Exception ex){App.Log("taskbar-watcher",ex);}
-    };_hook=SetWinEventHook(0x8002,0x800B,0,_callback,0,0,2);}
-    public void Dispose(){var hook=Interlocked.Exchange(ref _hook,0);if(hook!=0)UnhookWinEvent(hook);}
+    };_hook=SetWinEventHook(0x8002,0x800B,0,_callback,0,0,2);
+        if(shellTransition!=null)_foregroundHook=SetWinEventHook(0x0003,0x0003,0,_callback,0,0,2);
+    }
+
+    private static bool IsShellForeground(nint hwnd)
+    {
+        if(hwnd==0)return false;
+        var kind=new System.Text.StringBuilder(80);
+        Native.GetClassName(hwnd,kind,kind.Capacity);
+        if(kind.ToString() is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "Progman" or "WorkerW")return true;
+        if(kind.ToString() is not ("Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "Windows.UI.Composition.DesktopWindowContentBridge"))return false;
+        Native.GetWindowThreadProcessId(hwnd,out var pid);
+        if(pid==0)return false;
+        try
+        {
+            using var process=Process.GetProcessById((int)pid);
+            return process.ProcessName is "StartMenuExperienceHost" or "SearchHost" or "SearchApp" or "ShellExperienceHost";
+        }
+        catch(ArgumentException){return false;}
+    }
+
+    public void Dispose()
+    {
+        var hook=Interlocked.Exchange(ref _hook,0);if(hook!=0)UnhookWinEvent(hook);
+        var foreground=Interlocked.Exchange(ref _foregroundHook,0);if(foreground!=0)UnhookWinEvent(foreground);
+    }
 }

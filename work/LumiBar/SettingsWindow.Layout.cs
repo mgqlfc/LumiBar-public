@@ -208,7 +208,12 @@ internal sealed partial class SettingsWindow
             if(item is FrameworkElement element)element.Margin=new Thickness(0,9,0,9);
             content.Children.Add(item);
         }
-        if(content.Children.Count>0)_page.Children.Add(Ui.DataCard(content,13,11));
+        if(content.Children.Count>0)
+        {
+            var card=Ui.DataCard(content,13,11);
+            card.Tag=SettingsGroupMarker;
+            _page.Children.Add(card);
+        }
     }
 
     private void AddSettingsAbout(App app)

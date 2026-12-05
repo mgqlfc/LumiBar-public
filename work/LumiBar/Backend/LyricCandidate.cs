@@ -74,6 +74,28 @@ internal sealed record LyricMatchScore(int Percent,bool Automatic,string Reason)
     internal static bool SameArtist(string current,string found,IReadOnlyList<string>? aliases=null)=>
         MatchArtistPair(current,found)||(aliases!=null&&aliases.Any(alias=>MatchArtistPair(current,alias)));
 
+    internal static string? VerifiedSearchArtist(LyricLibraryEntry track,IEnumerable<LyricCandidate> results)
+    {
+        if(!double.IsFinite(track.Duration)||track.Duration<=0)return null;
+        var credits=results.Where(candidate=>candidate.CatalogId!=null&&candidate.Duration is {} duration&&
+                double.IsFinite(duration)&&duration>0&&Math.Abs(duration-track.Duration)<=3&&
+                SameTitle(track.Title,candidate.Title)&&SameVersion(track,candidate)&&
+                !string.IsNullOrWhiteSpace(candidate.Artist)&&!Same(track.Artist,candidate.Artist)&&
+                Same(track.Artist,"",candidate.ArtistAliases))
+            .Select(candidate=>candidate.Artist.Trim())
+            .DistinctBy(Identity).Take(2).ToArray();
+        return credits.Length==1?credits[0]:null;
+    }
+
+    internal static LyricCandidate? VerifyAliasResult(LyricLibraryEntry track,string artist,LyricCandidate candidate)
+    {
+        if(!double.IsFinite(track.Duration)||track.Duration<=0||
+           !Same(track.Title,candidate.Title,candidate.TitleAliases)||!Same(artist,candidate.Artist)||
+           !SameVersion(track,candidate)||candidate.Duration is not {} duration||!double.IsFinite(duration)||
+           duration<=0||Math.Abs(duration-track.Duration)>3)return null;
+        return candidate with{ArtistAliases=(candidate.ArtistAliases??[]).Append(track.Artist).DistinctBy(Identity).ToArray()};
+    }
+
     internal static bool LinesFitDuration(IReadOnlyList<LyricLine> lines,double duration,bool requireCoverage=false)
     {
         if(!double.IsFinite(duration)||duration<=0)return false;
@@ -124,13 +146,17 @@ internal sealed record LyricMatchScore(int Percent,bool Automatic,string Reason)
     {
         var score=Compare(track,candidate);
         if(!SameVersion(track,candidate))return score.Percent-40;
-        if(!SameTitle(track.Title,candidate.Title,candidate.TitleAliases)||!SameArtist(track.Artist,candidate.Artist,candidate.ArtistAliases))return score.Percent;
         if(!score.Automatic)return score.Percent;
-        var timed=candidate.Lines.Count(line=>double.IsFinite(line.Seconds)&&!TimedLyrics.IsCredit(line.Text));
-        var translated=candidate.Lines.Count(line=>!string.IsNullOrWhiteSpace(line.Translation));
-        var wordBonus=allowWordTiming&&HasWordCoverage(candidate.Lines)?28:0;
-        var translationBonus=translated>0&&timed>0?Math.Max(4,Math.Min(14,translated*14/timed)):translated>0?4:0;
-        return score.Percent+(timed>0?8:0)+wordBonus+translationBonus;
+        var vocals=candidate.Lines.Where(line=>double.IsFinite(line.Seconds)&&
+            !string.IsNullOrWhiteSpace(line.Text)&&!TimedLyrics.IsCredit(line.Text)).ToArray();
+        var hasWords=allowWordTiming&&HasWordCoverage(vocals);
+        var clockPrecision=hasWords?vocals.Count(HasWordTiming)*10/Math.Max(1,vocals.Length):
+            vocals.Select(line=>line.Seconds).Distinct().Count()*10/Math.Max(1,vocals.Length);
+        var translated=vocals.Count(line=>!string.IsNullOrWhiteSpace(line.Translation));
+        var richness=translated*5/Math.Max(1,vocals.Length);
+        // Reserve disjoint ranges so extra text never outranks trustworthy
+        // timing or better recording evidence within the same timing tier.
+        return (hasWords?20000:10000)+score.Percent*100+clockPrecision*8+richness;
     }
 
     internal static LyricMatchScore Compare(LyricLibraryEntry track,LyricCandidate candidate)

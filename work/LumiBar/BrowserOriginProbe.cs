@@ -5,12 +5,13 @@ using System.Text;
 namespace LumiBar;
 
 // The Windows media session does not include a tab URL. Only inspect browser chrome
-// when its selected tab can be tied to the session. Never inspect a document or history.
+// when its selected tab can be tied to the session. The optional clock reads
+// only labelled playback sliders in a confirmed music tab, never browser history.
 internal sealed class BrowserOriginProbe
 {
-    private sealed record Request(string Key,long Revision,nint Foreground,string Source,string Title,long Deadline,Evidence? Previous,bool Initial);
-    private sealed record BrowserWindow(nint Handle,uint Pid,string Caption);
-    private sealed record Evidence(BrowserWindow Window,string Source,BrowserWindowEvidence Tabs)
+    private sealed record Request(string Key,long Revision,nint Foreground,string Source,string Title,long Deadline,Evidence? Previous,bool Initial,bool Clock);
+    private sealed record BrowserWindow(nint Handle,uint Pid,string Caption,bool Gecko);
+    private sealed record Evidence(BrowserWindow Window,string Source,BrowserWindowEvidence Tabs,BrowserPlaybackClock? Clock)
     {
         internal BrowserMediaSite Site=>Tabs.Site;
     }
@@ -22,6 +23,7 @@ internal sealed class BrowserOriginProbe
     private BrowserMediaSite _site;
     private bool _firstProbe;
     private Evidence? _previous;
+    private Evidence? _clock;
     private int _workers;
     private const int ProbeBudgetMs=2400;
     private const int MaxWorkers=2;
@@ -30,7 +32,8 @@ internal sealed class BrowserOriginProbe
         IsSelectedProperty=30079,LegacyDescriptionProperty=30094,FullDescriptionProperty=30159;
     private const int ButtonControl=50000,EditControl=50004,TabItemControl=50019,DocumentControl=50030;
 
-    internal BrowserMediaSite Read(string key,long revision,string source,string title,Action ready)
+    internal BrowserMediaSite Read(string key,long revision,string source,string title,Action ready,
+        bool readClock,out BrowserPlaybackClock? clock)
     {
         if(_key!=key||_revision!=revision)
         {
@@ -39,11 +42,20 @@ internal sealed class BrowserOriginProbe
             _site=BrowserMediaSite.Unknown;
             _retryAt=0;
             _firstProbe=true;
+            _clock=null;
         }
         var foreground=Native.GetForegroundWindow();
-        if(_window!=foreground){_window=foreground;if(IsBrowserWindow(foreground))_retryAt=0;}
+        var foregroundBrowser=IsBrowserWindow(foreground);
+        if(_window!=foreground){_window=foreground;if(foregroundBrowser)_retryAt=0;}
         var now=Environment.TickCount64;
-        if(_pending is {} overdue&&now>=overdue.Request.Deadline)_firstProbe=false;
+        if(_pending is {} overdue&&now>=overdue.Request.Deadline&&!overdue.Work.IsCompleted)
+        {
+            // A synchronous automation call can still be unwinding. Its
+            // worker stays counted, but a late result cannot become current.
+            _pending=null;
+            _firstProbe=false;
+            _clock=null;
+        }
         if(_pending is {} pending&&pending.Work.IsCompleted)
         {
             _pending=null;
@@ -53,15 +65,16 @@ internal sealed class BrowserOriginProbe
                 if(pending.Work.IsCompletedSuccessfully&&pending.Work.Result is {} result&&IsCurrent(result))
                 {
                     _site=result.Site;
+                    _clock=result.Clock.HasValue?result:null;
                     if(result.Site==BrowserMediaSite.Music)_previous=result;
                     else if(_previous?.Window.Handle==result.Window.Handle)_previous=null;
                 }
             }
         }
-        if(_site==BrowserMediaSite.Unknown&&_pending==null&&now>=_retryAt&&Volatile.Read(ref _workers)<MaxWorkers)
+        if((_site==BrowserMediaSite.Unknown||readClock&&foregroundBrowser)&&_pending==null&&now>=_retryAt&&Volatile.Read(ref _workers)<MaxWorkers)
         {
             _retryAt=now+1800;
-            var request=new Request(key,revision,foreground,source,title,now+ProbeBudgetMs,_previous,_firstProbe);
+            var request=new Request(key,revision,foreground,source,title,now+ProbeBudgetMs,_previous,_firstProbe,readClock);
             Interlocked.Increment(ref _workers);
             var worker=Task.Run(()=>
             {
@@ -75,6 +88,8 @@ internal sealed class BrowserOriginProbe
                 if(request.Initial||completed.IsCompletedSuccessfully&&completed.Result!=null)ready();
             },CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
         }
+        clock=readClock&&_clock is {Clock:{} reading} sample&&sample.Window.Handle==foreground&&
+            IsCurrent(sample)&&DateTimeOffset.UtcNow-reading.Observed<=TimeSpan.FromSeconds(2.4)?reading:null;
         return _site==BrowserMediaSite.Unknown&&_firstProbe&&_pending!=null?BrowserMediaSite.Checking:_site;
     }
 
@@ -96,7 +111,8 @@ internal sealed class BrowserOriginProbe
             if(!Native.IsWindowVisible(candidate)||GetWindowThreadProcessId(candidate,out var pid)==0)return true;
             var caption=Caption(candidate);
             if(string.IsNullOrWhiteSpace(caption))return true;
-            if(candidate!=request.Foreground&&!IsBrowserWindow(candidate)&&
+            var windowClass=BrowserWindowClass(candidate);
+            if(candidate!=request.Foreground&&windowClass is not ("MozillaWindowClass" or "Chrome_WidgetWin_1")&&
                 !BrowserMediaSites.CaptionMatches(request.Title,caption))return true;
             if(!processMatches.TryGetValue(pid,out var matching))
             {
@@ -105,7 +121,7 @@ internal sealed class BrowserOriginProbe
             }
             if(!matching)return true;
             if(windows.Count==12){scanComplete=false;return false;}
-            windows.Add(new(candidate,pid,caption));
+            windows.Add(new(candidate,pid,caption,windowClass=="MozillaWindowClass"));
             return true;
         },0);
 
@@ -139,11 +155,13 @@ internal sealed class BrowserOriginProbe
             UnauthorizedAccessException or System.ComponentModel.Win32Exception){return false;}
     }
 
-    private static bool IsBrowserWindow(nint window)
+    private static bool IsBrowserWindow(nint window)=>
+        BrowserWindowClass(window) is "Chrome_WidgetWin_1" or "MozillaWindowClass";
+
+    private static string BrowserWindowClass(nint window)
     {
         var name=new StringBuilder(80);
-        return Native.GetClassName(window,name,name.Capacity)!=0&&
-            name.ToString() is "Chrome_WidgetWin_1" or "MozillaWindowClass";
+        return Native.GetClassName(window,name,name.Capacity)!=0?name.ToString():"";
     }
 
     private static Evidence? InspectWindow(Request request,BrowserWindow window)
@@ -165,12 +183,15 @@ internal sealed class BrowserOriginProbe
             var tabs=new List<(bool Selected,bool Audible)>();
             var truncated=false;
             var site=BrowserMediaSite.Unknown;
+            var addressEditing=false;
+            BrowserAutomationClient.IElement? document=null;
+            var documents=0;
             while(pending.TryDequeue(out var node)&&visited++<300)
             {
                 if(Environment.TickCount64>=request.Deadline)return null;
                 var element=node.Element;
                 var type=element.GetCurrentPropertyValue(ControlTypeProperty);
-                if(type is DocumentControl)continue;
+                if(type is DocumentControl){document=element;documents++;continue;}
                 if(node.Depth>14){truncated=true;continue;}
                 var tab=node.Tab;
                 if(type is TabItemControl)
@@ -189,12 +210,16 @@ internal sealed class BrowserOriginProbe
                 else if(type is ButtonControl&&tab>=0&&!tabs[tab].Audible&&
                     BrowserMediaSites.AudioTabButton(element.GetCurrentPropertyValue(NameProperty) as string))
                     tabs[tab]=(tabs[tab].Selected,true);
-                if(type is EditControl&&element.GetCurrentPropertyValue(HasKeyboardFocusProperty) is false&&
+                if(type is EditControl&&
                     IsAddressBar(element.GetCurrentPropertyValue(AutomationIdProperty) as string,
                         element.GetCurrentPropertyValue(NameProperty) as string))
                 {
-                    var observed=BrowserMediaSites.FromAddress(element.GetCurrentPropertyValue(ValueProperty) as string);
-                    if(observed!=BrowserMediaSite.Unknown)site=observed;
+                    if(element.GetCurrentPropertyValue(HasKeyboardFocusProperty) is false)
+                    {
+                        var observed=BrowserMediaSites.FromAddress(element.GetCurrentPropertyValue(ValueProperty) as string);
+                        if(observed!=BrowserMediaSite.Unknown)site=observed;
+                    }
+                    else addressEditing=true;
                 }
                 for(var child=Own(walker.GetFirstChildElement(element));child!=null;child=Own(walker.GetNextSiblingElement(child)))
                 {
@@ -204,8 +229,51 @@ internal sealed class BrowserOriginProbe
                 }
             }
             var foreground=window.Handle==request.Foreground&&window.Handle==Native.GetForegroundWindow();
+            var complete=!truncated&&visited<=300&&tabs.Count>0;
+            // Do not descend into documents during the chrome walk. The one
+            // Gecko document exposed by the browser owns the committed URL.
+            var singleSelectedTab=tabs.Count(tab=>tab.Selected)==1;
+            if(window.Gecko&&site==BrowserMediaSite.Unknown&&!addressEditing&&complete&&singleSelectedTab&&
+                documents==1&&document!=null)
+                site=BrowserMediaSites.FromGeckoDocument(document.GetCurrentPropertyValue(ValueProperty) as string);
+            var clock=request.Clock&&foreground&&titleMatches&&complete&&site==BrowserMediaSite.Music&&
+                documents==1&&document!=null&&singleSelectedTab&&
+                !tabs.Any(tab=>!tab.Selected&&tab.Audible)?ReadClock(document):null;
             return new(window,request.Source,new(site,titleMatches,foreground,previousMusic,tabs.Count,
-                tabs.Count(tab=>tab.Audible),tabs.Any(tab=>tab.Selected&&tab.Audible),!truncated&&visited<=300&&tabs.Count>0));
+                tabs.Count(tab=>tab.Audible),tabs.Any(tab=>tab.Selected&&tab.Audible),complete),clock);
+
+            BrowserPlaybackClock? ReadClock(BrowserAutomationClient.IElement content)
+            {
+                BrowserPlaybackClock? sample=null;
+                var controls=new Queue<BrowserAutomationClient.IElement>();
+                controls.Enqueue(content);
+                var inspected=0;
+                while(controls.TryDequeue(out var element)&&inspected++<90)
+                {
+                    if(Environment.TickCount64>=request.Deadline)return null;
+                    var type=element.GetCurrentPropertyValue(ControlTypeProperty);
+                    if(!ReferenceEquals(content,element)&&type is DocumentControl)continue;
+                    if(type is 50015&&element.GetCurrentPropertyValue(NameProperty) is string label&&
+                        label.Trim().ToLowerInvariant() is "playback position" or "playback progress" or "time slider" or
+                            "seek slider" or "播放进度" or "播放進度" or "播放位置")
+                    {
+                        var captured=DateTimeOffset.UtcNow;
+                        var value=BrowserPlaybackClock.ReadLabel(element.GetCurrentPropertyValue(ValueProperty) as string,captured)
+                            ??BrowserPlaybackClock.ReadLabel(element.GetCurrentPropertyValue(FullDescriptionProperty) as string,captured);
+                        if(value is {} position)
+                        {
+                            if(sample.HasValue)return null;
+                            sample=position;
+                        }
+                    }
+                    for(var child=Own(walker.GetFirstChildElement(element));child!=null;child=Own(walker.GetNextSiblingElement(child)))
+                    {
+                        if(Environment.TickCount64>=request.Deadline||controls.Count>=90)return null;
+                        controls.Enqueue(child);
+                    }
+                }
+                return controls.Count==0?sample:null;
+            }
         }
         catch(Exception ex) when(ex is COMException or InvalidOperationException or
             UnauthorizedAccessException or ArgumentException or System.ComponentModel.Win32Exception){}

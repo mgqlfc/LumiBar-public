@@ -19,6 +19,9 @@ public partial class App : Application
     private readonly CapsuleMotion _capsuleMotion=new();
     private DispatcherQueue? _uiDispatcher;
     private int _finishStarted;
+    private bool _displayAwake=true;
+    private DispatcherQueueTimer? _shellLayerTimer;
+    private long _shellLayerDeadline;
     public App()
     {
         Instance=this;LocatedCity=Prefs.AutoLocateCity?Prefs.City:null;InitializeComponent();
@@ -83,7 +86,7 @@ public partial class App : Application
             return;
         }
         if(!FrontendBackend&&dataSuffix==""){try{StartupRegistration.Apply(Prefs.AutoStart);}catch(Exception ex){Log("startup",ex);}}
-        if(!FrontendBackend)_tray=new TrayIcon(SettingsWindow,right=>{if(right)SettingsWindow.ShowQuickMenu();else OpenSettings();});
+        if(!FrontendBackend)_tray=new TrayIcon(SettingsWindow,right=>{if(right)SettingsWindow.ShowQuickMenu();else OpenSettings();},DisplayChanged);
         var dispatcher=DispatcherQueue.GetForCurrentThread();
         if(!FrontendBackend)_outsideClicks=new((x,y)=>
         {
@@ -107,7 +110,7 @@ public partial class App : Application
         _frontendApi=new(this,dispatcher);if(!FrontendBackend){if(!Environment.GetCommandLineArgs().Contains("--inspect-no-reservation"))Reservation=new();if(Reservation!=null)Reservation.Changed+=()=>dispatcher.TryEnqueue(()=>{Layout();_frontendApi?.Notify("windows");});Occupancy.Changed+=()=>dispatcher.TryEnqueue(Layout);}ApplyTheme(true);WeatherWindow.Render();MusicWindow.RenderTrack(null);WeatherCapsule.Refresh();
         if(Environment.GetCommandLineArgs().Contains("--inspect-spectrum-ipc")){InspectSpectrumIpc(dispatcher);return;}
         _timer=DispatcherQueue.GetForCurrentThread().CreateTimer();_timer.Interval=TimeSpan.FromMilliseconds(16);_timer.Tick+=Tick;_timer.Start();
-        _watcher=new TaskbarWatcher(()=>{if(_layoutPending)return;_layoutPending=true;dispatcher.TryEnqueue(()=>{try{Layout();}finally{_layoutPending=false;}});},RestoreCapsuleLayers); if(Prefs.City==null){if(!FrontendBackend)OpenWeather();}else _=RefreshWeather();
+        _watcher=new TaskbarWatcher(()=>{if(_layoutPending)return;_layoutPending=true;dispatcher.TryEnqueue(()=>{try{Layout();}finally{_layoutPending=false;}});},RestoreCapsuleLayers,FrontendBackend?null:RestoreShellTransitionLayers); if(Prefs.City==null){if(!FrontendBackend)OpenWeather();}else _=RefreshWeather();
         if(!FrontendBackend&&Environment.GetCommandLineArgs().Contains("--preview")){if(Environment.GetCommandLineArgs().Contains("--inspect-weather"))OpenWeather();else if(Environment.GetCommandLineArgs().Contains("--inspect-music"))OpenMusic();else OpenSettings();}
         if(Environment.GetCommandLineArgs().Contains("--inspect-release"))_=InspectRelease(dispatcher);
         if(Environment.GetCommandLineArgs().Contains("--inspect-glass")){SettingsWindow.KeepOpen=true;OpenSettings();}
@@ -232,6 +235,14 @@ public partial class App : Application
         WeatherWindow.Render();WeatherCapsule.Refresh();if(WeatherHover.IsOpen)WeatherHover.Render();
         _=RefreshWeather();
     }
+    private void DisplayChanged(bool awake)
+    {
+        if(Exiting||_displayAwake==awake)return;
+        _displayAwake=awake;
+        if(_timer!=null)_timer.Interval=TimeSpan.FromMilliseconds(awake?16:250);
+        if(awake){_lastMedia=default;_lastLayout=default;_lastLibraryUpdate=0;}
+        Trace("display",awake?"resumed":"idle");
+    }
     private async void Tick(DispatcherQueueTimer timer,object args)
     {
         try{
@@ -239,23 +250,28 @@ public partial class App : Application
             if(Environment.TickCount64-_lastRendererCheck>=250){_lastRendererCheck=Environment.TickCount64;CheckRenderer();CheckPluginMenus();}
             var animating=Track?.Playing==true||MusicWindow.IsOpen||WeatherWindow.IsOpen||SettingsWindow.IsOpen||
                 MusicHover.IsOpen||WeatherHover.IsOpen||_lyricManager is {IsOpen:true,IsMinimized:false}||MusicCapsule.Fading;
-            var interval=TimeSpan.FromMilliseconds(animating?16:250);
+            var interval=TimeSpan.FromMilliseconds(animating&&_displayAwake?16:250);
             if(timer.Interval!=interval)timer.Interval=interval;
             RestoreCapsuleLayers();
             WeatherHover.CheckPointer();MusicHover.CheckPointer();
             var now=DateTime.UtcNow;if(!FrontendBackend&&Prefs.AutoLocateCity&&!LocationBusy&&(now-_lastLocation).TotalMinutes>=15)_=UseSystemLocation(automaticRefresh:true);if((now-_lastLayout).TotalMilliseconds>500){_lastLayout=now;ExpireWeatherAlerts();Layout();}
             if((now-_lastTheme).TotalSeconds>2){_lastTheme=now;ApplyTheme();}
             if((now-_lastAudio).TotalSeconds>5){_lastAudio=now;if(Track?.Playing==true&&Prefs.Spectrum)Spectrum.EnsureDevice();else Spectrum.Stop();}
-            MusicCapsule.UpdateLyrics();MusicCapsule.UpdateSpectrum();MusicWindow.UpdateSpectrum();SettingsWindow.UpdatePreview();if(MusicWindow.IsOpen&&Track?.Playing==true)MusicWindow.UpdatePosition();
-            if(_lyricManager is {IsOpen:true,IsMinimized:false} library)
+            if(_displayAwake)
             {
-                var tick=Environment.TickCount64;
-                if(tick-_lastLibraryUpdate>=80)
+                MusicCapsule.UpdateLyrics();MusicCapsule.UpdateSpectrum();MusicWindow.UpdateSpectrum();
+                SettingsWindow.UpdatePreview();
+                if(MusicWindow.IsOpen&&Track?.Playing==true)MusicWindow.UpdatePosition();
+                if(_lyricManager is {IsOpen:true,IsMinimized:false} library)
                 {
-                    _lastLibraryUpdate=tick;
-                    library.UpdatePlayback();
+                    var tick=Environment.TickCount64;
+                    if(tick-_lastLibraryUpdate>=80)
+                    {
+                        _lastLibraryUpdate=tick;
+                        library.UpdatePlayback();
+                    }
+                    else library.UpdateKaraokeFrame();
                 }
-                else library.UpdateKaraokeFrame();
             }
             var mediaInterval=(_missingSince!=default||Media.IsTimelineSettling) ? .35 : Track?.Playing==true ? .9 : Track==null ? 1.8 : 4;
             if(!_mediaBusy&&(now-_lastMedia).TotalSeconds>mediaInterval){_mediaBusy=true;_lastMedia=now;try{await ReadMedia();}catch(Exception ex){Log("media",ex);}finally{_mediaBusy=false;}}
@@ -603,6 +619,23 @@ public partial class App : Application
         if(WeatherCapsule.IsOpen)Native.RestoreAboveTaskbar(WeatherCapsule);
         if(MusicCapsule.IsOpen)Native.RestoreAboveTaskbar(MusicCapsule);
     }
+    private void RestoreShellTransitionLayers()
+    {
+        if(FrontendBackend||Exiting||ExternalRendererActive)return;
+        RestoreCapsuleLayers();
+        _shellLayerDeadline=Environment.TickCount64+200;
+        if(_shellLayerTimer==null)
+        {
+            _shellLayerTimer=SettingsWindow.DispatcherQueue.CreateTimer();
+            _shellLayerTimer.Interval=TimeSpan.FromMilliseconds(10);
+            _shellLayerTimer.Tick+=(timer,_)=>
+            {
+                if(Exiting||ExternalRendererActive||Environment.TickCount64>=_shellLayerDeadline){timer.Stop();return;}
+                RestoreCapsuleLayers();
+            };
+        }
+        if(!_shellLayerTimer.IsRunning)_shellLayerTimer.Start();
+    }
     internal async Task ControlMedia(Func<Task> command)
     {
         var revision=++_mediaCommandRevision;
@@ -736,6 +769,7 @@ public partial class App : Application
         RunCleanup("location",()=>_locationCts?.Cancel());
         RunCleanup("capsule-motion",_capsuleMotion.Dispose);
         RunCleanup("timer",()=>_timer?.Stop());
+        RunCleanup("shell-layer-timer",()=>_shellLayerTimer?.Stop());
         RunCleanup("taskbar-watcher",()=>_watcher?.Dispose());
         RunCleanup("outside-clicks",()=>_outsideClicks?.Dispose());
         RunCleanup("tray",()=>_tray?.Dispose());
