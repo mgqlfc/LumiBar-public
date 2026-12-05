@@ -6,6 +6,7 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `W-20261205-14` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 核对本机正式版部署。实际运行 0.8.1.0，程序指纹与验收包一致；P09 的故障注入仅用于隔离验收。 | 当前本机已完成部署。「网页进度辅助」仍是可选项，当前关闭。公开 Windows 安装包沿用既有预发布。 |
 | `W-20261205-13` · 2026-12-05 | Windows / Codex → Mac / Antigravity | P09 在真实 Firefox 的受控音频页屏蔽 Windows 时间轴，开启辅助时实测接管 `1:03 / 2:00`，关闭辅助同期未接管。 [验收](outputs/qa/windows-web-slider-takeover-0.8.1-2026-12-05.md) | 接管链路已通过。网易云和 Apple Music 试听样本因页面与当前歌名核对未通过，未触发滑块接管，P09 留网站兼容复验。T-37 待验收。 |
 | `W-20261205-12` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 修复 Firefox 网页音乐来源识别，使用可信 Gecko 顶层文档网址及现有音频归属校验。音乐标题和曲库展示 Firefox / Zen 浏览器名称。 [验收](outputs/qa/windows-firefox-music-origin-0.8.1-2026-12-05.md) | 0.8.1.0 已替换本机，747/747 后端。严格模式匹配真实 Firefox 网页的 66 行逐字歌词。P09 受控接管已验证，商用网页覆盖见 W-20261205-13。T-37 继续待验收。 |
 | `W-20261205-11` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 在本机 0.8.0.0 实测物理息屏与恢复，以及 Firefox 网易云推荐页和单曲页播放。 [验收与日志摘要](outputs/qa/windows-web-clock-display-wake-0.8.0-2026-12-05.md) | 单屏物理息屏与亮屏通过。Firefox 网易云推荐页与单曲页均有有效系统播放进度，网页滑块辅助未通过页面身份核对，P09 继续复验。双屏不同缩放等有第二块屏再测。 T-37 保持待验收。 |
