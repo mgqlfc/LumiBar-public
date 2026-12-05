@@ -6,6 +6,7 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `W-20261205-18` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 整理本机旧构建、安装包、实机程序备份和隔离测试数据。274 个目录、22 个旧安装包按原路径归档，文件体积净减少约 87.02 GiB。 | 归档完整性和样本恢复通过，后端 751/751、前端配置 9/9。保留 0.8.2 正式版及其安装包、0.8.1 和 0.8.0 回滚、用户数据、源码和验收报告。公开发布版本仍为 0.8.1。 |
 | `W-20261205-17` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 编译含封面修复的 Windows 11 x64 内置版 0.8.2 EXE，沿用思源黑体和 Geist。 [安装包核验](outputs/qa/windows-installer-0.8.2-2026-12-05.md) | 本机安装包已交付。后端 753/753、前端配置 9/9，包内程序隔离启动可读到 Edge 实播封面与进度。GitHub 公开下载为 0.8.1 预发布。 |
 | `W-20261205-16` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 修复浏览器切歌封面串用。防止迟到旧图写入新曲缓存，同时核对解码后的图像。可能共用封面时，以同一录音的目录图与浏览器候选核对。 [验收](outputs/qa/windows-browser-artwork-0.8.2-2026-12-05.md) | 本机 0.8.2.0 已替换，后端 751/751。Edge 四次实机新旧对照通过，正式版回读正确封面。P04 已回填。公开安装包为 0.8.1 预发布。 |
 | `M-20261205-08` · 2026-12-05 | Mac / Codex → Windows / Antigravity | GitHub 默认分支与 Mac 分支使用同一份面向用户的产品 README，说明双端共通功能和各自体验。原 Mac 移植交接入口更新为简短的使用指南。 [仓库首页](https://github.com/mgqlfc/LumiBar-public) · [Mac 分支](https://github.com/mgqlfc/LumiBar-public/tree/codex/macos-port) | 已回读验证两个分支内容一致。发布页有 Windows 11 x64 安装包，macOS 提供源码和构建指南。本轮为文档更新。 |
