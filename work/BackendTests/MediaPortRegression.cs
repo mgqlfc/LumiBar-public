@@ -101,6 +101,22 @@ internal static class MediaPortRegression
         check(!MediaRules.CanObserveLyrics(123,PlaybackKind.Video,false)&&!MediaRules.CanObserveLyrics(123,PlaybackKind.Unknown,true),"Video and blocked browser sessions stay out of the lyric library");
         check(MediaRules.CanObserveLyrics(123,PlaybackKind.Unknown,false),"Unknown desktop playback with a known duration can enter the library");
         check(MediaRules.ArtworkMatchesPreviousAlbum([1,2,3],[1,2,3])&&!MediaRules.ArtworkMatchesPreviousAlbum([1,2,3],[1,2,4]),"Only byte-identical late artwork is identified as a previous album cover");
+        check(MediaRules.GuardPreviousArtwork(true,false,"","")&&
+            MediaRules.GuardPreviousArtwork(true,false,"Voyage","")&&
+            MediaRules.GuardPreviousArtwork(true,false,"","Voyage"),
+            "Browser track changes guard the previous thumbnail even before album metadata is available");
+        check(!MediaRules.GuardPreviousArtwork(true,true,"Voyage","VOYAGE")&&
+            !MediaRules.GuardPreviousArtwork(false,false,"Voyage","")&&
+            MediaRules.GuardPreviousArtwork(false,false,"Voyage","Arrival"),
+            "Confirmed artwork reuse and desktop cross-album guards keep their existing behavior");
+        var originalPixels=Enumerable.Repeat(new byte[]{90,100,110,255},32).SelectMany(pixel=>pixel).ToArray();
+        var reencodedPixels=Enumerable.Repeat(new byte[]{92,98,111,255},32).SelectMany(pixel=>pixel).ToArray();
+        var changedCover=reencodedPixels.ToArray();
+        changedCover[0]=changedCover[4]=220;
+        check(MediaRules.SameArtworkPixels(originalPixels,reencodedPixels)&&
+            !MediaRules.SameArtworkPixels(originalPixels,changedCover)&&
+            !MediaRules.SameArtworkPixels(originalPixels,[]),
+            "Cover comparison detects light re-encoding but rejects visibly different artwork and missing pixel data");
         check(Lrc.Parse("[００:０１]bad\n[00:02]good").Single().Text=="good","Non-ASCII LRC time digits are skipped safely");
         TimedProviderRows(check);
         AutomaticSaveRace(check);

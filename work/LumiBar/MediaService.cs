@@ -13,6 +13,8 @@ internal record Track(string Title,string Artist,string Album,string Source,bool
 }
 internal sealed class MediaService : IDisposable
 {
+    private sealed record ArtworkImage(byte[] Bytes,byte[] Pixels,Color Primary,Color Secondary,bool CatalogVerified=false);
+    private static readonly (Color Primary,Color Secondary) NeutralArtwork=ArtworkColors([]);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> _playerNames=new();
     internal string PlayerName(string? source)
     {
@@ -35,11 +37,15 @@ internal sealed class MediaService : IDisposable
     private long _managerRetryAt;
     internal event Action? Changed;
     internal GlobalSystemMediaTransportControlsSession? Session;
-    private readonly Dictionary<string,(byte[] Bytes,Color Primary,Color Secondary)> _artworkCache=[];
+    private readonly Dictionary<string,ArtworkImage> _artworkCache=[];
     private CancellationTokenSource? _artworkCts;private long _changeAt;
     private int _artworkAttempts;
     private bool _artworkNeedsRefresh;
-    private long _retryArtworkAt,_artworkNotification,_coverEventVersion;private byte[]? _previousAlbumCover;
+    private long _retryArtworkAt,_artworkNotification,_coverEventVersion;
+    private ArtworkImage? _previousTrackArtwork;
+    private CancellationTokenSource? _catalogArtworkCts;
+    private byte[]? _ambiguousArtworkPixels;
+    private bool _catalogArtworkTried;
     private readonly SemaphoreSlim _transport=new(1,1);
     private readonly object _transportState=new();
     private CancellationTokenSource? _seekCts;
@@ -52,7 +58,7 @@ internal sealed class MediaService : IDisposable
     internal bool IsTimelineSettling=>_timelineIdentity.ShouldRetrySoon(Environment.TickCount64);
     private readonly BrowserOriginProbe _browserOrigin=new();
     private long _browserOriginRevision;
-    private string _coverKey=""; private byte[]? _cover; private Color _accent=Color.FromArgb(255,83,151,157),_secondaryAccent=Color.FromArgb(255,115,169,174);
+    private string _coverKey="";private ArtworkImage? _currentArtwork;
     public async Task<Track?> Read()
     {
         using var budget=new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -103,6 +109,7 @@ internal sealed class MediaService : IDisposable
         var reported=0d;
         var raw=-1d;
         var updated=default(DateTimeOffset);
+        var artworkReadVersion=0L;
         GlobalSystemMediaTransportControlsSession? session=null;
         string source="";
         while(candidates.Count>0&&!budget.IsCancellationRequested)
@@ -114,6 +121,7 @@ internal sealed class MediaService : IDisposable
             {
                 using var probe=CancellationTokenSource.CreateLinkedTokenSource(budget);
                 probe.CancelAfter(TimeSpan.FromMilliseconds(1250));
+                var metadataVersion=Interlocked.Read(ref _artworkNotification);
                 var initial=await candidate.TryGetMediaPropertiesAsync().AsTask(probe.Token);
                 if(_transportClosed||!ReferenceEquals(_manager,managerInUse))return null;
                 if(string.IsNullOrWhiteSpace(initial?.Title))continue;
@@ -134,6 +142,7 @@ internal sealed class MediaService : IDisposable
                     (reported,raw,updated)=(0,-1,default);
                 }
                 source=candidate.SourceAppUserModelId??"";
+                artworkReadVersion=metadataVersion;
                 props=initial;
                 play=playback;
                 session=candidate;
@@ -158,7 +167,9 @@ internal sealed class MediaService : IDisposable
         SelectSession(session);
         if(session==null||props==null||play==null)
         {
-            _artworkCts?.Cancel();_coverKey="";_cover=null;_previousAlbumCover=null;_lastReported=null;
+            var artwork=_artworkCts;_artworkCts=null;artwork?.Cancel();
+            ResetArtworkConfirmation();
+            _coverKey="";_currentArtwork=null;_previousTrackArtwork=null;_lastReported=null;_artworkNeedsRefresh=false;
             _timelineIdentity.Reset();
             _lastTimelineStatus=null;
             return null;
@@ -177,7 +188,8 @@ internal sealed class MediaService : IDisposable
         var coverKey=MediaRules.TrackKey(source,title,artist,album,0);
         var kind=MediaRules.Classify(props.PlaybackType?.ToString());
         var site=BrowserMediaSite.Unknown;
-        if(MediaRules.IsBrowser(source))
+        var browserSource=MediaRules.IsBrowser(source);
+        if(browserSource)
         {
             site=BrowserMediaSites.FromMetadata(props.Subtitle,props.Artist,props.AlbumTitle,props.AlbumArtist);
             var readClock=App.Instance.Prefs.BrowserPlaybackFallback&&kind!=PlaybackKind.Video&&site!=BrowserMediaSite.Video&&
@@ -207,31 +219,42 @@ internal sealed class MediaService : IDisposable
             _lastTimelineStatus=identity.Status;
         }
         var key=MediaRules.TrackKey(source,title,artist,album,duration);
+        var artworkEvent=Interlocked.Read(ref _artworkNotification);
         if(coverKey!=_coverKey){
             var previousLoad=_artworkCts;_artworkCts=null;previousLoad?.Cancel();
-            var sameAlbum=_lastReported is {} albumTrack&&albumTrack.Source==source&&albumTrack.Artist==artist&&
-                !string.IsNullOrWhiteSpace(artist)&&!string.IsNullOrWhiteSpace(album)&&albumTrack.Album==album;
-            if(_lastReported is {} lastTrack&&!string.IsNullOrWhiteSpace(lastTrack.Album)&&!string.IsNullOrWhiteSpace(album)&&
-                !StringComparer.OrdinalIgnoreCase.Equals(lastTrack.Album,album))
-                _previousAlbumCover=_cover??_previousAlbumCover;
-            else if(_cover!=null)_previousAlbumCover=null;
-            _coverKey=coverKey;_artworkAttempts=0;_retryArtworkAt=0;
-            _artworkNeedsRefresh=!_artworkCache.TryGetValue(coverKey,out var cached);
-            if(!_artworkNeedsRefresh)(_cover,_accent,_secondaryAccent)=cached;
-            else if(!sameAlbum)
+            ResetArtworkConfirmation();
+            var lastTrack=_lastReported;
+            var sameSource=lastTrack?.Source==source;
+            var albumKnown=!string.IsNullOrWhiteSpace(album);
+            var sameAlbum=sameSource&&lastTrack!=null&&!string.IsNullOrWhiteSpace(artist)&&lastTrack.Artist==artist&&
+                albumKnown&&StringComparer.OrdinalIgnoreCase.Equals(lastTrack.Album,album);
+            var sameRecording=sameSource&&lastTrack!=null&&lastTrack.Title==title&&
+                (lastTrack.Artist==artist||string.IsNullOrWhiteSpace(artist)||string.IsNullOrWhiteSpace(lastTrack.Artist))&&
+                (!albumKnown||string.IsNullOrWhiteSpace(lastTrack.Album)||sameAlbum)&&
+                MediaRules.CanRetainMediaFields(lastTrack.Duration,reported);
+            var canReuse=sameAlbum||browserSource&&sameRecording;
+            if(lastTrack!=null&&MediaRules.GuardPreviousArtwork(browserSource,canReuse,lastTrack.Album,album))
+                _previousTrackArtwork=_currentArtwork??_previousTrackArtwork;
+            else if(!sameRecording)
+                _previousTrackArtwork=null;
+            _coverKey=coverKey;_coverEventVersion=artworkEvent;_artworkAttempts=0;_retryArtworkAt=0;
+            if(_artworkCache.TryGetValue(coverKey,out var cached)&&!cached.CatalogVerified&&MatchesPreviousArtwork(cached,browserSource))
             {
-                _cover=null;
-                var fallback=CoverPalette.Extract([]);
-                _accent=Color.FromArgb(255,fallback.Primary.R,fallback.Primary.G,fallback.Primary.B);
-                _secondaryAccent=Color.FromArgb(255,fallback.Secondary.R,fallback.Secondary.G,fallback.Secondary.B);
+                _artworkCache.Remove(coverKey);
+                cached=null;
             }
+            _artworkNeedsRefresh=browserSource||cached==null;
+            _currentArtwork=cached??(canReuse?_currentArtwork:null);
             App.Trace("media-latency",$"metadata read={System.Diagnostics.Stopwatch.GetElapsedTime(readAt).TotalMilliseconds:F1}ms event={(_changeAt==0?-1:System.Diagnostics.Stopwatch.GetElapsedTime(_changeAt).TotalMilliseconds):F1}ms");
         }
-        var artworkEvent=Interlocked.Read(ref _artworkNotification);
         if(_coverEventVersion!=artworkEvent)
         {
             _coverEventVersion=artworkEvent;
-            if(_artworkAttempts>=4){_artworkAttempts=0;_retryArtworkAt=Environment.TickCount64+1200;}
+            if((browserSource&&!_artworkNeedsRefresh)||(_artworkNeedsRefresh&&_artworkAttempts>=4))
+            {
+                _artworkNeedsRefresh=true;_artworkAttempts=0;
+                _retryArtworkAt=Environment.TickCount64+(browserSource?250:1200);
+            }
         }
         if(_artworkNeedsRefresh&&_artworkCts==null&&Environment.TickCount64>=_retryArtworkAt)
         {
@@ -239,17 +262,29 @@ internal sealed class MediaService : IDisposable
             _artworkCts=work;
             _artworkAttempts=Math.Min(4,_artworkAttempts+1);
             _retryArtworkAt=Environment.TickCount64+(_artworkAttempts<4?1200:15000);
-            _=LoadArtwork(coverKey,props,work);
+            _=LoadArtwork(coverKey,props,work,browserSource,artworkReadVersion);
+        }
+        if(_ambiguousArtworkPixels!=null&&!_catalogArtworkTried&&_currentArtwork==null&&_artworkAttempts>=2&&
+            App.Instance.Prefs.AutoLyrics&&_timelineIdentity.IsVerified&&duration>0&&
+            !string.IsNullOrWhiteSpace(artist)&&kind==PlaybackKind.Music&&site==BrowserMediaSite.Music)
+        {
+            _catalogArtworkTried=true;
+            var lookup=new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            _catalogArtworkCts=lookup;
+            _=ConfirmSharedArtwork(coverKey,new(key,title,artist,album,source,duration,DateTimeOffset.UtcNow),lookup);
         }
         var position=(!identity.UseTimeline||updated.Year<2000)&&retained?.Key==key?
             retained.LivePosition:identity.UseTimeline?MediaRules.Position(raw,duration,playing,rate,updated,DateTimeOffset.Now):0;
         var controls=play.Controls;
-        return _lastReported=new(title,artist,album,source,playing,position,duration,_cover,_accent,key,new(controls.IsPlayPauseToggleEnabled,controls.IsPreviousEnabled,controls.IsNextEnabled,controls.IsPlaybackPositionEnabled,controls.IsShuffleEnabled,controls.IsRepeatEnabled),play.IsShuffleActive,play.AutoRepeatMode?.ToString(),_secondaryAccent,System.Diagnostics.Stopwatch.GetTimestamp(),rate,kind,site,_timelineIdentity.IsVerified);
+        var artworkNow=_currentArtwork;
+        return _lastReported=new(title,artist,album,source,playing,position,duration,artworkNow?.Bytes,artworkNow?.Primary??NeutralArtwork.Primary,key,new(controls.IsPlayPauseToggleEnabled,controls.IsPreviousEnabled,controls.IsNextEnabled,controls.IsPlaybackPositionEnabled,controls.IsShuffleEnabled,controls.IsRepeatEnabled),play.IsShuffleActive,play.AutoRepeatMode?.ToString(),artworkNow?.Secondary??NeutralArtwork.Secondary,System.Diagnostics.Stopwatch.GetTimestamp(),rate,kind,site,_timelineIdentity.IsVerified);
     }
-    private async Task LoadArtwork(string key,GlobalSystemMediaTransportControlsSessionMediaProperties properties,CancellationTokenSource work)
+    private async Task LoadArtwork(string key,GlobalSystemMediaTransportControlsSessionMediaProperties properties,
+        CancellationTokenSource work,bool browserSource,long artworkEvent)
     {
         var started=System.Diagnostics.Stopwatch.GetTimestamp();
         var token=work.Token;
+        bool NewerMetadataArrived()=>browserSource&&artworkEvent!=Interlocked.Read(ref _artworkNotification);
         try{
             // The WinRT thumbnail getter can wait for the player to marshal its
             // stream reference. Keep that wait away from the WinUI dispatcher.
@@ -268,20 +303,87 @@ internal sealed class MediaService : IDisposable
             using var reader=new DataReader(stream.GetInputStreamAt(0));
             if(await reader.LoadAsync((uint)stream.Size).AsTask(token)!=(uint)stream.Size)return;
             var bytes=new byte[(int)stream.Size];reader.ReadBytes(bytes);
-            if(MediaRules.ArtworkMatchesPreviousAlbum(_previousAlbumCover,bytes))return;
-            if(_cover is {} currentCover&&currentCover.AsSpan().SequenceEqual(bytes))bytes=currentCover;
-            var pair=await Palette(bytes);token.ThrowIfCancellationRequested();
-            if(key!=_coverKey)return;
-            if(_artworkCache.Count>=8)_artworkCache.Remove(_artworkCache.Keys.First());
-            _artworkCache[key]=(bytes,pair.Primary,pair.Secondary);
-            (_cover,_accent,_secondaryAccent)=(bytes,pair.Primary,pair.Secondary);_previousAlbumCover=null;
+            if(key!=_coverKey||!ReferenceEquals(_artworkCts,work))return;
+            if(NewerMetadataArrived())return;
+            if(_currentArtwork is {} currentCover&&currentCover.Bytes.AsSpan().SequenceEqual(bytes))
+            {
+                _artworkNeedsRefresh=false;
+                return;
+            }
+            if(MediaRules.ArtworkMatchesPreviousAlbum(_previousTrackArtwork?.Bytes,bytes))
+            {
+                if(_currentArtwork?.CatalogVerified==true){_artworkNeedsRefresh=false;return;}
+                if(browserSource)_ambiguousArtworkPixels=_previousTrackArtwork!.Pixels;
+                App.Trace("media-artwork","ignored previous-track thumbnail");
+                return;
+            }
+            var artwork=await DecodeArtwork(bytes);token.ThrowIfCancellationRequested();
+            if(key!=_coverKey||!ReferenceEquals(_artworkCts,work)||NewerMetadataArrived())return;
+            if(MatchesPreviousArtwork(artwork,browserSource))
+            {
+                if(_currentArtwork?.CatalogVerified==true){_artworkNeedsRefresh=false;return;}
+                if(browserSource)_ambiguousArtworkPixels=artwork.Pixels;
+                App.Trace("media-artwork","ignored previous-track image after decoding");
+                return;
+            }
+            AcceptArtwork(key,artwork);
             _artworkNeedsRefresh=false;
             App.Trace("media-latency",$"artwork {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}ms");
             Changed?.Invoke();
         }catch(OperationCanceledException){}catch(Exception ex){App.Log("media artwork",ex);}
         finally
         {
-            if(ReferenceEquals(_artworkCts,work))_artworkCts=null;
+            if(ReferenceEquals(_artworkCts,work))
+            {
+                _artworkCts=null;
+                if(NewerMetadataArrived())
+                {
+                    _artworkNeedsRefresh=true;
+                    _artworkAttempts=0;
+                    _retryArtworkAt=Environment.TickCount64+250;
+                }
+            }
+            work.Dispose();
+        }
+    }
+    private bool MatchesPreviousArtwork(ArtworkImage artwork,bool browserSource)=>
+        _previousTrackArtwork is {} previous&&
+        (MediaRules.ArtworkMatchesPreviousAlbum(previous.Bytes,artwork.Bytes)||
+            browserSource&&MediaRules.SameArtworkPixels(previous.Pixels,artwork.Pixels));
+
+    private void AcceptArtwork(string key,ArtworkImage artwork)
+    {
+        if(!_artworkCache.ContainsKey(key)&&_artworkCache.Count>=8)_artworkCache.Remove(_artworkCache.Keys.First());
+        _artworkCache[key]=artwork;
+        _currentArtwork=artwork;
+    }
+
+    private void ResetArtworkConfirmation()
+    {
+        var lookup=_catalogArtworkCts;_catalogArtworkCts=null;lookup?.Cancel();
+        _ambiguousArtworkPixels=null;_catalogArtworkTried=false;
+    }
+
+    private async Task ConfirmSharedArtwork(string key,LyricLibraryEntry track,CancellationTokenSource work)
+    {
+        var token=work.Token;
+        try
+        {
+            if(await OnlineLyricCatalog.FindArtwork(track,token,requireDuration:true) is not {} bytes)return;
+            var artwork=await DecodeArtwork(bytes);
+            token.ThrowIfCancellationRequested();
+            if(key!=_coverKey||_lastReported is not {Kind:PlaybackKind.Music,BrowserSite:BrowserMediaSite.Music,TimelineVerified:true} current||
+                current.Key!=track.Key||!ReferenceEquals(_catalogArtworkCts,work)||_currentArtwork!=null||
+                !MediaRules.SameArtworkPixels(_ambiguousArtworkPixels,artwork.Pixels))return;
+            AcceptArtwork(key,artwork with{CatalogVerified=true});
+            App.Trace("media-artwork","catalog confirmed shared cover for current recording");
+            Changed?.Invoke();
+        }
+        catch(OperationCanceledException){}
+        catch(Exception ex){App.Log("media artwork catalog",ex);}
+        finally
+        {
+            if(ReferenceEquals(_catalogArtworkCts,work))_catalogArtworkCts=null;
             work.Dispose();
         }
     }
@@ -423,6 +525,7 @@ internal sealed class MediaService : IDisposable
     }
     private void OnMediaPropertiesChanged(GlobalSystemMediaTransportControlsSession sender,MediaPropertiesChangedEventArgs args)
     {
+        if(sender!=Session)return;
         Interlocked.Increment(ref _artworkNotification);
         Interlocked.Increment(ref _browserOriginRevision);
         OnChanged(sender,args);
@@ -488,14 +591,23 @@ internal sealed class MediaService : IDisposable
         }
         _seekCts?.Cancel();
         _artworkCts?.Cancel();
+        ResetArtworkConfirmation();
         ResetManager();
         Changed=null;
     }
-    internal static async Task<(Color Primary,Color Secondary)> Palette(byte[] bytes)
+    private static async Task<ArtworkImage> DecodeArtwork(byte[] bytes)
     {
         using var stream=new InMemoryRandomAccessStream();using(var writer=new DataWriter(stream)){writer.WriteBytes(bytes);await writer.StoreAsync();writer.DetachStream();}
         stream.Seek(0);var decoder=await BitmapDecoder.CreateAsync(stream);
         var pixels=(await decoder.GetPixelDataAsync(BitmapPixelFormat.Rgba8,BitmapAlphaMode.Straight,new BitmapTransform{ScaledWidth=32,ScaledHeight=32},ExifOrientationMode.IgnoreExifOrientation,ColorManagementMode.DoNotColorManage)).DetachPixelData();
-        var pair=CoverPalette.Extract(pixels);return (Color.FromArgb(255,pair.Primary.R,pair.Primary.G,pair.Primary.B),Color.FromArgb(255,pair.Secondary.R,pair.Secondary.G,pair.Secondary.B));
+        var colors=ArtworkColors(pixels);
+        return new(bytes,pixels,colors.Primary,colors.Secondary);
+    }
+
+    private static (Color Primary,Color Secondary) ArtworkColors(ReadOnlySpan<byte> pixels)
+    {
+        var pair=CoverPalette.Extract(pixels);
+        return (Color.FromArgb(255,pair.Primary.R,pair.Primary.G,pair.Primary.B),
+            Color.FromArgb(255,pair.Secondary.R,pair.Secondary.G,pair.Secondary.B));
     }
 }

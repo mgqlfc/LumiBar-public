@@ -53,6 +53,26 @@ internal static class MediaRules
     internal static bool ArtworkMatchesPreviousAlbum(byte[]? previous,byte[] incoming)=>
         previous!=null&&previous.AsSpan().SequenceEqual(incoming);
 
+    internal static bool GuardPreviousArtwork(bool browser,bool canReuse,string? previousAlbum,string album)=>
+        !canReuse&&(browser||!string.IsNullOrWhiteSpace(previousAlbum)&&!string.IsNullOrWhiteSpace(album)&&
+            !StringComparer.OrdinalIgnoreCase.Equals(previousAlbum,album));
+
+    internal static bool SameArtworkPixels(ReadOnlySpan<byte> first,ReadOnlySpan<byte> second)
+    {
+        if(first.IsEmpty||first.Length!=second.Length||first.Length%4!=0)return false;
+        var error=0L;
+        var changed=0;
+        for(var i=0;i<first.Length;i+=4)
+        {
+            var difference=Math.Abs(first[i]-second[i])+Math.Abs(first[i+1]-second[i+1])+
+                Math.Abs(first[i+2]-second[i+2])+Math.Abs(first[i+3]-second[i+3]);
+            error+=difference;
+            if(difference>24)changed++;
+        }
+        var pixels=first.Length/4;
+        return error<=8L*pixels&&20L*changed<=pixels;
+    }
+
     internal static bool CanRetainMediaFields(double acceptedDuration,double reportedDuration)=>
         !(acceptedDuration>0&&reportedDuration>0)||MediaTimelineIdentity.SameDuration(acceptedDuration,reportedDuration);
 

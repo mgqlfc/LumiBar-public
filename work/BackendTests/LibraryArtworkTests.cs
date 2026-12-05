@@ -19,6 +19,10 @@ internal static class LibraryArtworkTests
         Check(OnlineLyricCatalog.ArtworkMatches(track with{Album=""},"Song A","Artist","Album",181)&&
             !OnlineLyricCatalog.ArtworkMatches(track with{Album=""},"Song A","Artist","Album",210)&&
             !OnlineLyricCatalog.ArtworkMatches(track with{Album="",Duration=0},"Song A","Artist","Album",180),"Album-less artwork requires matching recording duration");
+        Check(OnlineLyricCatalog.ArtworkMatches(track,"Song A","Artist","Album",181,requireDuration:true)&&
+            !OnlineLyricCatalog.ArtworkMatches(track,"Song A","Artist","Album",185,requireDuration:true)&&
+            !OnlineLyricCatalog.ArtworkMatches(track,"Song A","Artist","Album",null,requireDuration:true),
+            "Confirming shared live artwork requires the exact recording even when album metadata agrees");
         foreach(var url in new[]{"https://p1.music.126.net/album.jpg","https://y.gtimg.cn/music/photo_new/cover.jpg"})
             Check(OnlineLyricCatalog.TrustedArtworkUri(new Uri(url)),"Known HTTPS artwork CDN accepted: "+url);
         foreach(var url in new[]{"http://p1.music.126.net/album.jpg","https://p1.music.126.net.evil.example/image.jpg",

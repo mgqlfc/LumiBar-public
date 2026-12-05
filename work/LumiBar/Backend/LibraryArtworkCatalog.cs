@@ -5,9 +5,11 @@ namespace LumiBar;
 
 internal static partial class OnlineLyricCatalog
 {
-    internal static bool ArtworkMatches(LyricLibraryEntry track,string title,string artist,string album,double? duration)=>
+    internal static bool ArtworkMatches(LyricLibraryEntry track,string title,string artist,string album,double? duration,
+        bool requireDuration=false)=>
         LyricMatchScore.Same(track.Title,title)&&LyricMatchScore.Same(track.Artist,artist)&&
-        (!string.IsNullOrWhiteSpace(track.Album)?LyricMatchScore.Same(track.Album,album):
+        (string.IsNullOrWhiteSpace(track.Album)||LyricMatchScore.Same(track.Album,album))&&
+        (!requireDuration&&!string.IsNullOrWhiteSpace(track.Album)||
             double.IsFinite(track.Duration)&&track.Duration>0&&duration is >0&&double.IsFinite(duration.Value)&&Math.Abs(track.Duration-duration.Value)<=2);
 
     internal static bool TrustedArtworkUri(Uri uri)=>uri.IsAbsoluteUri&&uri.Scheme==Uri.UriSchemeHttps&&uri.IsDefaultPort&&
@@ -25,9 +27,12 @@ internal static partial class OnlineLyricCatalog
         return TrustedArtworkUri(uri)?uri:null;
     }
 
-    internal static async Task<byte[]?> FindArtwork(LyricLibraryEntry track,CancellationToken token)
+    internal static Task<byte[]?> FindArtwork(LyricLibraryEntry track,CancellationToken token)=>
+        FindArtwork(track,token,false);
+
+    internal static async Task<byte[]?> FindArtwork(LyricLibraryEntry track,CancellationToken token,bool requireDuration)
     {
-        foreach(var provider in new Func<CancellationToken,Task<Uri?>>[]{ct=>NeteaseArtwork(track,ct),ct=>QqArtwork(track,ct)})
+        foreach(var provider in new Func<CancellationToken,Task<Uri?>>[]{ct=>NeteaseArtwork(track,ct,requireDuration),ct=>QqArtwork(track,ct,requireDuration)})
         {
             token.ThrowIfCancellationRequested();
             using var timeout=CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -54,7 +59,7 @@ internal static partial class OnlineLyricCatalog
         return null;
     }
 
-    private static async Task<Uri?> NeteaseArtwork(LyricLibraryEntry track,CancellationToken token)
+    private static async Task<Uri?> NeteaseArtwork(LyricLibraryEntry track,CancellationToken token,bool requireDuration)
     {
         const string host="https://music.163.com";
         using var search=await Read(host+"/api/search/get/web?s="+Encode(track.Title+" "+track.Artist)+"&type=1&limit=12",token,host+"/");
@@ -62,7 +67,7 @@ internal static partial class OnlineLyricCatalog
         foreach(var song in Array(Property(search.RootElement,"result"),"songs").Take(12))
         {
             var album=Property(song,"album");
-            if(!ArtworkMatches(track,Text(song,"name"),Names(song,"artists"),Text(album,"name"),Seconds(song,"duration",.001)))continue;
+            if(!ArtworkMatches(track,Text(song,"name"),Names(song,"artists"),Text(album,"name"),Seconds(song,"duration",.001),requireDuration))continue;
             if(ArtworkUri(Text(album,"picUrl")) is {} url)return SizedNeteaseArtwork(url);
             if(PositiveId(album,"id") is not {} id)continue;
             using var detail=await Read(host+"/api/album/"+id,token,host+"/");
@@ -78,7 +83,7 @@ internal static partial class OnlineLyricCatalog
         return builder.Uri;
     }
 
-    private static async Task<Uri?> QqArtwork(LyricLibraryEntry track,CancellationToken token)
+    private static async Task<Uri?> QqArtwork(LyricLibraryEntry track,CancellationToken token,bool requireDuration)
     {
         using var search=await Read("https://c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json&w="+
             Encode(track.Title+" "+track.Artist)+"&n=12&p=1&new_json=1",token,"https://y.qq.com/",true);
@@ -86,7 +91,7 @@ internal static partial class OnlineLyricCatalog
         foreach(var song in Array(Property(Property(search.RootElement,"data"),"song"),"list").Take(12))
         {
             var album=Property(song,"album");
-            if(!ArtworkMatches(track,FirstText(song,"name","title"),Names(song,"singer"),Text(album,"name"),Seconds(song,"interval")))continue;
+            if(!ArtworkMatches(track,FirstText(song,"name","title"),Names(song,"singer"),Text(album,"name"),Seconds(song,"interval"),requireDuration))continue;
             var mid=Text(album,"mid");
             if(mid.Length is >0 and <=64&&mid.All(char.IsAsciiLetterOrDigit))
                 return new Uri("https://y.gtimg.cn/music/photo_new/T002R300x300M000"+mid+".jpg");
