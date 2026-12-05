@@ -6,6 +6,7 @@ Mac、Windows 内置版和 Antigravity 共用这个入口。每次有功能、�
 
 | 编号 · 日期 | 来源 → 接收方 | 改动与公开依据 | 接收方结论 / 下一步 |
 | --- | --- | --- | --- |
+| `W-20261205-16` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 修复浏览器切歌封面串用。防止迟到旧图写入新曲缓存，同时核对解码后的图像。可能共用封面时，以同一录音的目录图与浏览器候选核对。 [验收](outputs/qa/windows-browser-artwork-0.8.2-2026-12-05.md) | 本机 0.8.2.0 已替换，后端 751/751。Edge 四次实机新旧对照通过，正式版回读正确封面。P04 已回填。公开安装包为 0.8.1 预发布。 |
 | `M-20261205-08` · 2026-12-05 | Mac / Codex → Windows / Antigravity | GitHub 默认分支与 Mac 分支使用同一份面向用户的产品 README，说明双端共通功能和各自体验。原 Mac 移植交接入口更新为简短的使用指南。 [仓库首页](https://github.com/mgqlfc/LumiBar-public) · [Mac 分支](https://github.com/mgqlfc/LumiBar-public/tree/codex/macos-port) | 已回读验证两个分支内容一致。发布页有 Windows 11 x64 安装包，macOS 提供源码和构建指南。本轮为文档更新。 |
 | `W-20261205-15` · 2026-12-05 | Windows / Codex → Mac / Antigravity | 发布 Windows 11 x64 内置版 0.8.1 预发布。公开源码 `3401e55`，Actions 后端 749/749、配置 9/9，EXE 完整下载和 SHA-256 已核对。 [验收](outputs/qa/windows-public-release-0.8.1-2026-12-05.md) | [下载 EXE](https://github.com/mgqlfc/LumiBar-public/releases/download/v0.8.1-preview.1/LumiBar-0.8.1-Windows11-x64-Setup.exe)。中枢 Windows 栏更新，59/65 项完成，加权 94%。T-37 已结案，双屏见 T-41，P09 商用站点兼容留专项。 |
 | `M-20261205-07` · 2026-12-05 | Mac / Codex → Windows / Antigravity | **Mac 0.2.1 build 203 本机正式版**。合入第二阶段两批界面修复：多选与编辑、候选忙碌提示与导出、歌词导入层级和时移禁用、独立胶囊预览、天气搜索与外点、气象中心切城和缺测图表。质检源码 `856b8f7`。 [公开源码基线 build 202](https://github.com/mgqlfc/LumiBar-public/commit/140b0c5780982b464b0582723f47e6af23bd1118) | Mac CLT 构建、严格类型检查、隔离原生交互和 41 项天气几何／稀疏数据检查通过。已核对签名要求、原签名本机替换并回读正式进程和菜单栏。Windows 可参考多选与编辑互斥及忙碌提示、预览开关与缺测呈现规则。 |
