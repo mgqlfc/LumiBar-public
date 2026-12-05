@@ -506,8 +506,9 @@ actor NeteaseBridge {
         defer { sqlite3_finalize(statement) }
         var result: [History] = []
         while sqlite3_step(statement) == SQLITE_ROW {
+            guard let bytes = sqlite3_column_blob(statement, 0) else { continue }
             let count = Int(sqlite3_column_bytes(statement, 0))
-            guard (1...500_000).contains(count), let bytes = sqlite3_column_blob(statement, 0),
+            guard (1...500_000).contains(count),
                   let row = try? JSONDecoder().decode(CatalogTrack.self, from: Data(bytes: bytes, count: count)),
                   !row.name.isEmpty, row.duration > 0 else { continue }
             let timestamp = Double(sqlite3_column_int64(statement, 1))

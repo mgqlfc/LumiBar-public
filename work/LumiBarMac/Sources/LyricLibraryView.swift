@@ -17,6 +17,7 @@ struct LyricLibraryView: View {
     @ViewState private var lookupTask: Task<Void, Never>?
     @ViewState private var candidates: [RankedLyric] = []
     @ViewState private var candidateSongID: String?
+    @ViewState private var searchedDecisions: [LyricLibraryEntry.Decision]?
     @ViewState private var candidateTitle = ""
     @ViewState private var candidateArtist = ""
     @ViewState private var expandedCandidate: String?
@@ -149,7 +150,7 @@ struct LyricLibraryView: View {
     private var library: LyricLibrary { music.lyricLibrary }
     private var currentID: String? { music.currentLyricLibraryTrack.map { library.id(for: $0) } }
     private var filtersActive: Bool { filter != .all || sourceFilter != nil }
-    private var libraryBusy: Bool { library.loading || deleting || searchingID != nil || batchTask != nil || editingSong != nil }
+    private var libraryBusy: Bool { library.loading || deleting || searchingID != nil || batchTask != nil || editingSong != nil || music.isWritingLocalLyrics }
 
     private var entries: [LyricLibraryEntry] {
         var result = library.entries.values.map(music.displayedLibraryLyrics)
@@ -213,7 +214,7 @@ struct LyricLibraryView: View {
             // Keep the split pane's identity independent of the selected song and detail state.
             ZStack {
                 if let song {
-                    detail(song, alignedHeaderHeight: alignedHeaderHeight).id(song.id)
+                    detail(song, alignedHeaderHeight: alignedHeaderHeight)
                 } else if library.loading {
                     ProgressView("读取本地歌词…")
                 } else if entries.isEmpty {
@@ -974,25 +975,31 @@ struct LyricLibraryView: View {
                 LyricLibraryEditor(session: session, track: currentID == entry.id ? music.track : nil, playbackPosition: {
                     guard currentID == entry.id else { return nil }
                     return music.track?.position(at: .now)
-                }, save: { lines in
+                }, save: { lines, completion in
+                    let finished: (Bool) -> Void = { succeeded in
+                        if succeeded { showSuccess("已保存《\(session.entry.title)》的歌词。") }
+                        editing.finishSave(for: session, succeeded: succeeded)
+                        completion(succeeded)
+                    }
                     if music.previewSpectrum != nil {
                         var sample = entry
                         sample.lines = lines
                         sample.edited = true
                         library.populatePreview(library.entries.values.filter { $0.id != sample.id } + [sample])
                         if currentID == entry.id { music.lyrics = lines }
-                    } else if !music.saveEditedLyrics(lines, for: session.entry) { return false }
-                    showSuccess("已保存《\(session.entry.title)》的歌词。")
-                    editing.session = nil
-                    return true
+                        finished(true)
+                    } else {
+                        music.saveEditedLyrics(lines, for: session.entry, completion: finished)
+                    }
                 }, cancel: editing.cancel)
                 .id(session.entry.id)
             } else {
                 Divider().opacity(0.45)
-                LyricLibraryTimeline(entry: entry, music: music, showTranslation: translated, follow: follow,
+                LyricLibraryTimeline(entry: entry, music: music, window: editing.window, showTranslation: translated, follow: follow,
                                      canSeek: currentID == entry.id && (music.previewSpectrum != nil ||
                                         (music.track?.systemSession == true && SystemMedia.executable != nil)),
                                      seek: { seek(to: $0, in: entry) })
+                    .id(entry.id)
             }
         }.frame(maxHeight: .infinity, alignment: .top)
     }
@@ -1108,6 +1115,7 @@ struct LyricLibraryView: View {
                 }.buttonStyle(.plain).accessibilityAddTraits(follow ? .isSelected : [])
             }
         }
+        .frame(minHeight: 29)
         .controlSize(.small)
     }
 
@@ -1204,12 +1212,11 @@ struct LyricLibraryView: View {
             setInstrumental(!entry.isInstrumental, for: [entry])
         }.disabled(libraryBusy)
         Button("重新匹配") { selectSong(entry.id) { lookUp(entry, rematch: true) } }
-            .disabled(searchingID != nil || batchTask != nil || deleting || entry.locked || entry.isInstrumental ||
-                      !onlineCandidateSearch || editingSong?.id == entry.id)
+            .disabled(!canRematch(entry))
         Button("编辑歌词") { selectSong(entry.id) { startEditing(entry) } }
-            .disabled(searchingID != nil || batchTask != nil || deleting || entry.isInstrumental || editingSong?.id == entry.id)
+            .disabled(libraryBusy || entry.isInstrumental)
         Button("导出歌词…") { selectSong(entry.id) { dialog = .export(entry) } }
-            .disabled(exportingLyrics || (entry.lines.isEmpty && adjustedLyrics.isEmpty) || editingSong?.id == entry.id)
+            .disabled(libraryBusy || exportingLyrics || (entry.lines.isEmpty && adjustedLyrics.isEmpty))
         Divider()
         Button("删除本曲记录…", systemImage: "trash", role: .destructive) {
             confirmingDeletion = DeletionRequest(songs: [entry])
@@ -1280,6 +1287,7 @@ struct LyricLibraryView: View {
         expandedCandidate = nil
         candidateSearchEmpty = false
         candidateLockFailed = false
+        searchedDecisions = nil
         candidateTitle = entry.title
         candidateArtist = entry.artist
         dialog = .candidates(entry)
@@ -1287,8 +1295,9 @@ struct LyricLibraryView: View {
 
     private func candidateDetails(_ entry: LyricLibraryEntry) -> some View {
         let rejected = music.lyricRejections(for: entry.track)
-        let unlisted = rejected.subtracting(entry.decisions.map(\.id)).sorted()
-        let hasSeparateCurrent = !entry.lines.isEmpty && !entry.decisions.contains(where: { $0.id == entry.selectionID })
+        let decisions = searchedDecisions ?? entry.decisions
+        let unlisted = rejected.subtracting(decisions.map(\.id)).sorted()
+        let hasSeparateCurrent = !entry.lines.isEmpty && !decisions.contains(where: { $0.id == entry.selectionID })
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("切换歌词").font(.title2.weight(.semibold))
@@ -1316,7 +1325,7 @@ struct LyricLibraryView: View {
             } else if let status {
                 notice(status)
             }
-            if !hasSeparateCurrent && entry.decisions.isEmpty && unlisted.isEmpty && searchingID != entry.id {
+            if !hasSeparateCurrent && decisions.isEmpty && unlisted.isEmpty && searchingID != entry.id {
                 ContentUnavailableView {
                     Label("没有候选记录", systemImage: "text.magnifyingglass")
                 } description: {
@@ -1329,7 +1338,7 @@ struct LyricLibraryView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if hasSeparateCurrent { currentCandidate(entry) }
-                    ForEach(entry.decisions) { decision in
+                    ForEach(decisions) { decision in
                         candidateRow(decision, marked: rejected.contains(decision.id), entry: entry)
                     }
                     ForEach(unlisted, id: \.self) { id in
@@ -1445,10 +1454,13 @@ struct LyricLibraryView: View {
                 }
                 if (!adopted || !entry.locked), !marked, let match, match.canLock(for: entry.track), music.previewSpectrum == nil {
                     Button("选用") {
-                        if music.lockLyricCandidate(match, for: entry.track) {
-                            dialog = nil
-                            presentFeedback(.success("已锁定这份歌词。"))
-                        } else { candidateLockFailed = true }
+                        music.lockLyricCandidate(match, for: entry.track) { succeeded in
+                            if succeeded { presentFeedback(.success("已锁定这份歌词。")) }
+                            if case .candidates(let open) = dialog, open.id == entry.id {
+                                if succeeded { dialog = nil }
+                                else { candidateLockFailed = true }
+                            }
+                        }
                     }.buttonStyle(.glass).controlSize(.small).disabled(libraryBusy)
                         .help("选用并锁定").accessibilityLabel("选用并锁定")
                 } else if !adopted, !marked, decision.points != nil, music.previewSpectrum != nil {
@@ -1550,6 +1562,8 @@ struct LyricLibraryView: View {
         status = nil
         candidateSearchEmpty = false
         candidateLockFailed = false
+        if keywords != nil { searchedDecisions = [] }
+        else if rematch { searchedDecisions = nil }
         lookupTask = Task {
             defer {
                 searchingID = nil
@@ -1557,7 +1571,10 @@ struct LyricLibraryView: View {
             }
             let result = await music.searchLibraryLyrics(for: entry, rematch: rematch, keywords: keywords)
             guard !Task.isCancelled, selection?.id == entry.id else { return }
-            if !result.candidates.isEmpty {
+            if keywords != nil {
+                searchedDecisions = result.candidates.map(LyricLibraryEntry.Decision.init)
+            }
+            if keywords != nil || !result.candidates.isEmpty {
                 candidates = result.candidates
                 candidateSongID = entry.id
             }
@@ -1810,24 +1827,7 @@ private struct LibraryPlaybackMarker: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onScrollVisibilityChange(threshold: 0.2) { rowIsVisible = $0 }
-        .onAppear { refreshWindow() }
-        .onReceive(Publishers.MergeMany(
-            [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification].map {
-                NotificationCenter.default.publisher(for: $0, object: NSApp)
-            } + [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                 NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
-                 NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification].map {
-                NotificationCenter.default.publisher(for: $0, object: window)
-            }
-        )) { notification in
-            switch notification.name {
-            case NSApplication.didResignActiveNotification, NSWindow.didResignKeyNotification,
-                 NSWindow.didMiniaturizeNotification, NSWindow.willCloseNotification:
-                windowIsActive = false
-            default:
-                refreshWindow()
-            }
-        }
+        .modifier(LibraryWindowActivity(window: window, isActive: $windowIsActive))
     }
 
     private func columns(_ levels: [Double]) -> some View {
@@ -1843,9 +1843,36 @@ private struct LibraryPlaybackMarker: View {
             return min(1, minimum + (1 - minimum) * max(0, peak))
         }
     }
+}
+
+private struct LibraryWindowActivity: ViewModifier {
+    let window: NSWindow?
+    @Binding var isActive: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: window, initial: true) { refreshWindow() }
+            .onReceive(Publishers.MergeMany(
+                [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification].map {
+                    NotificationCenter.default.publisher(for: $0, object: NSApp)
+                } + [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                     NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification].map {
+                    NotificationCenter.default.publisher(for: $0, object: window)
+                }
+            )) { notification in
+                switch notification.name {
+                case NSApplication.didResignActiveNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didMiniaturizeNotification, NSWindow.willCloseNotification:
+                    isActive = false
+                default:
+                    refreshWindow()
+                }
+            }
+    }
 
     private func refreshWindow() {
-        windowIsActive = NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true &&
+        isActive = NSApp.isActive && window?.isKeyWindow == true && window?.isVisible == true &&
             window?.isMiniaturized == false && window?.occlusionState.contains(.visible) == true
     }
 }
@@ -1853,10 +1880,12 @@ private struct LibraryPlaybackMarker: View {
 private struct LyricLibraryTimeline: View {
     let entry: LyricLibraryEntry
     let music: MusicModel
+    let window: NSWindow?
     let showTranslation: Bool
     let follow: Bool
     let canSeek: Bool
     let seek: (Double) -> Void
+    @ViewState private var windowIsActive = false
     @ViewState private var expandedLine: Int?
     @ViewState private var scrollWidth: CGFloat = 450
     @ViewState private var hoveredLine: Int?
@@ -1876,7 +1905,7 @@ private struct LyricLibraryTimeline: View {
 
     var body: some View {
         let activeTrack = music.track.flatMap { music.lyricLibrary.id(for: $0) == entry.id ? $0 : nil }
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: activeTrack?.playing != true)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !windowIsActive || activeTrack?.playing != true)) { context in
             let position = activeTrack?.lyricPosition(at: context.date,
                 offset: music.playbackCalibration + music.lyricOffset(for: entry.id))
             let active = position.flatMap { time in entry.lines.lastIndex(where: { $0.time <= time }) }
@@ -1903,6 +1932,7 @@ private struct LyricLibraryTimeline: View {
                 }
             }
         }
+        .modifier(LibraryWindowActivity(window: window, isActive: $windowIsActive))
     }
 
     private func scroll(to index: Int, in reader: ScrollViewProxy, animated: Bool) {

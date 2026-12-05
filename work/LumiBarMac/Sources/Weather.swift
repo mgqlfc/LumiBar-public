@@ -93,6 +93,7 @@ struct Weather: Codable, Sendable {
         var humidity: Double? = nil
         var pressureHpa: Double? = nil
         var windKmh: Double? = nil
+        var windDirection: Double? = nil
         var windGustKmh: Double? = nil
         var visibilityKm: Double? = nil
         var dewPointC: Double? = nil
@@ -196,6 +197,18 @@ struct Weather: Codable, Sendable {
         let primaryPollutant: PrimaryPollutant?
         let pollutants: [Pollutant]?
         var id: String { time }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            time = try c.decode(String.self, forKey: .time)
+            aqi = try c.decodeIfPresent(Double.self, forKey: .aqi)
+            aqiDisplay = try c.decodeIfPresent(String.self, forKey: .aqiDisplay)
+            standard = try c.decodeIfPresent(String.self, forKey: .standard)
+            indexCode = try c.decodeIfPresent(String.self, forKey: .indexCode)
+            category = try c.decodeIfPresent(String.self, forKey: .category)
+            primaryPollutant = try? c.decodeIfPresent(PrimaryPollutant.self, forKey: .primaryPollutant)
+            pollutants = c.decodeLossyOptionalArray(forKey: .pollutants)
+        }
     }
 
     struct AirQualityDay: Codable, Sendable, Identifiable, Equatable {
@@ -209,6 +222,19 @@ struct Weather: Codable, Sendable {
         let primaryPollutant: PrimaryPollutant?
         let pollutants: [Pollutant]?
         var id: String { start }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            start = try c.decode(String.self, forKey: .start)
+            end = try c.decodeIfPresent(String.self, forKey: .end)
+            aqi = try c.decodeIfPresent(Double.self, forKey: .aqi)
+            aqiDisplay = try c.decodeIfPresent(String.self, forKey: .aqiDisplay)
+            standard = try c.decodeIfPresent(String.self, forKey: .standard)
+            indexCode = try c.decodeIfPresent(String.self, forKey: .indexCode)
+            category = try c.decodeIfPresent(String.self, forKey: .category)
+            primaryPollutant = try? c.decodeIfPresent(PrimaryPollutant.self, forKey: .primaryPollutant)
+            pollutants = c.decodeLossyOptionalArray(forKey: .pollutants)
+        }
     }
 
     struct AirQualityForecast: Codable, Sendable, Equatable {
@@ -556,6 +582,7 @@ struct Weather: Codable, Sendable {
             if copy.humidity == nil { copy.humidity = extra.humidity }
             if copy.pressureHpa == nil { copy.pressureHpa = extra.pressureHpa }
             if copy.windKmh == nil { copy.windKmh = extra.windKmh }
+            if copy.windDirection == nil { copy.windDirection = extra.windDirection }
             if copy.windGustKmh == nil { copy.windGustKmh = extra.windGustKmh }
             if copy.visibilityKm == nil { copy.visibilityKm = extra.visibilityKm }
             if copy.dewPointC == nil { copy.dewPointC = extra.dewPointC }
@@ -625,10 +652,15 @@ struct Weather: Codable, Sendable {
 
     func parseHourDate(_ hour: Hour, cityTimeZone: String?) -> Date? {
         if let ft = hour.forecastTime, let date = WeatherAPI.date(ft) { return date }
-        if let date = WeatherAPI.date(hour.time) { return date }
+        return WeatherAPI.date(hour.time, in: resolvedTimeZone(cityTimeZone: cityTimeZone))
+    }
+
+    func upcomingAirQualityHours(at now: Date, cityTimeZone: String?) -> [AirQualityPoint] {
         let zone = resolvedTimeZone(cityTimeZone: cityTimeZone)
-        let parser = Date.ISO8601FormatStyle(timeZone: zone).year().month().day().time(includingFractionalSeconds: false)
-        return try? parser.parse(hour.time.count == 16 ? hour.time + ":00" : hour.time)
+        return Array((airQualityForecast?.hourly ?? []).lazy.filter {
+            guard let date = WeatherAPI.date($0.time, in: zone) else { return false }
+            return now.timeIntervalSince(date) < 3600
+        }.prefix(24))
     }
 
     struct ChartHourEntry: Sendable {
@@ -657,7 +689,7 @@ struct Weather: Codable, Sendable {
             time: now.ISO8601Format(), temperature: temperature, code: code, rain: nil, isDay: isDay,
             forecastTime: now.ISO8601Format(), conditionText: conditionText,
             feelsLike: feelsLike, humidity: humidity, pressureHpa: pressureHpa,
-            windKmh: wind, windGustKmh: nil, visibilityKm: nil,
+            windKmh: wind, windDirection: windDirection, windGustKmh: nil, visibilityKm: nil,
             dewPointC: nil, cloudCover: nil,
             uvIndex: uvIndex,
             precipitationMm: nil,
@@ -671,13 +703,8 @@ struct Weather: Codable, Sendable {
 
     func displayedHours(at now: Date, cityTimeZone: String?) -> (hours: [Hour], marksFirstAsCurrent: Bool) {
         guard !hours.isEmpty else { return ([], false) }
-        let zone = (hourlyTimeZone ?? cityTimeZone).flatMap(TimeZone.init(identifier:))
-            ?? (source == "MET Norway" ? TimeZone(secondsFromGMT: 0) : nil)
-        let parser = zone.map {
-            Date.ISO8601FormatStyle(timeZone: $0).year().month().day().time(includingFractionalSeconds: false)
-        }
         func start(of hour: Hour) -> Date? {
-            WeatherAPI.date(hour.time) ?? (try? parser?.parse(hour.time.count == 16 ? hour.time + ":00" : hour.time))
+            parseHourDate(hour, cityTimeZone: cityTimeZone)
         }
         let upcoming = hours.filter { hour in
             start(of: hour).map { now.timeIntervalSince($0) < 3600 } ?? true
@@ -692,7 +719,7 @@ struct Weather: Codable, Sendable {
         let current = Hour(time: now.ISO8601Format(), temperature: temperature, code: code, rain: rain, isDay: isDay,
                            forecastTime: now.ISO8601Format(), conditionText: conditionText ?? nextHour?.conditionText,
                            feelsLike: feelsLike, humidity: humidity, pressureHpa: pressureHpa ?? nextHour?.pressureHpa,
-                           windKmh: wind, windGustKmh: nextHour?.windGustKmh, visibilityKm: nextHour?.visibilityKm,
+                           windKmh: wind, windDirection: windDirection, windGustKmh: nextHour?.windGustKmh, visibilityKm: nextHour?.visibilityKm,
                            dewPointC: nextHour?.dewPointC, cloudCover: nextHour?.cloudCover,
                            uvIndex: uvIndex ?? nextHour?.uvIndex,
                            precipitationMm: nextHour?.precipitationMm,
@@ -712,8 +739,33 @@ struct Weather: Codable, Sendable {
         Self.beaufortLevel(forKmh: wind)
     }
 
+    static func nonnegativeReading(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
+    }
+
+    static func forecastDate(_ text: String, calendar: Calendar) -> Date? {
+        let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+    }
+
+    static func forecastDayLabel(for date: Date, now: Date, calendar: Calendar,
+                                 includesDayAfterTomorrow: Bool = false) -> (weekday: String, date: String) {
+        let diff = calendar.dateComponents([.day], from: calendar.startOfDay(for: now), to: calendar.startOfDay(for: date)).day
+        let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        let weekday: String = switch diff {
+        case 0: "今天"
+        case 1: "明天"
+        case 2 where includesDayAfterTomorrow: "后天"
+        default: weekdays[calendar.component(.weekday, from: date) - 1]
+        }
+        let parts = calendar.dateComponents([.month, .day], from: date)
+        return (weekday, "\(parts.month ?? 0)/\(parts.day ?? 0)")
+    }
+
     var aqiCaption: String {
-        guard let aqi else { return "暂无数据" }
+        guard let aqi = Self.nonnegativeReading(aqi) else { return "暂无数据" }
         if let aqiCategory, !aqiCategory.isEmpty { return aqiCategory }
         if aqi <= 50 { return "优" }
         if aqi <= 100 { return aqiStandard == "CN AQI" ? "良" : "中等" }
@@ -755,6 +807,32 @@ struct Weather: Codable, Sendable {
             let event = alert.event.trimmingCharacters(in: .whitespacesAndNewlines)
             guard seen.insert(event).inserted, let notices = noticesByEvent[event] else { return nil }
             return AlertGroup(event: event, level: alert.level, notices: notices)
+        }
+    }
+
+    // Periods from the QWeather proxy retain the provider's raw condition code.
+    static func forecastPeriodCode(_ condition: String?) -> Int? {
+        guard let condition, let code = Int(condition) else { return nil }
+        switch code {
+        case 100, 150: return 0
+        case 101, 102, 151, 152: return 1
+        case 103, 153: return 2
+        case 104: return 3
+        case 302...304: return 95
+        case 300, 301: return 80
+        case 309: return 51
+        case 305: return 61
+        case 306, 314: return 63
+        case 313: return 66
+        case 307...399: return 65
+        case 400: return 71
+        case 407: return 85
+        case 402, 403, 409, 410: return 75
+        case 401...499: return 73
+        case 502, 511, 512, 513: return -1
+        case 503, 504, 507, 508: return -2
+        case 500...515: return 45
+        default: return nil
         }
     }
 
@@ -831,11 +909,18 @@ enum WeatherAPI {
             ?? minuteTimestampFormatter.date(from: text)
     }
 
+    static func date(_ text: String, in timeZone: TimeZone) -> Date? {
+        if let date = date(text) { return date }
+        let parser = Date.ISO8601FormatStyle(timeZone: timeZone).year().month().day().time(includingFractionalSeconds: false)
+        return try? parser.parse(text.count == 16 ? text + ":00" : text)
+    }
+
     static func proxyURL(_ text: String) -> URL? {
-        guard let parts = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
-              parts.scheme == "https", let host = parts.host, !host.isEmpty,
+        guard var parts = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              parts.scheme?.lowercased() == "https", let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil
         else { return nil }
+        parts.scheme = "https"
         return parts.url
     }
 
@@ -935,7 +1020,7 @@ enum WeatherAPI {
 
     private static func openMeteo(_ city: City) async throws -> Weather {
         let currentFields = "is_day,temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m,pressure_msl"
-        let hourlyFields = "is_day,temperature_2m,weather_code,precipitation_probability"
+        let hourlyFields = "is_day,temperature_2m,weather_code,precipitation_probability,wind_direction_10m"
         let dailyFields = "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
         var weather = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         weather.queryItems = coordinates(city) + [
@@ -963,7 +1048,8 @@ enum WeatherAPI {
                   let code: Int = value(hourly, "weather_code", index) else { return nil }
             let day: Int? = value(hourly, "is_day", index)
             return .init(time: time, temperature: temp, code: code,
-                         rain: value(hourly, "precipitation_probability", index), isDay: day.map { $0 == 1 })
+                         rain: value(hourly, "precipitation_probability", index), isDay: day.map { $0 == 1 },
+                         windDirection: value(hourly, "wind_direction_10m", index))
         }
         let daily = root["daily"] as? [String: Any] ?? [:]
         let days = (daily["time"] as? [String] ?? []).enumerated().compactMap { index, date -> Weather.Day? in
@@ -1018,15 +1104,16 @@ enum WeatherAPI {
             return instant?["details"] as? [String: Any]
         }
         let hours = series.compactMap { entry -> Weather.Hour? in
-            guard let date = (entry["time"] as? String).flatMap(Self.date),
-                  let temperature = details(entry)?["air_temperature"] as? Double,
+            guard let timestamp = entry["time"] as? String, let date = Self.date(timestamp),
+                  let instant = details(entry), let temperature = instant["air_temperature"] as? Double,
                   let data = entry["data"] as? [String: Any] else { return nil }
             let summaries = ["next_1_hours", "next_6_hours", "next_12_hours"].compactMap {
                 (data[$0] as? [String: Any])?["summary"] as? [String: Any]
             }
             let symbol = summaries.first?["symbol_code"] as? String ?? ""
             return .init(time: formatter.string(from: date), temperature: temperature, code: metCode(symbol),
-                         rain: nil, isDay: symbol.hasSuffix("_night") ? false : nil)
+                         rain: nil, isDay: symbol.hasSuffix("_night") ? false : nil,
+                         forecastTime: timestamp, windDirection: instant["wind_from_direction"] as? Double)
         }
         guard let first = hours.first, let instant = series.first.flatMap(details),
               let humidity = instant["relative_humidity"] as? Double,

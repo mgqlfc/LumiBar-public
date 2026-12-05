@@ -7,6 +7,8 @@ import SwiftUI
 @Observable
 final class WeatherModel: NSObject, CLLocationManagerDelegate {
     static let favoriteLimit = 30
+    private static let extendedCacheLifetime: TimeInterval = 1800
+    private static let extendedCacheLimit = favoriteLimit + 1
     private static let defaultTintStrength = 0.65
     private enum LocationState { case idle, awaitingAuthorization, requestingCoordinates, resolvingDistrict }
 
@@ -239,8 +241,7 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
                       self.effectiveProxyKey == proxyKey else { return }
                 let canMergeCurrent = self.weatherProxyKey == proxyKey && self.weather?.source == result.source
                 var merged = canMergeCurrent ? (self.weather?.mergingExtended(from: result) ?? result) : result
-                if let cached = extendedCache[cacheKey],
-                   Date.now.timeIntervalSince(cached.fetchedAt) < 1800,
+                if let cached = cachedExtendedForecast(for: cacheKey),
                    cached.weather.source == merged.source {
                     merged = merged.mergingExtended(from: cached.weather)
                 }
@@ -278,11 +279,11 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
         if !force {
             if loadingExtended { return }
             let sameProxy = weatherProxyKey == proxyKey
-            let isFresh = extendedFetchedAt.map { Date.now.timeIntervalSince($0) < 1800 } ?? false
+            let isFresh = extendedFetchedAt.map { Date.now.timeIntervalSince($0) < Self.extendedCacheLifetime } ?? false
             if sameProxy && isFresh && (weather?.hasExtendedData == true || (extendedAttempted && extendedError == nil)) {
                 return
             }
-            if let cached = extendedCache[cacheKey], Date.now.timeIntervalSince(cached.fetchedAt) < 1800 {
+            if let cached = cachedExtendedForecast(for: cacheKey) {
                 let canMergeCurrent = sameProxy && weather?.source == cached.weather.source
                 let merged = canMergeCurrent ? (weather?.mergingExtended(from: cached.weather) ?? cached.weather) : cached.weather
                 extendedFetchedAt = cached.fetchedAt
@@ -302,7 +303,7 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
                 guard self.fetchGeneration == generation, self.city?.id == targetCityID,
                       self.effectiveProxyKey == proxyKey else { return }
                 let fetchedAt = Date.now
-                extendedCache[cacheKey] = (fetchedAt, result)
+                cacheExtendedForecast(result, for: cacheKey, at: fetchedAt)
                 let canMergeCurrent = self.weatherProxyKey == proxyKey && self.weather?.source == result.source
                 let merged = canMergeCurrent ? (weather?.mergingExtended(from: result) ?? result) : result
                 extendedFetchedAt = fetchedAt
@@ -347,6 +348,24 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
             stopLocating()
             locationError = "定位权限不可用，可以在系统设置中开启，或搜索城市。"
         }
+    }
+
+    private func cachedExtendedForecast(for key: ExtendedCacheKey) -> (fetchedAt: Date, weather: Weather)? {
+        pruneExtendedCache(at: .now)
+        return extendedCache[key]
+    }
+
+    private func cacheExtendedForecast(_ result: Weather, for key: ExtendedCacheKey, at now: Date) {
+        pruneExtendedCache(at: now)
+        extendedCache[key] = (now, result)
+        if extendedCache.count > Self.extendedCacheLimit,
+           let oldest = extendedCache.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key {
+            extendedCache.removeValue(forKey: oldest)
+        }
+    }
+
+    private func pruneExtendedCache(at now: Date) {
+        extendedCache = extendedCache.filter { now.timeIntervalSince($0.value.fetchedAt) < Self.extendedCacheLifetime }
     }
 
     private func startLocationTimeout(for stage: LocationState, after delay: Duration) {
@@ -522,13 +541,70 @@ final class MusicModel {
             }
         }
     }
-    private struct LockedLyrics: Codable {
+    private struct LockedLyrics: Codable, Sendable {
         let source: LyricSource
         let candidateID: String
         let lines: [Lyric]
         let translationSource: LyricSource?
     }
-    private static let lyricLockByteLimit = 4_194_304
+    private actor LyricFileStore {
+        func read(for track: Track, keys: [String], readsImport: Bool,
+                  source: LyricSource, rejectedIDs: Set<String>) -> (local: ([Lyric], Bool)?, lock: LockedLyrics?) {
+            guard !Task.isCancelled, let folder = lyricFolder() else { return (nil, nil) }
+            let local = readsImport ? readLocalLyrics(for: track, keys: keys, folder: folder) : nil
+            let lock = source == .automatic || source == .local || Task.isCancelled ? nil : keys.lazy
+                .compactMap { readLyricLock(track, key: $0, folder: folder) }
+                .first { $0.source == source && !rejectedIDs.contains($0.candidateID) }
+            return (local, lock)
+        }
+
+        func importFile(at url: URL, for track: Track, key: String) throws -> ImportedLyrics {
+            guard let format = LocalLyricFile(rawValue: url.pathExtension.lowercased()),
+                  let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+                  let size = values.fileSize, size <= LocalLyricFile.maximumBytes,
+                  let data = try? Data(contentsOf: url), data.count <= LocalLyricFile.maximumBytes else {
+                throw LyricFileError.unreadable
+            }
+            let decoded = format.decode(data)
+            guard Lyric.hasSyncedVocals(in: decoded.lines, for: track, acceptsManualText: decoded.isLumiBarExport || format == .ttml) else {
+                throw LyricFileError.unsynced
+            }
+            try put(data, named: lyricFilename(key, format: format))
+            return ImportedLyrics(lines: decoded.lines, usesFileTimeline: decoded.isLumiBarExport)
+        }
+
+        func saveEdited(_ lines: [Lyric], for track: Track, key: String) throws {
+            guard Lyric.hasSyncedVocals(in: lines, for: track, acceptsManualText: true) else { throw LyricFileError.unsynced }
+            try writeJSON(lines, named: editedLyricFilename(key))
+        }
+
+        func lock(_ selection: LockedLyrics, key: String) throws {
+            try writeJSON(selection, named: lyricCacheKey(key) + ".selected.json")
+        }
+
+        private func writeJSON(_ value: some Encodable, named filename: String) throws {
+            let data = try JSONEncoder().encode(value)
+            guard data.count <= lyricLockByteLimit else { throw LyricFileError.tooLarge }
+            try put(data, named: filename)
+        }
+
+        private func put(_ data: Data, named filename: String) throws {
+            guard let folder = lyricFolder() else { throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: folder.appending(path: filename), options: .atomic)
+        }
+    }
+
+    private enum LyricFileError: Error {
+        case unreadable, unsynced, tooLarge
+    }
+
+    private struct ImportedLyrics: Sendable {
+        let lines: [Lyric]
+        let usesFileTimeline: Bool
+    }
+
+    private let lyricFileStore = LyricFileStore()
+    nonisolated private static let lyricLockByteLimit = 4_194_304
     static let playbackCalibrationRange = -3.0...3.0
     static let capsuleSpectrumResponseRange = 0.5...2.0
     private let defaults: UserDefaults
@@ -538,8 +614,12 @@ final class MusicModel {
     private var lyricsTask: Task<Void, Never>?
     private var importedLyrics: [Lyric] = []
     private var importedLyricsEdited = false
+    private var localLyricsLoaded = false
     private var removedCurrentLyrics: LyricLibraryEntry?
     private var removingLyrics: LyricLibraryEntry?
+    private var localLyricWrites: [UUID: Set<String>] = [:]
+
+    var isWritingLocalLyrics: Bool { !localLyricWrites.isEmpty }
     private var lastSystemSnapshot: SystemMedia.Snapshot?
     @ObservationIgnored private var lastSystemEventSnapshot: SystemMedia.Snapshot?
     @ObservationIgnored private var systemPlaybackRevision: UInt64 = 0
@@ -566,6 +646,7 @@ final class MusicModel {
     private(set) var activeLyricCandidateID: String?
     private(set) var activeLyricTranslationSource: LyricSource?
     private(set) var lyricCandidateLocked = false
+    let appleMusicLogin = AppleMusicLoginSession()
     private(set) var appleMusicLyricConnection = AppleMusicLyrics.Connection.disconnected
 
     private var availableOnlineLyricSources: [LyricSource] {
@@ -641,6 +722,7 @@ final class MusicModel {
     @ObservationIgnored private var compactGlowClock = CompactLyricGlowClock()
     @ObservationIgnored private var expandedGlowClock = LyricGlowClock()
     @ObservationIgnored private var webDurationProbe: Task<Void, Never>?
+    @ObservationIgnored private var urgentWebProbePending = false
     @ObservationIgnored private var lastWebDurationProbe: (track: Track, time: Date)?
     var awaitingTrackNavigation: Bool {
         playbackCommand == .previous || playbackCommand == .next || (trackNavigationDeadline.map { .now < $0 } ?? false)
@@ -835,6 +917,7 @@ final class MusicModel {
             let initial = await SystemMedia.snapshot(using: executable)
             guard !Task.isCancelled else { return }
             if let initial { applySystemSnapshot(initial) }
+            else { handleMissingSystemPlayback() }
             var pending = Data()
             var hasSession = initial?.bundleIdentifier != nil
             for await bytes in stream {
@@ -855,9 +938,7 @@ final class MusicModel {
                         if let current {
                             applySystemSnapshot(current)
                         } else {
-                            lastSystemSnapshot = nil
-                            lastSystemEventSnapshot = nil
-                            select(nil)
+                            handleMissingSystemPlayback()
                         }
                         hasSession = current?.bundleIdentifier != nil
                     }
@@ -874,6 +955,10 @@ final class MusicModel {
         while !Task.isCancelled {
             let interval: Duration = track?.estimatedPosition == true ? .seconds(1) : .milliseconds(2_500)
             do { try await Task.sleep(for: interval) } catch { return }
+            if let current = observedTrack, current.player == .netease, !current.playing,
+               !Self.isRunningNetease(pid: current.pid) {
+                handleMissingSystemPlayback()
+            }
             checkAppleMusicWebPlayback()
             if ignoresCurrentWebPlayback || track?.webDurationVerified == true { continue }
             guard let current = track, current.systemSession, current.playing,
@@ -891,27 +976,57 @@ final class MusicModel {
         }
     }
 
+    private static func isRunningNetease(pid: pid_t) -> Bool {
+        guard pid > 0, let player = NSRunningApplication(processIdentifier: pid) else { return false }
+        return !player.isTerminated && player.bundleIdentifier == Player.netease.rawValue
+    }
+
+    private func handleMissingSystemPlayback() {
+        // NetEase may release Now Playing shortly after publishing its restored pause.
+        // Keep only the track confirmed by that live process, never a history entry.
+        if let current = observedTrack, current.player == .netease, current.systemSession,
+           !current.playing, Self.isRunningNetease(pid: current.pid) { return }
+        if observedTrack != nil { systemPlaybackRevision &+= 1 }
+        lastSystemSnapshot = nil
+        lastSystemEventSnapshot = nil
+        select(nil)
+    }
+
     private func applySystemSnapshot(_ snapshot: SystemMedia.Snapshot, clockOnly: Bool = false) {
         let now = Date.now
         let previous = observedTrack
         var preservesTimeline = false
+        var seeksOnWebPage = false
         var next: Track?
         if clockOnly {
             guard let previous, let calibrated = snapshot.calibrating(previous, at: now) else { return }
             next = calibrated
         } else {
             next = snapshot.track(at: now)
+            if next == nil, snapshot.bundleIdentifier == nil || snapshot.bundleIdentifier == Player.netease.rawValue {
+                handleMissingSystemPlayback()
+                return
+            }
+            if let incoming = next, incoming.player == .netease, !Self.isRunningNetease(pid: incoming.pid) {
+                if let previous, previous.player == .netease, !Self.isRunningNetease(pid: previous.pid) {
+                    handleMissingSystemPlayback()
+                }
+                return
+            }
         }
         if !clockOnly, var incoming = next, AppleMusicWebPlayback.reads(incoming),
            incoming.browserLyricOrigin != .videoSite, incoming.lyricMediaKind != .playbackOnly {
             if let previous, previous.webDurationVerified, AppleMusicWebPlayback.sameTrack(previous, incoming) {
+                if let lastSystemEventSnapshot {
+                    seeksOnWebPage = snapshot.signalsSeek(after: lastSystemEventSnapshot)
+                }
                 incoming.duration = previous.duration
                 incoming.webDurationVerified = true
                 incoming.browserLyricOrigin = .musicSite
                 // MediaRemote may publish a position from a different timeline for this same song.
                 incoming.setPlaybackPosition(previous.position, at: previous.observedAt)
                 incoming.estimatedPosition = true
-            } else if appleMusicLyricConnection.canSearch, let previous,
+            } else if appleMusicLyricConnection.canSearch, let previous, previous.duration > 0,
                       AppleMusicWebPlayback.sameTrack(previous, incoming), incoming.position <= previous.duration {
                 // Firefox may grow the system-reported duration throughout the same web track.
                 incoming.duration = previous.duration
@@ -973,30 +1088,31 @@ final class MusicModel {
         neteaseStatus = next?.player == .netease ? "已通过系统播放连接网易云音乐。"
             : "通过 macOS 正在播放自动识别播放器。"
         select(next, checksAnchorOrder: false)
-        checkAppleMusicWebPlayback()
+        checkAppleMusicWebPlayback(force: seeksOnWebPage)
     }
 
     func checkAppleMusicWebPlayback(force: Bool = false) {
-        guard webDurationProbe == nil, let current = observedTrack, shouldCheckAppleMusicWebPage(current) else { return }
+        guard let current = observedTrack, shouldCheckAppleMusicWebPage(current, acceptsPaused: force) else { return }
+        if webDurationProbe != nil {
+            if force { urgentWebProbePending = true }
+            return
+        }
         if !force, let last = lastWebDurationProbe, AppleMusicWebPlayback.sameTrack(current, last.track),
            Date.now.timeIntervalSince(last.time) < 4 { return }
         lastWebDurationProbe = (current, .now)
         AppleMusicWebPlayback.report("Checking \(current.player.rawValue) for Apple Music")
         webDurationProbe = Task { [weak self] in
+            defer { self?.finishAppleMusicWebProbe() }
             if force {
-                do { try await Task.sleep(for: .milliseconds(120)) } catch {
-                    self?.webDurationProbe = nil
-                    return
-                }
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
             }
             let sample = await Task.detached(priority: .utility) {
                 AppleMusicWebPlayback.sample(for: current)
             }.value
             guard let self else { return }
-            self.webDurationProbe = nil
             AppleMusicWebPlayback.report("Web playback verification returned a sample: \(sample != nil)")
-            guard !Task.isCancelled, let sample,
-                  var latest = self.observedTrack, self.shouldCheckAppleMusicWebPage(latest),
+            guard !Task.isCancelled, !urgentWebProbePending, let sample,
+                  var latest = self.observedTrack, self.shouldCheckAppleMusicWebPage(latest, acceptsPaused: force),
                   AppleMusicWebPlayback.sameTrack(latest, current),
                   latest.playing == current.playing, latest.playbackRate == current.playbackRate else { return }
             let firstVerification = !latest.webDurationVerified
@@ -1011,11 +1127,19 @@ final class MusicModel {
         }
     }
 
-    private func shouldCheckAppleMusicWebPage(_ track: Track) -> Bool {
+    private func finishAppleMusicWebProbe() {
+        webDurationProbe = nil
+        guard urgentWebProbePending else { return }
+        urgentWebProbePending = false
+        guard !Task.isCancelled else { return }
+        checkAppleMusicWebPlayback(force: true)
+    }
+
+    private func shouldCheckAppleMusicWebPage(_ track: Track, acceptsPaused: Bool) -> Bool {
         guard AppleMusicWebPlayback.reads(track),
               track.browserLyricOrigin != .videoSite, track.lyricMediaKind != .playbackOnly else { return false }
         if track.webDurationVerified {
-            return (track.playing || confirmingPlaybackSeeks > 0) && allowsLyrics(for: track)
+            return (track.playing || acceptsPaused || confirmingPlaybackSeeks > 0) && allowsLyrics(for: track)
         }
         if track.browserLyricOrigin == .unverified,
            notchLyrics.onlyAcceptsVerifiedWebMusic || (track.playing && track.lyricMediaKind == .uncertain) { return true }
@@ -1131,7 +1255,7 @@ final class MusicModel {
 
     func connectNetease() {
         guard previewSpectrum == nil else { return }
-        if SystemMedia.executable != nil {
+        if SystemMedia.refreshExecutable() != nil {
             start()
             neteaseStatus = track?.player == .netease ? "已通过系统播放连接网易云音乐。"
                 : "请在网易云音乐里播放一首歌，LumiBar 会通过系统播放会话识别。"
@@ -1162,7 +1286,8 @@ final class MusicModel {
     }
 
     func chooseLyricSource(_ source: LyricSource) {
-        guard previewSpectrum == nil, let track, lyricSourceChoices.contains(source), !isErasingLyrics(for: track) else { return }
+        guard previewSpectrum == nil, let track, lyricSourceChoices.contains(source),
+              !isErasingLyrics(for: track), !isWritingLyrics(for: track) else { return }
         guard clearLyricLocks(for: track) else {
             lyricSourceFeedback = .error("无法取消锁定。")
             return
@@ -1175,49 +1300,55 @@ final class MusicModel {
     }
 
     func unlockLibraryLyrics(for entry: LyricLibraryEntry) -> Bool {
-        guard previewSpectrum == nil, entry.locked, entry.source != .local, clearLyricLocks(for: entry.track) else { return false }
-        setLyricSourcePreference(nil, for: entry.track)
+        guard previewSpectrum == nil, entry.locked, entry.source != .local,
+              !isErasingLyrics(for: entry.track), !isWritingLyrics(for: entry.track), clearLyricLocks(for: entry.track) else { return false }
+        setLyricSourcePreference(.automatic, for: entry.track)
         lyricLibrary.unlock(entry.id)
         if track.map({ lyricLibrary.id(for: $0) }) == entry.id { loadLyrics() }
         return true
     }
 
-    func lockLyricCandidate(_ selection: RankedLyric, for track: Track) -> Bool {
-        let key = lyricLibrary.id(for: track)
-        guard previewSpectrum == nil, !isErasingLyrics(for: track), !isInstrumental(track), selection.canLock(for: track),
-              !lyricRejections(for: track).contains(selection.id),
-              let url = Self.lyricLockURL(key) else { return false }
+    func lockLyricCandidate(_ selection: RankedLyric, for track: Track, completion: @escaping (Bool) -> Void) {
+        guard previewSpectrum == nil, selection.canLock(for: track),
+              !lyricRejections(for: track).contains(selection.id) else { completion(false); return }
+
         let candidate = selection.candidate
         let lock = LockedLyrics(source: candidate.source, candidateID: candidate.id, lines: candidate.lines,
                                 translationSource: selection.translationSource)
-        do {
-            let data = try JSONEncoder().encode(lock)
-            guard data.count <= Self.lyricLockByteLimit else {
-                lyricSourceFeedback = .error("这份歌词过大，无法锁定。")
-                return false
+        writeLocalLyrics(for: track) { [lyricFileStore] key in
+            try await lyricFileStore.lock(lock, key: key)
+        } completion: { key, outcome in
+            if case .failure(let error) = outcome {
+                if self.isCurrentLyricTrack(track) {
+                    self.lyricSourceFeedback = .error((error as? LyricFileError) == .tooLarge
+                        ? "这份歌词过大，无法锁定。" : "无法保存手选歌词。")
+                }
+                completion(false)
+                return
             }
-            try data.write(to: url, options: .atomic)
-        } catch {
-            lyricSourceFeedback = .error("无法保存手选歌词。")
-            return false
+            self.lyricLibrary.unlock(key)
+            self.setLyricSourcePreference(lock.source, for: track)
+            self.rememberLyrics(for: track, lines: lock.lines, source: lock.source, id: lock.candidateID,
+                                translation: lock.translationSource, locked: true, replacingGroup: true)
+            if self.isCurrentLyricTrack(track) {
+                self.lyricsLoading = false
+                self.lyricSourceFeedback = nil
+                self.applyLyricSelection(lock.lines, source: lock.source, id: lock.candidateID,
+                                         translationSource: lock.translationSource, locked: true)
+                if !self.localLyricsLoaded { self.loadLyrics() }
+            }
+            completion(true)
         }
-        lyricLibrary.unlock(key)
-        setLyricSourcePreference(lock.source, for: track)
-        rememberLyrics(for: track, lines: lock.lines, source: lock.source, id: lock.candidateID,
-                       translation: lock.translationSource, locked: true)
-        guard currentTrackAllowsLyrics,
-              self.track.map({ lyricLibrary.id(for: $0) }) == lyricLibrary.id(for: track) else { return true }
-        lyricsTask?.cancel()
-        lyricsTask = nil
-        lyricsLoading = false
-        lyricSourceFeedback = nil
-        applyLyricSelection(lock.lines, source: lock.source, id: lock.candidateID,
-                            translationSource: lock.translationSource, locked: true)
-        return true
     }
 
     func lyricRejections(for track: Track) -> Set<String> {
         Set(lyricKeys(for: track).flatMap { rejectedLyricCandidates[$0] ?? [] })
+    }
+
+    private func hasRejectedLyricLock(for track: Track) -> Bool {
+        guard let stored = lyricLibrary.entries[lyricLibrary.id(for: track)], stored.locked,
+              let selection = stored.selectionID else { return false }
+        return lyricRejections(for: track).contains(selection)
     }
 
     func displayedLibraryLyrics(_ entry: LyricLibraryEntry) -> LyricLibraryEntry {
@@ -1235,7 +1366,7 @@ final class MusicModel {
     }
 
     func setLibraryInstrumental(_ instrumental: Bool, for songs: [LyricLibraryEntry]) {
-        let songs = songs.filter { $0.isInstrumental != instrumental && !libraryEntryIsRemoved($0.track) }
+        let songs = songs.filter { $0.isInstrumental != instrumental && !libraryEntryIsRemoved($0.track) && !isWritingLyrics(for: $0.track) }
         guard !songs.isEmpty else { return }
         let currentID = track.map { lyricLibrary.id(for: $0) }
         let updatesCurrent = songs.contains { $0.id == currentID }
@@ -1253,9 +1384,10 @@ final class MusicModel {
 
     func setLyricMatchRejected(_ rejected: Bool, id: String, for entry: LyricLibraryEntry) {
         let basis = entry.track
-        guard !libraryEntryIsRemoved(basis), let prefix = id.split(separator: ":", maxSplits: 1).first,
+        guard !libraryEntryIsRemoved(basis), !isWritingLyrics(for: basis), let prefix = id.split(separator: ":", maxSplits: 1).first,
               let source = LyricSource(rawValue: String(prefix)), source != .automatic, source != .local else { return }
         let key = lyricLibrary.id(for: basis)
+        let stored = lyricLibrary.entries[key] ?? entry
         var excluded = lyricRejections(for: basis)
         if rejected { guard excluded.insert(id).inserted else { return } }
         else { guard excluded.remove(id) != nil else { return } }
@@ -1269,9 +1401,11 @@ final class MusicModel {
         rejectedLyricCandidates = updated
 
         let playing = track.map { lyricLibrary.id(for: $0) } == key
-        if rejected, [entry.selectionID, playing ? activeLyricCandidateID : nil].contains(id) {
+        if rejected, [stored.selectionID, playing ? activeLyricCandidateID : nil].contains(id) {
             setLyricSourcePreference(nil, for: basis)
             if playing { lyrics = []; lyricsProvider = nil }
+        } else if !rejected, stored.locked, stored.selectionID == id {
+            setLyricSourcePreference(stored.source, for: basis)
         }
         if playing { loadLyrics() }
     }
@@ -1318,47 +1452,34 @@ final class MusicModel {
         picker.begin { [weak self] response in
             MainActor.assumeIsolated {
                 guard response == .OK, let url = picker.url, let self,
-                      !self.isErasingLyrics(for: track), !self.isInstrumental(track),
-                      requestedTrack != nil || (self.currentTrackAllowsLyrics
-                      && self.track.map({ self.lyricLibrary.id(for: $0) }) == self.lyricLibrary.id(for: track))
-                else { return }
-                let feedback = self.importLyricFile(at: url, for: track)
-                if let onResult { onResult(feedback) } else { self.lyricSourceFeedback = feedback }
+                      requestedTrack != nil || self.isCurrentLyricTrack(track) else { return }
+                self.importLyricFile(at: url, for: track) { feedback in
+                    if let onResult { onResult(feedback) }
+                    else if self.isCurrentLyricTrack(track) { self.lyricSourceFeedback = feedback }
+                }
             }
         }
     }
 
-    private func importLyricFile(at url: URL, for track: Track) -> LyricOperationFeedback {
-        guard let format = LocalLyricFile(rawValue: url.pathExtension.lowercased()),
-              let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize, size <= LocalLyricFile.maximumBytes,
-              let data = try? Data(contentsOf: url), data.count <= LocalLyricFile.maximumBytes else {
-            return .error("无法读取这个歌词文件。")
+    private func importLyricFile(at url: URL, for track: Track, completion: @escaping (LyricOperationFeedback) -> Void) {
+        writeLocalLyrics(for: track) { [lyricFileStore] key in
+            try await lyricFileStore.importFile(at: url, for: track, key: key)
+        } completion: { key, outcome in
+            switch outcome {
+            case .failure(let error):
+                switch error as? LyricFileError {
+                case .unreadable: completion(.error("无法读取这个歌词文件。"))
+                case .unsynced: completion(.warning("这个文件没有可用的同步歌词。"))
+                default: completion(.error("无法保存本地歌词。"))
+                }
+            case .success(let imported):
+                let previousOffset = self.lyricOffset(for: key)
+                let usedFileTimeline = imported.usesFileTimeline && previousOffset != 0
+                if usedFileTimeline { self.adjustOffset(-previousOffset, for: key) }
+                self.applySavedLocalLyrics(imported.lines, edited: false, for: track, key: key)
+                completion(.success(usedFileTimeline ? "已导入歌词，采用文件时间轴，本曲时移已归零。" : "已导入本地歌词。"))
+            }
         }
-        let decoded = format.decode(data)
-        guard Lyric.hasSyncedVocals(in: decoded.lines, for: track, acceptsManualText: decoded.isLumiBarExport || format == .ttml) else {
-            return .warning("这个文件没有可用的同步歌词。")
-        }
-        guard let folder = Self.lyricFolder() else { return .error("无法保存本地歌词。") }
-        let key = lyricLibrary.id(for: track)
-        do {
-            try data.write(to: folder.appending(path: Self.lyricFilename(key, format: format)), options: .atomic)
-        } catch { return .error("无法保存本地歌词。") }
-
-        let previousOffset = lyricOffset(for: key)
-        let usedFileTimeline = decoded.isLumiBarExport && previousOffset != 0
-        if usedFileTimeline { adjustOffset(-previousOffset, for: key) }
-        lyricLibrary.unlock(key)
-        setLyricSourcePreference(.local, for: track)
-        if currentTrackAllowsLyrics, self.track.map({ lyricLibrary.id(for: $0) }) == key {
-            removedCurrentLyrics = nil
-            importedLyrics = decoded.lines
-            importedLyricsEdited = false
-            loadLyrics()
-        } else {
-            rememberLyrics(for: track, lines: decoded.lines, source: .local, locked: true)
-        }
-        return .success(usedFileTimeline ? "已导入歌词，采用文件时间轴，本曲时移已归零。" : "已导入本地歌词。")
     }
 
     func libraryEntryIsRemoved(_ track: Track) -> Bool {
@@ -1376,31 +1497,66 @@ final class MusicModel {
         return entry.canGroup(with: LyricLibraryEntry(track: track))
     }
 
-    func saveEditedLyrics(_ lines: [Lyric], for entry: LyricLibraryEntry) -> Bool {
+    func saveEditedLyrics(_ lines: [Lyric], for entry: LyricLibraryEntry, completion: @escaping (Bool) -> Void) {
+        guard previewSpectrum == nil else { completion(false); return }
         let track = entry.track
-        let key = lyricLibrary.id(for: track)
-        guard previewSpectrum == nil, !isErasingLyrics(for: track), !isInstrumental(track),
-              Lyric.hasSyncedVocals(in: lines, for: track, acceptsManualText: true),
-              let folder = Self.lyricFolder(), let data = try? JSONEncoder().encode(lines),
-              data.count <= Self.lyricLockByteLimit else { return false }
-        do {
-            try data.write(to: folder.appending(path: Self.editedLyricFilename(key)), options: .atomic)
-        } catch { return false }
+        writeLocalLyrics(for: track) { [lyricFileStore] key in
+            try await lyricFileStore.saveEdited(lines, for: track, key: key)
+        } completion: { key, outcome in
+            guard case .success = outcome else { completion(false); return }
+            self.applySavedLocalLyrics(lines, edited: true, for: track, key: key)
+            completion(true)
+        }
+    }
+
+    private func applySavedLocalLyrics(_ lines: [Lyric], edited: Bool, for track: Track, key: String) {
         lyricLibrary.unlock(key)
         setLyricSourcePreference(.local, for: track)
-        if currentTrackAllowsLyrics, self.track.map({ lyricLibrary.id(for: $0) }) == key {
+        if isCurrentLyricTrack(track) {
             removedCurrentLyrics = nil
             importedLyrics = lines
-            importedLyricsEdited = true
-            loadLyrics()
+            importedLyricsEdited = edited
+            localLyricsLoaded = true
+            loadLyrics(replacingLocalGroup: true)
         } else {
-            rememberLyrics(for: track, lines: lines, source: .local, locked: true, edited: true)
+            rememberLyrics(for: track, lines: lines, source: .local, locked: true, edited: edited, replacingGroup: true)
         }
-        return true
+    }
+
+    private func isCurrentLyricTrack(_ basis: Track) -> Bool {
+        guard let track, currentTrackAllowsLyrics else { return false }
+        return lyricLibrary.id(for: track) == lyricLibrary.id(for: basis)
+    }
+
+    private func isWritingLyrics(for track: Track) -> Bool {
+        !localLyricWrites.isEmpty && localLyricWrites.values.contains { !$0.isDisjoint(with: lyricKeys(for: track)) }
+    }
+
+    private func writeLocalLyrics<Value: Sendable>(
+        for track: Track, operation: @escaping @Sendable (String) async throws -> Value,
+        completion: @escaping @MainActor (String, Result<Value, any Error>) -> Void
+    ) {
+        let key = lyricLibrary.id(for: track)
+        guard !isErasingLyrics(for: track), !isInstrumental(track), !isWritingLyrics(for: track) else {
+            completion(key, .failure(CocoaError(.fileWriteUnknown)))
+            return
+        }
+        let id = UUID()
+        localLyricWrites[id] = Set(lyricKeys(for: track))
+        if isCurrentLyricTrack(track) {
+            lyricsTask?.cancel()
+            lyricsTask = nil
+        }
+        lyricLibrary.writeLocalLyrics({ try await operation(key) }) { [self] outcome in
+            localLyricWrites[id] = nil
+            if case .failure = outcome, isCurrentLyricTrack(track) { loadLyrics() }
+            completion(key, outcome)
+        }
     }
 
     func deleteLibrarySong(_ entry: LyricLibraryEntry) async -> Bool {
-        guard previewSpectrum == nil, removingLyrics == nil, let folder = Self.lyricFolder() else { return false }
+        guard previewSpectrum == nil, removingLyrics == nil, !isWritingLyrics(for: entry.track) else { return false }
+        let folder = Self.lyricFolderURL
         let current = track.flatMap { matchesRemovedEntry(entry, track: $0) ? $0 : nil }
         let keys = Array(Set(lyricKeys(for: entry.track) + (current.map(lyricKeys(for:)) ?? [])))
         removingLyrics = entry
@@ -1553,9 +1709,9 @@ final class MusicModel {
 
     private func reloadTrackLyrics() {
         guard previewSpectrum == nil else { return }
-        (importedLyrics, importedLyricsEdited) = track.flatMap {
-            allowsLyrics(for: $0) && !isInstrumental($0) ? readLocalLyrics(for: $0) : nil
-        } ?? ([], false)
+        importedLyrics = []
+        importedLyricsEdited = false
+        localLyricsLoaded = false
         loadLyrics()
     }
 
@@ -1650,8 +1806,12 @@ final class MusicModel {
         zip(first, second).reduce(0) { $0 + abs(Int($1.0) - Int($1.1)) } <= first.count * 3
     }
 
-    private func loadLyrics() {
+    private func loadLyrics(replacingLocalGroup: Bool = false) {
         guard previewSpectrum == nil else { return }
+        if let track, isWritingLyrics(for: track) {
+            lyricsLoading = true
+            return
+        }
         lyricsTask?.cancel()
         lyricsTask = nil
         lyricsLoading = false
@@ -1666,13 +1826,40 @@ final class MusicModel {
             return
         }
         guard !libraryEntryIsRemoved(track) else { return }
-        let source = selectedLyricSource
+        let keys = lyricKeys(for: track)
+        let source = lyricSourcePreference(for: track) ?? .automatic
         let rejectedIDs = lyricRejections(for: track)
-        let usesLocalByDefault = source == .automatic && lyricSourcePreference(for: track) != .automatic
-        if (usesLocalByDefault || source == .local) &&
-            Lyric.hasSyncedVocals(in: importedLyrics, for: track, acceptsManualText: true) {
+        let needsImport = !localLyricsLoaded
+        if !needsImport, source == .automatic || source == .local {
+            applyLoadedLyrics(for: track, rejectedIDs: rejectedIDs, saved: nil, replacingLocalGroup: replacingLocalGroup)
+            return
+        }
+        lyricsLoading = true
+        lyricsTask = Task { [weak self, lyricFileStore] in
+            let files = await lyricFileStore.read(for: track, keys: keys, readsImport: needsImport,
+                                                  source: source, rejectedIDs: rejectedIDs)
+            guard let self, !Task.isCancelled, self.track?.key == track.key, self.track?.pid == track.pid,
+                  currentTrackAllowsLyrics, !currentTrackIsInstrumental, !libraryEntryIsRemoved(track) else { return }
+            if let local = files.local {
+                (importedLyrics, importedLyricsEdited) = local
+                localLyricsLoaded = true
+            }
+            lyricsTask = nil
+            lyricsLoading = false
+            applyLoadedLyrics(for: track, rejectedIDs: rejectedIDs, saved: files.lock)
+        }
+    }
+
+    private func applyLoadedLyrics(for track: Track, rejectedIDs: Set<String>, saved: LockedLyrics?,
+                                   replacingLocalGroup: Bool = false) {
+        let source = selectedLyricSource
+        // A rejected locked version is still recoverable until the user replaces it.
+        let preservesRejectedLock = hasRejectedLyricLock(for: track)
+        let usesLocalByDefault = source == .automatic && lyricSourcePreference(for: track) != .automatic && !preservesRejectedLock
+        if (usesLocalByDefault || source == .local), !importedLyrics.isEmpty {
             applyLyricSelection(importedLyrics, source: .local)
-            rememberLyrics(for: track, lines: importedLyrics, source: .local, locked: true, edited: importedLyricsEdited)
+            rememberLyrics(for: track, lines: importedLyrics, source: .local, locked: true,
+                           edited: importedLyricsEdited, replacingGroup: replacingLocalGroup)
             return
         }
         if source == .local {
@@ -1681,9 +1868,7 @@ final class MusicModel {
             lyricSourceFeedback = .warning("本地文件没有可用的同步歌词。")
             return
         }
-        if source != .automatic,
-           let saved = lyricKeys(for: track).lazy.compactMap({ Self.readLyricLock(track, key: $0) })
-               .first(where: { $0.source == source && !rejectedIDs.contains($0.candidateID) }) {
+        if let saved, saved.source == source {
             applyLyricSelection(saved.lines, source: source, id: saved.candidateID,
                                 translationSource: saved.translationSource, locked: true)
             rememberLyrics(for: track, lines: saved.lines, source: source, id: saved.candidateID,
@@ -1701,14 +1886,18 @@ final class MusicModel {
         let sourceOrder = availableOnlineLyricSources
         let usesAutomaticSearch = source == .automatic || (source == .appleMusic && !appleMusicLyricConnection.canSearch)
         let sources = usesAutomaticSearch ? sourceOrder : [source]
+        let verifiedArtist = lyricLibrary.verifiedLyricArtist(for: track)
         lyricsLoading = true
         lyricsTask = Task { [weak self] in
-            let ranked = await LyricLookup.ranked(for: track, sources: sources, sourceOrder: sourceOrder, rejecting: rejectedIDs) { [weak self] result in
+            let ranked = await LyricLookup.ranked(for: track, verifiedArtist: verifiedArtist, sources: sources,
+                                                 sourceOrder: sourceOrder, rejecting: rejectedIDs) { [weak self] result in
                 guard let self, !Task.isCancelled, self.track?.key == track.key, self.track?.pid == track.pid,
                       self.currentTrackAllowsLyrics, !self.currentTrackIsInstrumental, self.lyrics.isEmpty else { return }
                 let candidate = result.candidate
                 self.applyLyricSelection(candidate.lines, source: candidate.source, id: candidate.id)
-                self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id)
+                if !preservesRejectedLock {
+                    self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id)
+                }
             }
             guard let self, !Task.isCancelled, self.track?.key == track.key, self.track?.pid == track.pid,
                   self.currentTrackAllowsLyrics, !self.currentTrackIsInstrumental else { return }
@@ -1718,8 +1907,10 @@ final class MusicModel {
                 let candidate = winner.candidate
                 self.applyLyricSelection(candidate.lines, source: candidate.source, id: candidate.id,
                                          translationSource: winner.translationSource)
-                self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id,
-                                    translation: winner.translationSource, decisions: ranked)
+                if !preservesRejectedLock {
+                    self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id,
+                                        translation: winner.translationSource, decisions: ranked)
+                }
             } else {
                 self.lyrics = []
                 self.lyricsProvider = nil
@@ -1728,7 +1919,7 @@ final class MusicModel {
                 } else if track.lyricMediaKind == .uncertain {
                     self.lyricSourceFeedback = .info("未找到匹配的同步歌词。")
                 }
-                self.rememberLyrics(for: track, lines: [], source: nil, decisions: ranked)
+                if !preservesRejectedLock { self.rememberLyrics(for: track, lines: [], source: nil, decisions: ranked) }
             }
             if sources.contains(.appleMusic) { await self.refreshAppleMusicLyricConnection() }
         }
@@ -1740,39 +1931,46 @@ final class MusicModel {
         guard onlineLyrics, previewSpectrum == nil else { return ([], false) }
         let track = entry.track
         guard !libraryEntryIsRemoved(track), !isInstrumental(track) else { return ([], false) }
-        if let batchScope, !batchScope.contains(libraryRematchGroup(for: lyricLibrary.entries[entry.id] ?? entry)) {
+        if let batchScope,
+           !batchScope.contains(libraryRematchGroup(for: displayedLibraryLyrics(lyricLibrary.entries[entry.id] ?? entry))) {
             return ([], false)
         }
         let order = availableOnlineLyricSources
         let initialRevision = lyricSelectionRevisions[entry.id, default: 0]
         let rejecting = lyricRejections(for: track)
+        let customKeywords = rematch ? nil : keywords.flatMap {
+            $0.title != track.title || $0.artist != track.artist ? $0 : nil
+        }
         let ranked: [RankedLyric]
-        if !rematch, let keywords, (keywords.title != track.title || keywords.artist != track.artist) {
+        if let keywords = customKeywords {
             let query = Track(player: track.player, title: keywords.title, artist: keywords.artist, album: track.album,
                               duration: track.duration, position: 0, playing: false, artworkURL: nil, pid: 0, observedAt: .now)
             ranked = await LyricLookup.ranked(for: query, manualSelectionFor: track, sources: order,
                                              sourceOrder: order, rejecting: rejecting)
         } else {
-            ranked = await LyricLookup.ranked(for: track, sources: order, sourceOrder: order, rejecting: rejecting)
+            ranked = await LyricLookup.ranked(for: track, verifiedArtist: lyricLibrary.verifiedLyricArtist(for: track),
+                                             sources: order, sourceOrder: order, rejecting: rejecting)
         }
         if order.contains(.appleMusic) { await refreshAppleMusicLyricConnection() }
         guard !Task.isCancelled, !libraryEntryIsRemoved(track), !isInstrumental(track),
-              initialRevision == lyricSelectionRevisions[entry.id, default: 0] else { return ([], false) }
-        let current = displayedLibraryLyrics(lyricLibrary.entries[entry.id] ?? entry)
+              !isWritingLyrics(for: track), initialRevision == lyricSelectionRevisions[entry.id, default: 0] else { return ([], false) }
+        let stored = lyricLibrary.entries[entry.id] ?? entry
+        let current = displayedLibraryLyrics(stored)
         let canReplace = batchScope.map { $0.contains(libraryRematchGroup(for: current)) } ?? !current.locked
         guard rematch, onlineLyrics, canReplace,
               lyricLibrary.id(for: track) == entry.id,
               let winner = ranked.first(where: { $0.score != nil }) else {
-            if batchScope == nil { lyricLibrary.recordDecisions(ranked, for: entry) }
+            if batchScope == nil, customKeywords == nil, lyricLibrary.id(for: track) == entry.id {
+                lyricLibrary.recordDecisions(ranked, for: entry)
+            }
             return (ranked, false)
         }
+        guard clearLyricLocks(for: track) else { return (ranked, false) }
         let candidate = winner.candidate
-        // An explicit automatic preference keeps a replaced local file available without reselecting it on the next play.
-        let preference = lyricSourcePreference(for: track)
-        let replacesLocal = current.source == .local || preference == .local || preference == .automatic
-        setLyricSourcePreference(replacesLocal ? .automatic : nil, for: track)
+        // Preserve local imports for explicit selection without restoring them after an online rematch.
+        setLyricSourcePreference(.automatic, for: track)
         rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id,
-                       translation: winner.translationSource, decisions: ranked, replacingGroup: batchScope != nil)
+                       translation: winner.translationSource, decisions: ranked, replacingGroup: true)
         if currentTrackAllowsLyrics, self.track.map({ lyricLibrary.id(for: $0) }) == entry.id {
             lyricsTask?.cancel()
             lyricsTask = nil
@@ -1829,9 +2027,9 @@ final class MusicModel {
         lyricFolder()?.appending(path: lyricCacheKey(key) + ".selected.json")
     }
 
-    private static func readLyricLock(_ track: Track, key: String) -> LockedLyrics? {
-        guard let url = lyricLockURL(key),
-              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.lyricLockByteLimit,
+    nonisolated private static func readLyricLock(_ track: Track, key: String, folder: URL) -> LockedLyrics? {
+        let url = folder.appending(path: lyricCacheKey(key) + ".selected.json")
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.lyricLockByteLimit,
               let data = try? Data(contentsOf: url),
               let saved = try? JSONDecoder().decode(LockedLyrics.self, from: data),
               Lyric.hasSyncedVocals(in: saved.lines, for: track) else { return nil }
@@ -1847,37 +2045,40 @@ final class MusicModel {
         return await PlayerBridge.artwork(for: track)
     }
 
-    private static func lyricFolder() -> URL? {
-        guard let root = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                     appropriateFor: nil, create: true) else { return nil }
-        let folder = root.appending(path: "LumiBar/Lyrics")
+    nonisolated private static var lyricFolderURL: URL {
+        URL.applicationSupportDirectory.appending(path: "LumiBar/Lyrics")
+    }
+
+    nonisolated private static func lyricFolder() -> URL? {
+        let folder = lyricFolderURL
         do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
         catch { return nil }
         return folder
     }
 
-    private static func lyricFilename(_ key: String, format: LocalLyricFile) -> String {
+    nonisolated private static func lyricFilename(_ key: String, format: LocalLyricFile) -> String {
         lyricCacheKey(key) + "." + format.rawValue
     }
 
-    private static func editedLyricFilename(_ key: String) -> String {
+    nonisolated private static func editedLyricFilename(_ key: String) -> String {
         lyricCacheKey(key) + ".edited.json"
     }
 
-    private static func localLyricFiles(for key: String) -> [(name: String, format: LocalLyricFile?)] {
+    nonisolated private static func localLyricFiles(for key: String) -> [(name: String, format: LocalLyricFile?)] {
         [(editedLyricFilename(key), nil)] + LocalLyricFile.allCases.map { (lyricFilename(key, format: $0), $0) }
     }
 
-    private func readLocalLyrics(for track: Track) -> ([Lyric], Bool) {
-        guard let folder = Self.lyricFolder() else { return ([], false) }
-        let files = lyricKeys(for: track).flatMap(Self.localLyricFiles).compactMap { name, format -> (URL, LocalLyricFile?, Date)? in
+    nonisolated private static func readLocalLyrics(for track: Track, keys: [String], folder: URL) -> ([Lyric], Bool) {
+        let files = keys.flatMap(Self.localLyricFiles).compactMap { name, format -> (URL, LocalLyricFile?, Date)? in
             let url = folder.appending(path: name)
             guard let info = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
                   let size = info.fileSize, size <= (format == nil ? Self.lyricLockByteLimit : LocalLyricFile.maximumBytes) else { return nil }
             return (url, format, info.contentModificationDate ?? .distantPast)
         }.sorted { $0.2 > $1.2 }
         for (file, format, _) in files {
-            guard let data = try? Data(contentsOf: file) else { continue }
+            guard !Task.isCancelled else { break }
+            let limit = format == nil ? Self.lyricLockByteLimit : LocalLyricFile.maximumBytes
+            guard let data = try? Data(contentsOf: file), data.count <= limit else { continue }
             let decoded = format?.decode(data)
             let lines = decoded?.lines ?? (try? JSONDecoder().decode([Lyric].self, from: data)) ?? []
             let edited = format == nil

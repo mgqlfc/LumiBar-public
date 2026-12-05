@@ -6,6 +6,7 @@ final class HDRLyricView: NSView {
     private static let linearRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
     private static let headroom: Float = 1.4
     private let inkLayer = CALayer()
+    private var drawingOnScreen: (() -> Void)?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -32,32 +33,52 @@ final class HDRLyricView: NSView {
         ])
     }
 
-    func render(size: CGSize, color: NSColor, drawing: (CGContext, CGColor) -> Void) {
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        guard let window else { clearPixels(); return }
+        NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
+                                               name: NSWindow.didChangeScreenNotification, object: window)
+        drawingOnScreen?()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        drawingOnScreen?()
+    }
+
+    @objc private func screenChanged() {
+        drawingOnScreen?()
+    }
+
+    func render(size: CGSize, color: NSColor, drawing: @escaping (CGContext, CGColor) -> Void) {
         guard let ink = Self.highlightColor(color) else { clear(); return }
-        render(size: size) { drawing($0, ink) }
+        drawingOnScreen = { [weak self] in
+            self?.render(size: size) { drawing($0, ink) }
+        }
+        drawingOnScreen?()
     }
 
     func render(size: CGSize, drawing: (CGContext) -> Void) {
-        let screen = window?.screen ?? NSScreen.main
-        guard let screen, screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1,
-              size.width > 0, size.height > 0 else { clear(); return }
-        let scale = window?.backingScaleFactor ?? screen.backingScaleFactor
+        guard let window, let screen = window.screen, screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1,
+              size.width > 0, size.height > 0 else { clearPixels(); return }
+        let scale = window.backingScaleFactor
         let pixelWidth = ceil(size.width * scale)
         let pixelHeight = ceil(size.height * scale)
         guard pixelWidth.isFinite, pixelHeight.isFinite, pixelWidth * pixelHeight <= 2_000_000 else {
-            clear()
+            clearPixels()
             return
         }
         let bitmap = CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
             | CGImageAlphaInfo.premultipliedLast.rawValue
         guard let context = CGContext(data: nil, width: Int(pixelWidth), height: Int(pixelHeight),
                                       bitsPerComponent: 16, bytesPerRow: 0, space: Self.linearRGB, bitmapInfo: bitmap)
-        else { clear(); return }
+        else { clearPixels(); return }
         context.scaleBy(x: scale, y: scale)
         drawing(context)
         guard let frame = context.makeImage(),
               let image = CGImageCreateCopyWithContentHeadroom(Self.headroom, frame) else {
-            clear()
+            clearPixels()
             return
         }
         CATransaction.begin()
@@ -69,6 +90,11 @@ final class HDRLyricView: NSView {
     }
 
     func clear() {
+        drawingOnScreen = nil
+        clearPixels()
+    }
+
+    private func clearPixels() {
         guard inkLayer.contents != nil else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

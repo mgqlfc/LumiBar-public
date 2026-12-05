@@ -183,6 +183,7 @@ final class LyricLibrary {
     @ObservationIgnored private var pendingWrite: Task<Result<Void, any Error>, Never>?
     @ObservationIgnored private let diskWrites = DispatchGroup()
     @ObservationIgnored private var pendingErases: [PendingLyricErase] = []
+    @ObservationIgnored private var pendingLocalWrites: [() -> (() -> Void)?] = []
 
     init(directory: URL? = nil) {
         disk = LyricLibraryDisk(folder: directory ?? URL.applicationSupportDirectory.appending(path: "LumiBar/LyricLibrary"))
@@ -320,6 +321,29 @@ final class LyricLibrary {
 
     func keys(for key: String) -> [String] { memberKeys[id(for: key)] ?? [key] }
 
+    func verifiedLyricArtist(for track: Track) -> String? {
+        guard track.artist.contains(/[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]/) else { return nil }
+        let title = LyricRecording.identity(track.title)
+        let album = LyricRecording.identity(track.album)
+        var credits: [String: String] = [:]
+        for entry in records.values where entry.identity.title == title && entry.identity.album == album {
+            let metadata = LyricRecording(id: entry.id, title: entry.title, artist: entry.artist,
+                                          album: entry.album, duration: entry.duration)
+            let decisions = entry.decisions.compactMap { decision -> LyricRecording? in
+                guard decision.points != nil, let duration = decision.duration else { return nil }
+                return LyricRecording(id: decision.id, title: entry.title, artist: decision.artist,
+                                      album: decision.album, duration: duration)
+            }
+            for recording in [metadata] + decisions {
+                if let credit = recording.verifiedLatinCredit(for: track) {
+                    let key = LyricRecording.identity(credit)
+                    credits[key] = min(credits[key] ?? credit, credit)
+                }
+            }
+        }
+        return credits.count == 1 ? credits.values.first : nil
+    }
+
     func erase(keys: [String], localFiles: [URL], onCommit: @escaping @MainActor () -> Void = {}) async throws {
         let erase = PendingLyricErase(keys: Set(keys), onCommit: onCommit)
         let date = Date.now
@@ -360,13 +384,50 @@ final class LyricLibrary {
         }
     }
 
-    func flushPendingWrites() async {
-        while hasPendingDiskWrites, let pendingWrite { _ = await pendingWrite.value }
+    func writeLocalLyrics<Value: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> Value,
+        completion: @escaping @MainActor (Result<Value, any Error>) -> Void
+    ) {
+        let result = Mutex<Result<Value, any Error>?>(nil)
+        pendingLocalWrites.append {
+            guard let finished = result.withLock({ $0 }) else { return nil }
+            return { completion(finished) }
+        }
+        let write = enqueueWrite {
+            do {
+                let value = try await operation()
+                result.withLock { $0 = .success(value) }
+            } catch {
+                result.withLock { $0 = .failure(error) }
+            }
+        }
+        Task { [weak self] in
+            _ = await write.value
+            self?.completePendingFileOperations()
+        }
+    }
+
+    fileprivate func completePendingFileOperations() {
+        // Install successful file writes on the main actor even while AppKit runs its quit loop.
+        var completions: [() -> Void] = []
+        pendingLocalWrites.removeAll { resolve in
+            guard let completion = resolve() else { return false }
+            completions.append(completion)
+            return true
+        }
+        for completion in completions { completion() }
         completePendingErases()
     }
 
+    func flushPendingWrites() async {
+        repeat {
+            if let pendingWrite { _ = await pendingWrite.value }
+            completePendingFileOperations()
+        } while hasPendingWrites
+    }
+
     private var hasPendingDiskWrites: Bool { diskWrites.wait(timeout: .now()) == .timedOut }
-    var hasPendingWrites: Bool { hasPendingDiskWrites || !pendingErases.isEmpty }
+    var hasPendingWrites: Bool { hasPendingDiskWrites || !pendingErases.isEmpty || !pendingLocalWrites.isEmpty }
 
     func finishPendingWrites(for app: NSApplication) {
         LyricLibraryTermination(library: self, app: app).start()
@@ -492,7 +553,7 @@ private final class LyricLibraryTermination: NSObject {
 
     @objc private func checkForCompletion() {
         guard let timer else { return }
-        library.completePendingErases()
+        library.completePendingFileOperations()
         guard !library.hasPendingWrites || ContinuousClock.now >= deadline else { return }
         timer.invalidate()
         self.timer = nil

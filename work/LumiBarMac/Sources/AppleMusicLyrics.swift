@@ -99,7 +99,12 @@ actor AppleMusicLyrics {
     private var keychainAccessRequired = false
     private var rejected = false
     private var revision = 0
-    private var renewal: Task<Account, Error>?
+    private struct Renewal {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Account, any Error>]
+    }
+    private var renewal: Renewal?
 
     func connection(allowKeychainPrompt: Bool = false) -> Connection {
         loadSavedAccount(allowKeychainPrompt: allowKeychainPrompt)
@@ -135,8 +140,10 @@ actor AppleMusicLyrics {
 
     private func startConnectionChange() -> Int {
         revision += 1
-        renewal?.cancel()
+        let previous = renewal
         renewal = nil
+        previous?.task.cancel()
+        previous?.waiters.values.forEach { $0.resume(throwing: CancellationError()) }
         return revision
     }
 
@@ -226,24 +233,68 @@ actor AppleMusicLyrics {
 
     private func renewed(_ saved: Account, revision: Int) async throws -> Account {
         guard self.revision == revision else { throw CancellationError() }
-        if let renewal {
-            let refreshed = try await renewal.value
-            guard self.revision == revision else { throw CancellationError() }
-            return refreshed
+        let waiterID = UUID()
+        let refreshed: Account = try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if renewal != nil {
+                    renewal?.waiters[waiterID] = continuation
+                    return
+                }
+                let id = UUID()
+                let task = Task {
+                    let result: Result<Account, any Error>
+                    do { result = .success(try await authorizeForRenewal(saved)) }
+                    catch { result = .failure(error) }
+                    finishRenewal(id, result: result)
+                }
+                renewal = Renewal(id: id, task: task, waiters: [waiterID: continuation])
+            }
+        } onCancel: {
+            Task { await self.cancelRenewalWaiter(waiterID) }
         }
-        let task = Task { try await authorize(token: saved.token, expiry: saved.expiry) }
-        renewal = task
-        defer { if self.revision == revision { renewal = nil } }
-        do {
-            let refreshed = try await task.value
-            guard self.revision == revision else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard self.revision == revision else { throw CancellationError() }
+        return refreshed
+    }
+
+    private func cancelRenewalWaiter(_ id: UUID) {
+        guard let waiter = renewal?.waiters.removeValue(forKey: id) else { return }
+        if renewal?.waiters.isEmpty == true {
+            renewal?.task.cancel()
+            renewal = nil
+        }
+        waiter.resume(throwing: CancellationError())
+    }
+
+    private func finishRenewal(_ id: UUID, result: Result<Account, any Error>) {
+        guard let completed = renewal, completed.id == id else { return }
+        renewal = nil
+        switch result {
+        case .success(let refreshed):
             // Updating the cached client token can wait if the keychain would need to prompt.
             try? store(refreshed, allowKeychainPrompt: false)
             account = refreshed
-            return refreshed
-        } catch Failure.account {
-            if self.revision == revision { rejected = true }
-            throw Failure.account
+        case .failure(let error):
+            if case Failure.account = error { rejected = true }
+        }
+        for waiter in completed.waiters.values { waiter.resume(with: result) }
+    }
+
+    private func authorizeForRenewal(_ saved: Account) async throws -> Account {
+        try await withThrowingTaskGroup(of: Account.self) { group in
+            group.addTask { try await self.authorize(token: saved.token, expiry: saved.expiry) }
+            group.addTask {
+                try await Task.sleep(for: .seconds(7))
+                throw Failure.catalog
+            }
+            defer { group.cancelAll() }
+            guard let result = try await group.next() else { throw CancellationError() }
+            return result
         }
     }
 

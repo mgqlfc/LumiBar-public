@@ -202,6 +202,7 @@ final class LyricEditSession {
 
     let entry: LyricLibraryEntry
     var rows: [LyricEditRow]
+    var isSaving = false
     private let initialRows: [LyricEditRow]
     private var history: [Undo] = []
 
@@ -251,8 +252,11 @@ final class LyricEditSession {
         rows[index].clock = next
     }
 
+    private(set) var undoGeneration = 0
+
     func undo() {
         guard let action = history.popLast() else { return }
+        undoGeneration &+= 1
         switch action {
         case let .inserted(id): rows.removeAll { $0.id == id }
         case let .removed(row, index): rows.insert(row, at: min(index, rows.count))
@@ -281,8 +285,19 @@ final class LyricLibraryEditing {
     @ObservationIgnored var refreshLibrary: (() -> Bool)?
     @ObservationIgnored var handleLibraryNavigationKey: ((UInt16) -> Bool)?
     @ObservationIgnored private var confirmingDiscard = false
+    @ObservationIgnored private var afterSave: (() -> Void)?
+
+    func finishSave(for session: LyricEditSession, succeeded: Bool) {
+        session.isSaving = false
+        let next = afterSave
+        afterSave = nil
+        guard succeeded, self.session === session else { return }
+        self.session = nil
+        next?()
+    }
 
     func cancel() {
+        guard session?.isSaving != true else { return }
         confirmDiscard { [weak self] in self?.session = nil }
     }
 
@@ -294,6 +309,7 @@ final class LyricLibraryEditing {
 
     func selectSong(_ id: String, then select: @escaping @MainActor () -> Void) {
         guard session?.entry.id != id else { select(); return }
+        if session?.isSaving == true { afterSave = select; return }
         confirmDiscard { [weak self] in
             self?.session = nil
             select()
@@ -301,6 +317,10 @@ final class LyricLibraryEditing {
     }
 
     func windowShouldClose() -> Bool {
+        if session?.isSaving == true {
+            afterSave = { [weak self] in self?.window?.performClose(nil) }
+            return false
+        }
         guard session?.isDirty == true else { return true }
         confirmDiscard { [weak self] in
             self?.session = nil
@@ -358,7 +378,7 @@ struct LyricLibraryEditor: View {
     @Bindable var session: LyricEditSession
     let track: Track?
     let playbackPosition: () -> Double?
-    let save: ([Lyric]) -> Bool
+    let save: ([Lyric], @escaping (Bool) -> Void) -> Void
     let cancel: () -> Void
     @ViewState private var expanded: UUID?
     @ViewState private var issue: Issue?
@@ -378,11 +398,8 @@ struct LyricLibraryEditor: View {
                     Text("共 \(session.rows.count) 行").font(.caption).foregroundStyle(.secondary)
                     if let track { editorClock(track) }
                     Spacer(minLength: 4)
-                    Button("撤销", systemImage: "arrow.uturn.backward") {
-                        focusedField = nil
-                        session.undo()
-                        issue = nil
-                    }.disabled(!session.canUndo).help("撤销插行、删行或采点（⌘Z）")
+                    Button("撤销", systemImage: "arrow.uturn.backward", action: session.undo)
+                        .disabled(!session.canUndo).help("撤销插行、删行或采点（⌘Z）")
                     Button("取消", action: cancel).keyboardShortcut(.cancelAction)
                     Button("保存") { commit(reader) }.keyboardShortcut(.defaultAction).buttonStyle(.glassProminent)
                         .disabled(!session.isDirty)
@@ -412,7 +429,13 @@ struct LyricLibraryEditor: View {
         }
         .padding(.horizontal, 20).padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .disabled(session.isSaving)
         .onExitCommand(perform: cancel)
+        .onChange(of: session.undoGeneration) {
+            focusedField = nil
+            issue = nil
+            pendingWordIssue = nil
+        }
     }
 
     private var editorHeadings: some View {
@@ -603,6 +626,7 @@ struct LyricLibraryEditor: View {
     }
 
     private func commit(_ reader: ScrollViewProxy) {
+        guard !session.isSaving else { return }
         let rows = session.rows
         guard !rows.isEmpty else {
             issue = Issue(message: "至少保留一行歌词。")
@@ -633,7 +657,13 @@ struct LyricLibraryEditor: View {
                             rowID: row.id, field: field, expandsWords: startWord != nil), reader: reader)
             return
         }
-        if !save(ordered) { issue = Issue(message: "无法写入歌词，请检查文件大小或磁盘空间。") }
+        focusedField = nil
+        issue = nil
+        pendingWordIssue = nil
+        session.isSaving = true
+        save(ordered) { succeeded in
+            if !succeeded { issue = Issue(message: "无法写入歌词，请检查文件大小或磁盘空间。") }
+        }
     }
 
     private func makeIssue(_ error: LyricEditRow.Validation, row: LyricEditRow, index: Int) -> Issue {

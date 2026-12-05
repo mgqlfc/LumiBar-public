@@ -359,7 +359,7 @@ final class NotchLyricsPanel {
         view.update(style: style, lines: lines, rowHeight: rowHeight,
                     padding: layout.bottomPadding, textCeiling: layout.textCeiling,
                     spacing: snapshot.lineSpacing, firstLineScale: firstLineScale,
-                    phase: phase,
+                    phase: phase, trackKey: track.key,
                     animatesChanges: panel.isVisible && compactOpenness == 1 && animatesExpansion && !resized && !fontChanged,
                     label: ([rows.countdown?.caption].compactMap { $0 } + lines.map(\.text))
                         .joined(separator: "\n"))
@@ -754,7 +754,7 @@ final class NotchLyricsPanel {
                 window.orderFrontRegardless()
             }
         }
-        if nativeGlass && (opening || geometryChanged) {
+        if opening || geometryChanged {
             for window in expandedControls where window.isVisible {
                 window.order(.above, relativeTo: expandedBackdrop.windowNumber)
             }
@@ -803,21 +803,27 @@ final class NotchLyricsPanel {
             let shortIntro = firstVocal - offset <= 2.000_001
             if !awaitingVocal || shortIntro {
                 let usesVocalTiming = options.showCountdown && lyrics[first.index].isVocalLine
+                func displaysCue(_ lyric: Lyric) -> Bool {
+                    usesVocalTiming ? lyric.isVocalLine : !Lyric.isCreditText(lyric.text)
+                }
                 let current = interlude?.nextIndex ?? (awaitingVocal ? first.index : lyrics[first.index...].lastIndex {
-                    usesVocalTiming ? $0.vocalStartTime <= position && $0.isVocalLine : $0.time <= position
+                    let start = usesVocalTiming ? $0.vocalStartTime : $0.time
+                    return start <= position && displaysCue($0)
                 } ?? first.index)
                 let line = lyrics[current]
                 let upcoming = lyrics.dropFirst(current + 1)
-                let nextCue = usesVocalTiming ? upcoming.first(where: \.isVocalLine) : upcoming.first
+                let nextCue = upcoming.first(where: displaysCue)
                 let lineStart = usesVocalTiming ? line.vocalStartTime : line.time
                 let lineEnd = nextCue.map { usesVocalTiming ? $0.vocalStartTime : $0.time } ?? max(track.duration, lineStart + 1)
                 var rows = [NotchTextRow(text: line.text, words: line.words,
                                          kind: awaitingVocal || interlude != nil ? .following : .current,
                                          start: lineStart, end: lineEnd, countdownProgress: interlude?.progress)]
-                if options.showTranslation, let translation = line.translation, !translation.isEmpty {
+                if options.showTranslation, let translation = line.translation, !translation.isEmpty,
+                   !Lyric.isCreditText(translation) {
                     rows.append(NotchTextRow(text: translation, kind: .translation, start: lineStart, end: lineEnd))
                 } else if let nextCue {
-                    rows.append(NotchTextRow(text: nextCue.text, words: nextCue.words, kind: .following))
+                    rows.append(NotchTextRow(text: nextCue.text, words: nextCue.words, kind: .following,
+                                             start: usesVocalTiming ? nextCue.vocalStartTime : nextCue.time))
                 }
                 return (rows, interlude)
             }
@@ -1215,6 +1221,7 @@ private struct NotchTextLayout {
         let shaping: Shaped
         let source: String
         let kind: NotchTextRow.Kind
+        var cueStart: Double? = nil
         var activeMarks: [ClosedRange<CGFloat>]? = nil
         var previousFragment: Shaped? = nil
         var nextFragment: Shaped? = nil
@@ -1228,7 +1235,7 @@ private struct NotchTextLayout {
         func showsSameText(as other: Self) -> Bool {
             let sameRole = kind == other.kind || (kind == .following && other.kind == .current)
                 || (kind == .current && other.kind == .following)
-            return sameRole && source == other.source && shaping.range == other.shaping.range &&
+            return sameRole && cueStart == other.cueStart && source == other.source && shaping.range == other.shaping.range &&
                 (countdownProgress == nil) == (other.countdownProgress == nil)
         }
     }
@@ -1247,11 +1254,13 @@ private struct NotchTextLayout {
         let width: CGFloat
         let split: Bool
         let normalizesSpacing: Bool
+        var preservesMarkedPhrases = false
 
         static func == (lhs: Key, rhs: Key) -> Bool {
             // Core Text uses the original UTF-16 indices even for canonically equivalent text.
             lhs.font == rhs.font && lhs.chineseFont == rhs.chineseFont && lhs.width == rhs.width &&
                 lhs.split == rhs.split && lhs.normalizesSpacing == rhs.normalizesSpacing &&
+                lhs.preservesMarkedPhrases == rhs.preservesMarkedPhrases &&
                 lhs.text.utf8.elementsEqual(rhs.text.utf8)
         }
     }
@@ -1283,7 +1292,7 @@ private struct NotchTextLayout {
             let usesSingingWidth = index == 0 || item.kind == .following
             let lineWidth = usesSingingWidth ? width / firstLineScale : width
             var row = shape(item, font: font, chineseFont: chineseFont, width: lineWidth, position: position,
-                            split: split && item.canSplit, karaoke: karaoke)
+                            split: split && item.canSplit, karaoke: karaoke, preservesMarkedPhrases: true)
             if item.countdownProgress != nil {
                 // Preserve the same lyric split when the cue changes from preview to singing.
                 row.layoutScale = min(1, lineWidth / (row.shaping.width + NotchTextRow.countdownPrefixWidth))
@@ -1293,11 +1302,13 @@ private struct NotchTextLayout {
         guard let current = rows.first, (current.kind == .current || current.kind == .following),
               let following = current.nextFragment,
               !rows.contains(where: { $0.kind == .translation }) else { return rows }
-        return [current, VisibleRow(shaping: following, source: current.source, kind: .following)]
+        return [current, VisibleRow(shaping: following, source: current.source, kind: .following,
+                                    cueStart: current.cueStart)]
     }
 
     mutating func shape(_ item: NotchTextRow, font: NSFont, chineseFont: NSFont? = nil, width: CGFloat, position: Double,
-                        split: Bool, karaoke: Bool, keepsWordSlots: Bool = false) -> VisibleRow {
+                        split: Bool, karaoke: Bool, keepsWordSlots: Bool = false,
+                        preservesMarkedPhrases: Bool = false) -> VisibleRow {
         let raw = item.words.isEmpty ? item.text.components(separatedBy: .newlines).joined(separator: " ") : item.words.map(\.text).joined()
         if item.kind == .introTitle {
             let note = cachedLine(Key(text: NotchTextRow.note, font: font, chineseFont: chineseFont,
@@ -1314,7 +1325,7 @@ private struct NotchTextLayout {
         }
         let normalizesSpacing = item.kind == .current || item.kind == .following || item.kind == .translation
         let key = Key(text: raw, font: font, chineseFont: chineseFont, width: width, split: split,
-                      normalizesSpacing: normalizesSpacing)
+                      normalizesSpacing: normalizesSpacing, preservesMarkedPhrases: preservesMarkedPhrases)
         let line = cachedLine(key)
         let source = line.display.string
         let shapes = line.shapes
@@ -1348,6 +1359,7 @@ private struct NotchTextLayout {
         }
         let shaped = shapes[index]
         var row = VisibleRow(shaping: shaped, source: source, kind: item.kind,
+                             cueStart: item.start,
                              previousFragment: index > 0 ? shapes[index - 1] : nil,
                              nextFragment: shapes.indices.contains(index + 1) ? shapes[index + 1] : nil,
                              countdownProgress: item.countdownProgress)
@@ -1380,12 +1392,14 @@ private struct NotchTextLayout {
         if cache.count >= 45 { cache.removeAll(keepingCapacity: true) }
         let display = LyricDisplayText(key.text, normalizesSpacing: key.normalizesSpacing)
         let line = CachedLine(display: display, shapes: Self.lines(display.string, font: key.font,
-                              chineseFont: key.chineseFont, width: key.width, split: key.split))
+                              chineseFont: key.chineseFont, width: key.width, split: key.split,
+                              preservesMarkedPhrases: key.preservesMarkedPhrases))
         cache[key] = line
         return line
     }
 
-    private static func lines(_ text: String, font: NSFont, chineseFont: NSFont?, width: CGFloat, split: Bool) -> [Shaped] {
+    private static func lines(_ text: String, font: NSFont, chineseFont: NSFont?, width: CGFloat, split: Bool,
+                              preservesMarkedPhrases: Bool) -> [Shaped] {
         let marked = LyricTypography.attributedText(text, westernFont: font, chineseFont: chineseFont)
         let whole = CTLineCreateWithAttributedString(marked)
         func shaped(_ line: CTLine, range: NSRange) -> Shaped {
@@ -1406,7 +1420,8 @@ private struct NotchTextLayout {
             return [shaped(line, range: NSRange(location: 0, length: marked.length))]
         }
         let typesetter = CTTypesetterCreateWithAttributedString(marked)
-        if let ranges = NotchLyricBreaks.ranges(for: text, using: typesetter, width: width, fullWidth: fullWidth) {
+        if let ranges = NotchLyricBreaks.ranges(for: text, using: typesetter, width: width, fullWidth: fullWidth,
+                                              preservesMarkedPhrases: preservesMarkedPhrases) {
             return ranges.map { range in
                 shaped(CTTypesetterCreateLine(typesetter, CFRange(location: range.location, length: range.length)), range: range)
             }
@@ -1531,6 +1546,13 @@ private final class NotchLyricsView: NSView {
     private struct Fade {
         let lines: [NotchTextLayout.VisibleRow]
         let startedAt: TimeInterval
+        let shiftsVertically: Bool
+    }
+
+    private struct PositionedRow {
+        let row: NotchTextLayout.VisibleRow
+        let baseline: CGFloat
+        let scale: CGFloat
     }
 
     private struct HDRColors {
@@ -1539,7 +1561,7 @@ private final class NotchLyricsView: NSView {
         let countdown: CGColor?
     }
 
-    private static let fadeDuration: TimeInterval = 0.13
+    private static let fadeDuration: TimeInterval = 0.11
     private var style: NotchLyricsStyle?
     private var lines: [NotchTextLayout.VisibleRow] = []
     private var rowHeight: CGFloat = 0
@@ -1548,6 +1570,7 @@ private final class NotchLyricsView: NSView {
     private var spacing: CGFloat = 0
     private var firstLineScale: CGFloat = 1
     private var phase: TimeInterval?
+    private var trackKey: String?
     private var caption = ""
     private var fade: Fade?
     private var fadeDisplayLink: CADisplayLink?
@@ -1558,7 +1581,7 @@ private final class NotchLyricsView: NSView {
 
     func update(style: NotchLyricsStyle, lines: [NotchTextLayout.VisibleRow], rowHeight: CGFloat,
                 padding: CGFloat, textCeiling: CGFloat?, spacing: CGFloat, firstLineScale: CGFloat,
-                phase: TimeInterval?, animatesChanges: Bool, label: String) {
+                phase: TimeInterval?, trackKey: String? = nil, animatesChanges: Bool, label: String) {
         if label != caption {
             caption = label
             setAccessibilityElement(true)
@@ -1566,6 +1589,7 @@ private final class NotchLyricsView: NSView {
         }
         let sameLines = self.lines.count == lines.count && zip(self.lines, lines).allSatisfy { old, new in
             old.shaping.line === new.shaping.line && old.kind == new.kind && old.activeMarks == new.activeMarks &&
+                old.cueStart == new.cueStart &&
                 old.intro?.progress == new.intro?.progress && old.intro?.viewportWidth == new.intro?.viewportWidth &&
                 old.countdownProgress == new.countdownProgress && old.layoutScale == new.layoutScale
         }
@@ -1580,12 +1604,16 @@ private final class NotchLyricsView: NSView {
             if fade != nil {
                 cancelFade()
             } else {
-                fade = Fade(lines: self.lines, startedAt: CACurrentMediaTime())
+                let shiftsVertically = self.trackKey == trackKey && self.lines.count == 2 &&
+                    self.lines[1].kind == .following && !lines.contains { $0.kind == .translation } &&
+                    self.lines[1].showsSameText(as: lines[0])
+                fade = Fade(lines: self.lines, startedAt: CACurrentMediaTime(), shiftsVertically: shiftsVertically)
                 let link = displayLink(target: self, selector: #selector(redrawFade(_:)))
                 link.add(to: .main, forMode: .common)
                 fadeDisplayLink = link
             }
         }
+        self.trackKey = trackKey
         guard self.style != style || !sameLines || self.rowHeight != rowHeight || self.padding != padding ||
                 self.textCeiling != textCeiling || self.spacing != spacing || self.firstLineScale != firstLineScale ||
                 self.phase != phase else { return }
@@ -1665,13 +1693,13 @@ private final class NotchLyricsView: NSView {
             context.strokePath()
         }
         guard lyricsOpacity > 0 else { return }
-        let blend: CGFloat
-        if let fade {
-            let progress = min(1, max(0, (CACurrentMediaTime() - fade.startedAt) / Self.fadeDuration))
-            blend = CGFloat(progress * progress * (3 - 2 * progress))
-            drawLyrics(fade.lines, style: style, in: context, opacity: (1 - blend) * lyricsOpacity)
-        } else { blend = 1 }
-        drawLyrics(lines, style: style, in: context, opacity: blend * lyricsOpacity)
+        let current = positionedRows(lines)
+        let previous = fade.map { positionedRows($0.lines) } ?? []
+        let progress = fade.map { min(1, max(0, (CACurrentMediaTime() - $0.startedAt) / Self.fadeDuration)) } ?? 1
+        let blend = CGFloat(progress * progress * (3 - 2 * progress))
+        let shiftsVertically = fade?.shiftsVertically == true
+        drawChange(from: previous, to: current, blend: blend, shiftsVertically: shiftsVertically,
+                   style: style, in: context, opacity: lyricsOpacity)
         if let hdrInk {
             let visibleFrames = [lines, fade?.lines ?? []]
             let hasLyric = visibleFrames.contains { $0.contains(where: \.hasLyricHighlight) }
@@ -1682,123 +1710,140 @@ private final class NotchLyricsView: NSView {
                                    countdown: hasCountdown ? HDRLyricView.highlightColor(style.current) : nil)
             if colors.lyric != nil || colors.intro != nil || colors.countdown != nil {
                 hdrInk.render(size: bounds.size) { cg in
-                    if let fade { drawLyrics(fade.lines, style: style, in: cg, opacity: 1 - blend, hdrColors: colors) }
-                    drawLyrics(lines, style: style, in: cg, opacity: blend, hdrColors: colors)
+                    drawChange(from: previous, to: current, blend: blend, shiftsVertically: shiftsVertically,
+                               style: style, in: cg, opacity: 1, hdrColors: colors)
                 }
             } else { hdrInk.clear() }
         }
     }
 
-    private func drawLyrics(_ lines: [NotchTextLayout.VisibleRow], style: NotchLyricsStyle,
-                            in context: CGContext, opacity: CGFloat, hdrColors: HDRColors? = nil) {
-        context.saveGState()
-        context.setAlpha(opacity)
-        // Keep the fixed canvas centered while packing two short lines closer together.
+    private func positionedRows(_ lines: [NotchTextLayout.VisibleRow]) -> [PositionedRow] {
         let stackHeight = 2 * rowHeight + spacing
         let rowStep = max(rowHeight - 5, lines.last?.shaping.height ?? rowHeight) + spacing
         let upperHeight = (lines.first?.shaping.height ?? rowHeight) * (lines.first?.layoutScale ?? 1) * firstLineScale
         let rowInset = (stackHeight - rowStep - upperHeight) / 2
-        func baseline(for row: NotchTextLayout.VisibleRow, index: Int, scale: CGFloat) -> CGFloat {
+        let placements = lines.enumerated().map { index, row in
+            let scale = (index == 0 ? firstLineScale : 1) * row.layoutScale
             let verticalOffset = lines.count == 1 ? (stackHeight - upperHeight) / 2
-                                                  : rowInset + CGFloat(index) * rowStep
-            return padding + verticalOffset + row.shaping.descent * scale
+                : rowInset + CGFloat(lines.count - 1 - index) * rowStep
+            return PositionedRow(row: row, baseline: padding + verticalOffset + row.shaping.descent * scale, scale: scale)
         }
-        func dotsY(for row: NotchTextLayout.VisibleRow, index: Int, scale: CGFloat) -> CGFloat {
-            baseline(for: row, index: index, scale: scale) +
-                (row.shaping.height / 2 - row.shaping.descent - LyricCountdownDots.size.height / 2) * scale
-        }
-        let rows = lines.reversed().enumerated()
-        if let textCeiling, !lines.isEmpty {
-            // Fit unusually tall fallback glyphs inside the short panel without resizing on lyric changes.
-            var inkBottom = CGFloat.infinity
-            var inkTop = -CGFloat.infinity
-            for (index, row) in rows {
-                let scale = (index == lines.count - 1 ? firstLineScale : 1) * row.layoutScale
-                if row.countdownProgress != nil {
-                    let y = dotsY(for: row, index: index, scale: scale)
-                    inkBottom = min(inkBottom, y)
-                    inkTop = max(inkTop, y + LyricCountdownDots.size.height * scale)
-                }
-                let y = baseline(for: row, index: index, scale: scale)
-                let ink = row.intro.map { row.shaping.inkBounds.union($0.note.inkBounds) } ?? row.shaping.inkBounds
-                if !ink.isNull, !ink.isEmpty {
-                    inkBottom = min(inkBottom, y + ink.minY * scale)
-                    inkTop = max(inkTop, y + ink.maxY * scale)
-                }
+        guard let textCeiling else { return placements }
+        // Keep fallback glyphs in the same fixed text area used for the scrolling transition.
+        var inkBottom = CGFloat.infinity
+        var inkTop = -CGFloat.infinity
+        for placement in placements {
+            let row = placement.row
+            if row.countdownProgress != nil {
+                let y = dotsY(placement)
+                inkBottom = min(inkBottom, y)
+                inkTop = max(inkTop, y + LyricCountdownDots.size.height * placement.scale)
             }
-            if inkBottom.isFinite, inkTop.isFinite {
-                let inkHeight = inkTop - inkBottom
-                let scale = min(1, max(1, textCeiling - 1) / max(1, inkHeight))
-                let fittedBottom = max(1, min(inkBottom, textCeiling - inkHeight * scale))
-                context.translateBy(x: bounds.midX * (1 - scale), y: fittedBottom - inkBottom * scale)
-                context.scaleBy(x: scale, y: scale)
+            let ink = row.intro.map { row.shaping.inkBounds.union($0.note.inkBounds) } ?? row.shaping.inkBounds
+            if !ink.isNull, !ink.isEmpty {
+                inkBottom = min(inkBottom, placement.baseline + ink.minY * placement.scale)
+                inkTop = max(inkTop, placement.baseline + ink.maxY * placement.scale)
             }
         }
-        for (index, row) in rows {
-            let line = row.shaping.line
-            let scale = (index == lines.count - 1 ? firstLineScale : 1) * row.layoutScale
-            let prefix = row.countdownProgress == nil ? 0 : NotchTextRow.countdownPrefixWidth * scale
-            let left = bounds.midX - (row.shaping.width * scale + prefix) / 2
-            let rightToLeft = prefix > 0 &&
-                CTLineGetOffsetForStringIndex(line, row.shaping.range.location, nil) > row.shaping.width / 2
-            if let progress = row.countdownProgress,
-               let ink = hdrColors == nil ? style.current.cgColor : hdrColors?.countdown {
-                let dotsX = rightToLeft ? left + (row.shaping.width + 6) * scale : left
-                LyricCountdownDots.draw(in: context,
-                                       origin: CGPoint(x: dotsX, y: dotsY(for: row, index: index, scale: scale)),
-                                       scale: scale, progress: progress, ink: ink, highlightOnly: hdrColors != nil)
-            }
-            let origin = CGPoint(x: left + (rightToLeft ? 0 : prefix),
-                                 y: baseline(for: row, index: index, scale: scale))
-            if let intro = row.intro {
-                if hdrColors == nil || hdrColors?.intro != nil {
-                    drawIntroTitle(row, intro: intro, baseline: origin.y, scale: scale,
-                                   style: style, in: context, hdrInk: hdrColors?.intro)
-                }
-                continue
-            }
-            let ink = switch row.kind {
-            case .primary, .introTitle: style.primary
-            case .secondary: style.secondary
-            case .current: style.current
-            case .translation: style.translation
-            case .following: style.unsung
-            }
-            func drawLine(in color: CGColor) {
-                context.saveGState()
-                context.setFillColor(color)
-                context.translateBy(x: origin.x, y: origin.y)
-                context.scaleBy(x: scale, y: scale)
-                context.textMatrix = .identity
-                context.textPosition = .zero
-                CTLineDraw(line, context)
-                context.restoreGState()
-            }
+        guard inkBottom.isFinite, inkTop.isFinite else { return placements }
+        let inkHeight = inkTop - inkBottom
+        let scale = min(1, max(1, textCeiling - 1) / max(1, inkHeight))
+        let fittedBottom = max(1, min(inkBottom, textCeiling - inkHeight * scale))
+        return placements.map {
+            PositionedRow(row: $0.row, baseline: fittedBottom + ($0.baseline - inkBottom) * scale, scale: $0.scale * scale)
+        }
+    }
 
-            if hdrColors == nil {
-                context.saveGState()
-                if style.shadows > 0 {
-                    context.setShadow(offset: CGSize(width: 0, height: -1), blur: 4 * style.shadows,
-                                      color: NSColor.black.withAlphaComponent(0.48 * style.shadows).cgColor)
-                }
-                drawLine(in: (row.activeMarks == nil ? ink : style.unsung).cgColor)
-                context.restoreGState()
-            } else if row.hasLyricHighlight, row.activeMarks == nil, let highlight = hdrColors?.lyric {
-                drawLine(in: highlight)
-            }
-            if let marks = row.activeMarks, !marks.isEmpty,
-               let highlight = hdrColors == nil ? ink.cgColor : hdrColors?.lyric {
-                context.saveGState()
-                let clips = marks.map { range in
-                    CGRect(x: origin.x + range.lowerBound * scale, y: 0,
-                           width: (range.upperBound - range.lowerBound) * scale, height: bounds.height)
-                }
-                context.clip(to: clips)
-                drawLine(in: highlight)
-                context.restoreGState()
-            }
+    private func dotsY(_ placement: PositionedRow) -> CGFloat {
+        let shape = placement.row.shaping
+        return placement.baseline + (shape.height / 2 - shape.descent - LyricCountdownDots.size.height / 2) * placement.scale
+    }
+
+    private func drawChange(from previous: [PositionedRow], to current: [PositionedRow], blend: CGFloat, shiftsVertically: Bool,
+                            style: NotchLyricsStyle, in context: CGContext, opacity: CGFloat, hdrColors: HDRColors? = nil) {
+        func draw(_ placement: PositionedRow, opacity amount: CGFloat, offset: CGFloat = 0) {
+            guard amount > 0 else { return }
+            let shifted = PositionedRow(row: placement.row, baseline: placement.baseline + offset, scale: placement.scale)
+            context.saveGState()
+            context.setAlpha(amount * opacity)
+            drawRow(shifted, style: style, in: context, hdrColors: hdrColors)
+            context.restoreGState()
         }
+        let travel: CGFloat = shiftsVertically ? 2 : 0
+        context.saveGState()
+        if shiftsVertically {
+            context.clip(to: CGRect(x: 0, y: 0, width: bounds.width, height: textCeiling ?? bounds.height))
+        }
+        for row in previous.reversed() { draw(row, opacity: 1 - blend, offset: travel * blend) }
+        for row in current.reversed() { draw(row, opacity: blend, offset: -travel * (1 - blend)) }
         context.restoreGState()
+    }
+
+    private func drawRow(_ placement: PositionedRow, style: NotchLyricsStyle, in context: CGContext,
+                         hdrColors: HDRColors?) {
+        let row = placement.row
+        let line = row.shaping.line
+        let scale = placement.scale
+        let prefix = row.countdownProgress == nil ? 0 : NotchTextRow.countdownPrefixWidth * scale
+        let left = bounds.midX - (row.shaping.width * scale + prefix) / 2
+        let rightToLeft = prefix > 0 &&
+            CTLineGetOffsetForStringIndex(line, row.shaping.range.location, nil) > row.shaping.width / 2
+        if let progress = row.countdownProgress,
+           let ink = hdrColors == nil ? style.current.cgColor : hdrColors?.countdown {
+            let dotsX = rightToLeft ? left + (row.shaping.width + 6) * scale : left
+            LyricCountdownDots.draw(in: context,
+                                   origin: CGPoint(x: dotsX, y: dotsY(placement)),
+                                   scale: scale, progress: progress, ink: ink, highlightOnly: hdrColors != nil)
+        }
+        let origin = CGPoint(x: left + (rightToLeft ? 0 : prefix),
+                             y: placement.baseline)
+        if let intro = row.intro {
+            if hdrColors == nil || hdrColors?.intro != nil {
+                drawIntroTitle(row, intro: intro, baseline: origin.y, scale: scale,
+                               style: style, in: context, hdrInk: hdrColors?.intro)
+            }
+            return
+        }
+        let ink = switch row.kind {
+        case .primary, .introTitle: style.primary
+        case .secondary: style.secondary
+        case .current: style.current
+        case .translation: style.translation
+        case .following: style.unsung
+        }
+        func drawLine(in color: CGColor) {
+            context.saveGState()
+            context.setFillColor(color)
+            context.translateBy(x: origin.x, y: origin.y)
+            context.scaleBy(x: scale, y: scale)
+            context.textMatrix = .identity
+            context.textPosition = .zero
+            CTLineDraw(line, context)
+            context.restoreGState()
+        }
+
+        if hdrColors == nil {
+            context.saveGState()
+            if style.shadows > 0 {
+                context.setShadow(offset: CGSize(width: 0, height: -1), blur: 4 * style.shadows,
+                                  color: NSColor.black.withAlphaComponent(0.48 * style.shadows).cgColor)
+            }
+            drawLine(in: (row.activeMarks == nil ? ink : style.unsung).cgColor)
+            context.restoreGState()
+        } else if row.hasLyricHighlight, row.activeMarks == nil, let highlight = hdrColors?.lyric {
+            drawLine(in: highlight)
+        }
+        if let marks = row.activeMarks, !marks.isEmpty,
+           let highlight = hdrColors == nil ? ink.cgColor : hdrColors?.lyric {
+            context.saveGState()
+            let clips = marks.map { range in
+                CGRect(x: origin.x + range.lowerBound * scale, y: 0,
+                       width: (range.upperBound - range.lowerBound) * scale, height: bounds.height)
+            }
+            context.clip(to: clips)
+            drawLine(in: highlight)
+            context.restoreGState()
+        }
     }
 
     private func drawIntroTitle(_ row: NotchTextLayout.VisibleRow, intro: NotchTextLayout.IntroTitle,

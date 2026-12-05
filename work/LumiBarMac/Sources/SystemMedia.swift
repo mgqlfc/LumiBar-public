@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Synchronization
 
 enum SystemMedia {
     struct Snapshot: Decodable, Sendable {
@@ -103,6 +104,19 @@ enum SystemMedia {
                 && processIdentifier == track.pid && matchesSession(track))
         }
 
+        func signalsSeek(after previous: Snapshot) -> Bool {
+            guard let elapsedTimeMicros, let previousElapsed = previous.elapsedTimeMicros,
+                  elapsedTimeMicros.isFinite, previousElapsed.isFinite,
+                  playing == previous.playing, playbackRate == previous.playbackRate else { return false }
+            let change = (elapsedTimeMicros - previousElapsed) / 1_000_000
+            if let timestampEpochMicros, let previousTime = previous.timestampEpochMicros,
+               timestampEpochMicros.isFinite, previousTime.isFinite, timestampEpochMicros >= previousTime {
+                let rate = playing == false ? 0 : playbackRate ?? 1
+                return abs(change - (timestampEpochMicros - previousTime) / 1_000_000 * rate) >= 1
+            }
+            return change <= -1
+        }
+
         func acceptsVerifiedWebCommand(for track: Track) -> Bool {
             guard let origin = browserLyricOrigin(for: track.player) else { return true }
             guard track.browserLyricOrigin == .musicSite, lyricMediaKind(for: track.player) != .playbackOnly else {
@@ -196,7 +210,19 @@ enum SystemMedia {
         }
     }
 
-    static var executable: URL? {
+    private static let executableCache = Mutex(resolveExecutable())
+
+    static var executable: URL? { executableCache.withLock { $0 } }
+
+    static func refreshExecutable() -> URL? {
+        let found = resolveExecutable()
+        return executableCache.withLock { cached in
+            cached = found
+            return found
+        }
+    }
+
+    private static func resolveExecutable() -> URL? {
         let bundled = Bundle.main.resourceURL?.appending(path: "media-control/bin/media-control")
         let system = ["/opt/homebrew/bin/media-control", "/usr/local/bin/media-control"]
             .map { URL(fileURLWithPath: $0) }

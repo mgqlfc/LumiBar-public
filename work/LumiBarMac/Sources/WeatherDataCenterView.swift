@@ -29,24 +29,30 @@ struct WeatherPlotPointer: NSViewRepresentable {
     func makeNSView(context: Context) -> TrackingView {
         let view = TrackingView()
         view.clipsToBounds = true
-        view.samplesFromMenuBar = flyout != nil
-        flyout?.registerPlotPointer(view)
+        view.flyout = flyout
         return view
     }
 
     func updateNSView(_ view: TrackingView, context: Context) {
         view.onMove = onMove
-        view.samplesFromMenuBar = flyout != nil
-        flyout?.registerPlotPointer(view)
+        view.flyout = flyout
     }
 
     static func dismantleNSView(_ view: TrackingView, coordinator: ()) {
         view.onMove = nil
+        view.flyout = nil
     }
 
     final class TrackingView: NSView {
         var onMove: ((CGPoint?, CGFloat) -> Void)?
-        var samplesFromMenuBar = false
+        weak var flyout: WeatherFlyoutLayout? {
+            didSet {
+                guard oldValue !== flyout else { return }
+                oldValue?.unregisterPlotPointer(self)
+                flyout?.registerPlotPointer(self)
+                updateTrackingAreas()
+            }
+        }
         private var area: NSTrackingArea?
         private var lastPointer: CGPoint?
 
@@ -55,8 +61,9 @@ struct WeatherPlotPointer: NSViewRepresentable {
 
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
-            guard !samplesFromMenuBar else { return }
             if let area { removeTrackingArea(area) }
+            area = nil
+            guard flyout == nil else { return }
             let next = NSTrackingArea(rect: .zero,
                                       options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
                                       owner: self, userInfo: nil)
@@ -71,7 +78,7 @@ struct WeatherPlotPointer: NSViewRepresentable {
         override func mouseExited(with event: NSEvent) { reportPointer(nil) }
 
         func samplePointer() {
-            guard let window, window.isVisible, !window.ignoresMouseEvents else {
+            guard let window, window.isVisible, !window.ignoresMouseEvents, !isHiddenOrHasHiddenAncestor else {
                 reportPointer(nil)
                 return
             }
@@ -88,7 +95,7 @@ struct WeatherPlotPointer: NSViewRepresentable {
     }
 }
 
-// MARK: - Stationary In-Place Morphing Toggle Button (48×46pt, Solid Entry ⇄ Translucent Floating Return)
+// MARK: - Stationary In-Place Morphing Toggle Button (48×46pt, Tinted Liquid Glass Entry ⇄ Translucent Floating Return)
 
 struct WeatherDataCenterToggleButton: View {
     static let fixedWidth: CGFloat = 48
@@ -102,6 +109,7 @@ struct WeatherDataCenterToggleButton: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewState private var hovering = false
 
     private var dark: Bool { colorScheme == .dark }
@@ -109,22 +117,38 @@ struct WeatherDataCenterToggleButton: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12)
-        let stroke: Color = if isReturn {
-            hovering
-                ? (dark ? Color.white.opacity(0.30) : accent.opacity(0.38))
-                : Color.primary.opacity(dark ? 0.16 : 0.12)
+        let glassTintOpacity: Double = if isReturn {
+            hovering ? (dark ? 0.28 : 0.23) : (dark ? 0.16 : 0.13)
         } else {
-            accent.opacity(hovering ? (dark ? 0.42 : 0.30) : (dark ? 0.28 : 0.20))
+            hovering ? (dark ? 0.32 : 0.26) : (dark ? 0.24 : 0.19)
         }
         let iconColor: Color = if isReturn {
-            hovering ? (dark ? Color.white : accent) : Color.primary.opacity(0.84)
+            hovering
+                ? (dark ? Color.white : accent)
+                : (dark ? Color.white.opacity(0.88) : accent.opacity(0.88))
         } else {
-            accent
+            dark ? Color.white.opacity(hovering ? 1.0 : 0.95) : accent
         }
-        let labelColor: Color = if isReturn {
-            hovering ? (dark ? Color.white : Color.primary) : Color.secondary
+        let labelColor: Color = if !dark {
+            Color.primary.opacity(hovering ? 1 : 0.78)
+        } else if isReturn {
+            Color.white.opacity(hovering ? 0.96 : 0.76)
         } else {
-            dark ? Color.white.opacity(0.92) : accent
+            Color.white.opacity(hovering ? 0.98 : 0.90)
+        }
+        let rimGradient = LinearGradient(
+            colors: [
+                Color.white.opacity(hovering ? (dark ? 0.28 : 0.56) : (dark ? 0.18 : 0.42)),
+                accent.opacity(hovering ? (dark ? 0.26 : 0.22) : (dark ? 0.16 : 0.14)),
+                accent.opacity(hovering ? (dark ? 0.16 : 0.14) : (dark ? 0.09 : 0.08))
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        let sheenOpacity: Double = if isReturn {
+            hovering ? (dark ? 0.11 : 0.22) : (dark ? 0.06 : 0.14)
+        } else {
+            hovering ? (dark ? 0.13 : 0.26) : (dark ? 0.08 : 0.18)
         }
 
         Button(action: action) {
@@ -150,28 +174,49 @@ struct WeatherDataCenterToggleButton: View {
             }
             .frame(width: Self.fixedWidth, height: Self.fixedHeight)
             .background {
-                if isReturn {
-                    shape
-                        .fill(.ultraThinMaterial)
-                        .overlay {
-                            shape.fill(hovering
-                                       ? (dark ? Color.black.opacity(0.46) : Color.white.opacity(0.84))
-                                       : (dark ? Color.black.opacity(0.14) : Color.white.opacity(0.24)))
-                        }
+                if reduceTransparency {
+                    shape.fill(isReturn
+                               ? (dark ? Color.black.opacity(hovering ? 0.74 : 0.56) : Color.white.opacity(hovering ? 0.92 : 0.76))
+                               : accent.opacity(hovering ? (dark ? 0.34 : 0.22) : (dark ? 0.24 : 0.15)))
+                } else if isReturn {
+                    // Subtle backing veil keeps the floating return button legible over dense trend cards.
+                    shape.fill(hovering
+                               ? (dark ? Color.black.opacity(0.24) : Color.white.opacity(0.46))
+                               : (dark ? Color.black.opacity(0.10) : Color.white.opacity(0.22)))
                 } else {
+                    shape.fill(Color.white.opacity(dark ? 0.08 : 0.20))
+                }
+            }
+            .glassEffect(reduceTransparency ? .identity : .regular.tint(accent.opacity(glassTintOpacity)).interactive(),
+                         in: shape)
+            .overlay {
+                if !reduceTransparency {
                     shape
-                        .fill(accent.opacity(hovering ? (dark ? 0.25 : 0.17) : (dark ? 0.17 : 0.115)))
+                        .fill(
+                            RadialGradient(
+                                colors: [
+                                    Color.white.opacity(sheenOpacity),
+                                    accent.opacity(hovering ? (dark ? 0.06 : 0.04) : (dark ? 0.03 : 0.02)),
+                                    .clear
+                                ],
+                                center: UnitPoint(x: 0.24, y: 0.10),
+                                startRadius: 1,
+                                endRadius: 42
+                            )
+                        )
+                        .allowsHitTesting(false)
                 }
             }
             .overlay {
-                shape.strokeBorder(stroke, lineWidth: isReturn && hovering ? 0.9 : 0.7)
+                shape.strokeBorder(rimGradient, lineWidth: hovering ? 0.65 : 0.5)
                     .allowsHitTesting(false)
             }
-            .shadow(color: isReturn
-                    ? Color.black.opacity(hovering ? (dark ? 0.36 : 0.15) : (dark ? 0.14 : 0.06))
+            .shadow(color: isReturn && !reduceTransparency
+                    ? Color.black.opacity(hovering ? (dark ? 0.18 : 0.09) : (dark ? 0.08 : 0.04))
                     : .clear,
-                    radius: hovering ? 8 : 3.5, y: hovering ? 3 : 1.5)
-            .opacity(isReturn && !hovering ? 0.55 : 1.0)
+                    radius: hovering ? 3 : 1.5,
+                    y: hovering ? 1 : 0.5)
+            .opacity(isReturn && !hovering && !reduceTransparency ? 0.55 : 1.0)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
@@ -218,6 +263,21 @@ private struct DataCenterSegments<Choice: Hashable>: View {
                             if selected {
                                 Capsule()
                                     .fill(accent.opacity(dark ? 0.28 : 0.17))
+                                    .overlay {
+                                        Capsule()
+                                            .strokeBorder(
+                                                LinearGradient(
+                                                    colors: [
+                                                        Color.white.opacity(dark ? 0.26 : 0.62),
+                                                        accent.opacity(dark ? 0.30 : 0.24),
+                                                        accent.opacity(dark ? 0.14 : 0.12)
+                                                    ],
+                                                    startPoint: .topLeading,
+                                                    endPoint: .bottomTrailing
+                                                ),
+                                                lineWidth: 0.5
+                                            )
+                                    }
                                     .matchedGeometryEffect(id: "segment", in: motion)
                             }
                         }
@@ -375,6 +435,9 @@ struct WeatherDataCenterView: View {
     private var accent: Color { Color.accentColor }
     private var hairline: Color { Color.primary.opacity(dark ? 0.095 : 0.085) }
     private var cityTimeZone: TimeZone { weather.resolvedTimeZone(cityTimeZone: model.city?.timezone) }
+    private var upcomingAir: [Weather.AirQualityPoint] {
+        weather.upcomingAirQualityHours(at: now, cityTimeZone: model.city?.timezone)
+    }
     private var bottomScrollPadding: CGFloat {
         let lastAnchor: DataCenterAnchor = weather.days.isEmpty ? .indices : .tenDay
         return Self.bottomScrollPadding(contentHeight: contentHeight, viewportHeight: viewportHeight,
@@ -549,7 +612,7 @@ struct WeatherDataCenterView: View {
         let entries = weather.dataCenterHours(at: now, cityTimeZone: model.city?.timezone)
         let liveAqi = weather.airQuality?.aqi ?? weather.aqi
         let liveAqiColor = aqiSemanticColor(liveAqi, dark: dark)
-        let hourlyAir = Array((weather.airQualityForecast?.hourly ?? []).prefix(24))
+        let hourlyAir = upcomingAir
         let hoveredAirPoint = hoveredAirHourIndex.flatMap { hourlyAir.indices.contains($0) ? hourlyAir[$0] : nil }
         let activeAirColor: Color = if let hoveredAqi = hoveredAirPoint?.aqi {
             aqiSemanticColor(hoveredAqi, dark: dark)
@@ -673,7 +736,7 @@ struct WeatherDataCenterView: View {
         let nearestForecast = entries.first { !$0.isObservation }
 
         if hourlyMetric == .air {
-            let slice = Array((weather.airQualityForecast?.hourly ?? []).prefix(24))
+            let slice = upcomingAir
             if let airIdx = hoveredAirHourIndex, slice.indices.contains(airIdx) {
                 let t = formattedTimestamp(slice[airIdx].time)
                 return (false, "预报时段", "预报 · \(t)", "\(t) 空气质量与能见度预报")
@@ -1060,7 +1123,7 @@ struct WeatherDataCenterView: View {
 
     @ViewBuilder
     private func airChartArea(entries: [Weather.ChartHourEntry]) -> some View {
-        let hourlyAir = Array((weather.airQualityForecast?.hourly ?? []).prefix(24))
+        let hourlyAir = upcomingAir
         if !hourlyAir.isEmpty {
             airAndVisibilityChart(points: hourlyAir, entries: entries)
         } else {
@@ -1199,6 +1262,7 @@ struct WeatherDataCenterView: View {
             let step = plotW / CGFloat(points.count)
             let barW = max(4, step - 3.5)
 
+            var markedNextDay = false
             for (idx, pt) in points.enumerated() {
                 let cx = left + (CGFloat(idx) + 0.5) * step
                 if let val = pt.aqi, val.isFinite, val >= 0 {
@@ -1210,7 +1274,9 @@ struct WeatherDataCenterView: View {
                 }
                 if idx == 0 || idx == points.count - 1 || idx % 6 == 0 {
                     let anchor: UnitPoint = idx == 0 ? .leading : (idx == points.count - 1 ? .trailing : .center)
-                    context.draw(Text(shortHourLabel(pt.time)).font(.system(size: 8.5)).foregroundStyle(labelColor),
+                    let label = axisTickLabel(clock: pt.time, date: WeatherAPI.date(pt.time, in: cityTimeZone),
+                                              markedNextDay: &markedNextDay)
+                    context.draw(Text(label).font(.system(size: 8.5)).foregroundStyle(labelColor),
                                  at: CGPoint(x: cx, y: bottom + 12), anchor: anchor)
                 }
             }
@@ -1370,13 +1436,7 @@ struct WeatherDataCenterView: View {
         entries: [Weather.ChartHourEntry],
         cityTimeZone: TimeZone
     ) -> Double? {
-        let targetDate: Date? = {
-            if let iso = WeatherAPI.date(time) { return iso }
-            let parser = Date.ISO8601FormatStyle(timeZone: cityTimeZone)
-                .year().month().day().time(includingFractionalSeconds: false)
-            return try? parser.parse(time.count == 16 ? time + ":00" : time)
-        }()
-        guard let targetDate else { return nil }
+        guard let targetDate = WeatherAPI.date(time, in: cityTimeZone) else { return nil }
         return entries.first(where: { entry in
             guard !entry.isObservation, let entryDate = entry.date else { return false }
             return abs(entryDate.timeIntervalSince(targetDate)) < 1800
@@ -2165,6 +2225,8 @@ struct WeatherDataCenterView: View {
 
     private func periodHalf(title: String, symbol: String, period: Weather.Day.Period, isDay: Bool, fallbackCode: Int) -> some View {
         let tint = isDay ? Color.rgb(dark ? 0xFFC078 : 0xB8620B) : Color.rgb(dark ? 0x93BCFF : 0x2F5FC2)
+        let code = Weather.forecastPeriodCode(period.conditionCode) ?? fallbackCode
+        let condition = period.text ?? Weather.appearance(code, day: isDay).name
         let tempText: String = {
             if let lo = period.min, let hi = period.max { return "\(degrees(lo))~\(degrees(hi))" }
             if let hi = period.max { return degrees(hi) }
@@ -2182,7 +2244,7 @@ struct WeatherDataCenterView: View {
         }()
         let windText: String = {
             var parts: [String] = []
-            if let dir = period.windDirection, dir.isFinite, dir >= 0 { parts.append(compassDirection(dir)) }
+            if let dir = period.windDirection, dir.isFinite, dir >= 0 { parts.append(Self.compassDirection(dir)) }
             if model.windUnit == .beaufort {
                 if let scale = period.windScale { parts.append("\(scale) 级") }
                 else if let speed = period.windKmh { parts.append(formattedWindSpeed(speed)) }
@@ -2195,22 +2257,19 @@ struct WeatherDataCenterView: View {
         }()
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Label(title, systemImage: symbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(tint)
-                Spacer(minLength: 4)
+            Label(title, systemImage: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint)
+
+            HStack(alignment: .center, spacing: 5) {
+                WeatherIcon(code: code, day: isDay, size: 18, centersArtwork: true)
+                WeatherPeriodCondition(text: condition, animates: appearance.animation && !reduceMotion)
                 Text(tempText)
                     .font(.system(size: 13, weight: .medium))
                     .monospacedDigit()
                     .contentTransition(.numericText())
-            }
-
-            HStack(spacing: 5) {
-                WeatherIcon(code: fallbackCode, day: isDay, size: 18, centersArtwork: true)
-                Text(period.text ?? Weather.appearance(fallbackCode, day: isDay).name)
-                    .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             VStack(alignment: .leading, spacing: 3.5) {
@@ -2277,7 +2336,9 @@ struct WeatherDataCenterView: View {
             }
             return text
         }
-        let nearestClock = nearestForecast.map { shortTime($0.hour.time) }
+        let nearestClock = nearestForecast.map { entry in
+            entry.date.map { Self.clockLabel($0, in: cityZone) } ?? shortTime(entry.hour.time)
+        }
         func forecastTitle(_ base: String) -> String {
             guard !isHoveringForecast, hasFreshObservation, let clock = nearestClock else { return base }
             return "\(base) · \(clock)"
@@ -2352,25 +2413,31 @@ struct WeatherDataCenterView: View {
             let gustKmh = isHoveringForecast ? focusHour?.windGustKmh : nearestForecast?.hour.windGustKmh
             let speedPair = speedKmh.map(windVal)
             let gustPair = gustKmh.map(windVal)
-            let level = speedKmh.flatMap(Weather.beaufortLevel(forKmh:)) ?? (hasFreshObservation ? weather.windLevel : nil)
+            let speedLevel = speedKmh.flatMap(Weather.beaufortLevel(forKmh:))
+            let direction: String? = if let angle = focusHour?.windDirection, (0...360).contains(angle), speedLevel != 0 {
+                Self.compassDirection(angle)
+            } else {
+                nil
+            }
             if model.windUnit == .beaufort {
                 var items: [TrendLinkedReading] = [
                     .init(id: "wind-level", title: "持续风级", value: speedPair?.value ?? "—", icon: "wind", note: speedPair?.unit, help: "按蒲氏风级换算"),
                     .init(id: "wind-gust-level", title: forecastTitle("阵风"), value: gustPair?.value ?? "—", icon: "gauge.with.needle", note: gustPair?.unit,
                           help: isHoveringForecast ? "按蒲氏风级换算" : "近时预报阵风参考（实况接口未提供阵风）")
                 ]
-                if !isHoveringForecast, hasFreshObservation, let dir = weather.windDirection, dir.isFinite, dir >= 0, level != 0 {
-                    let labels = ["北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风"]
-                    let dirLabel = labels[Int((max(0, min(360, dir)) / 45).rounded()) % 8]
-                    items.append(.init(id: "wind-dir", title: "风向", value: dirLabel, icon: "safari", note: nil, help: nil))
+                if let direction {
+                    items.append(.init(id: "wind-dir", title: "风向", value: direction, icon: "safari", note: nil, help: nil))
                 }
                 return items
             }
+            let speedNote = isHoveringForecast || !hasFreshObservation
+                ? [speedPair?.unit, direction].compactMap { $0 }.joined(separator: " · ")
+                : speedPair?.unit
             return [
-                .init(id: "wind-speed", title: "持续风速", value: speedPair?.value ?? "—", icon: "wind", note: speedPair?.unit, help: nil),
+                .init(id: "wind-speed", title: "持续风速", value: speedPair?.value ?? "—", icon: "wind", note: speedNote, help: nil),
                 .init(id: "wind-gust", title: forecastTitle("阵风"), value: gustPair?.value ?? "—", icon: "wind", note: gustPair?.unit,
                       help: isHoveringForecast ? nil : "近时预报阵风参考（实况接口未提供阵风）"),
-                .init(id: "wind-level", title: "风力等级", value: level.map { $0 > 17 ? ">17 级" : "\($0) 级" } ?? "—", icon: "gauge.with.needle", note: "蒲氏", help: "按蒲氏风级换算")
+                .init(id: "wind-level", title: "风力等级", value: speedLevel.map { $0 > 17 ? ">17 级" : "\($0) 级" } ?? "—", icon: "gauge.with.needle", note: "蒲氏", help: "按蒲氏风级换算")
             ]
 
         case .pressure:
@@ -2413,7 +2480,7 @@ struct WeatherDataCenterView: View {
             ]
 
         case .air:
-            let hourlyAir = Array((weather.airQualityForecast?.hourly ?? []).prefix(24))
+            let hourlyAir = weather.upcomingAirQualityHours(at: now, cityTimeZone: model.city?.timezone)
             if let airIdx = hoveredAirHourIndex, hourlyAir.indices.contains(airIdx) {
                 let pt = hourlyAir[airIdx]
                 let aqiVal = pt.aqiDisplay ?? pt.aqi.map { fmt($0) } ?? "—"
@@ -2531,8 +2598,12 @@ struct WeatherDataCenterView: View {
 
     private func axisTickLabel(for entry: Weather.ChartHourEntry, markedNextDay: inout Bool) -> String {
         if entry.isObservation { return "实况" }
-        let clock = shortHourLabel(entry.hour.time)
-        if let date = entry.date, !isSameCityDay(date, as: now), !markedNextDay {
+        return axisTickLabel(clock: entry.hour.time, date: entry.date, markedNextDay: &markedNextDay)
+    }
+
+    private func axisTickLabel(clock text: String, date: Date?, markedNextDay: inout Bool) -> String {
+        let clock = date.map { Self.clockLabel($0, in: cityTimeZone) } ?? shortHourLabel(text)
+        if let date, !isSameCityDay(date, as: now), !markedNextDay {
             markedNextDay = true
             let dayText = cityDayLabel(for: date).weekday
             return "\(dayText) \(clock)"
@@ -2541,17 +2612,13 @@ struct WeatherDataCenterView: View {
     }
 
     private func formattedHourWithCrossDay(_ entry: Weather.ChartHourEntry) -> String {
-        let clock = shortHourLabel(entry.hour.time)
-        if let date = entry.date, !isSameCityDay(date, as: now) {
-            let lbl = cityDayLabel(for: date)
-            return "\(lbl.weekday) \(clock)"
-        }
-        return clock
+        formattedTimestamp(entry.hour.time, date: entry.date)
     }
 
-    private func formattedTimestamp(_ text: String) -> String {
-        let clock = shortHourLabel(text)
-        if let date = WeatherAPI.date(text), !isSameCityDay(date, as: now) {
+    private func formattedTimestamp(_ text: String, date: Date? = nil) -> String {
+        guard let date = date ?? WeatherAPI.date(text, in: cityTimeZone) else { return shortHourLabel(text) }
+        let clock = Self.clockLabel(date, in: cityTimeZone)
+        if !isSameCityDay(date, as: now) {
             let lbl = cityDayLabel(for: date)
             return "\(lbl.weekday) \(clock)"
         }
@@ -2625,8 +2692,16 @@ struct WeatherDataCenterView: View {
         return text
     }
 
+    private static func clockLabel(_ date: Date, in timeZone: TimeZone) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
     private func shortClock(_ text: String?) -> String {
         guard let text, !text.isEmpty else { return "—" }
+        if let date = WeatherAPI.date(text) { return Self.clockLabel(date, in: cityTimeZone) }
         return shortHourLabel(text)
     }
 
@@ -2646,39 +2721,19 @@ struct WeatherDataCenterView: View {
     }
 
     private func parseCityDate(_ text: String) -> Date? {
-        if let iso = WeatherAPI.date(text) { return iso }
-        let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return nil }
-        return cityCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12))
+        WeatherAPI.date(text) ?? Weather.forecastDate(text, calendar: cityCalendar)
     }
 
     private func cityDayLabel(_ text: String) -> (weekday: String, date: String) {
-        let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3,
-              let date = cityCalendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: 12)) else {
-            return ("", text)
-        }
+        guard let date = Weather.forecastDate(text, calendar: cityCalendar) else { return ("", text) }
         return cityDayLabel(for: date)
     }
 
     private func cityDayLabel(for date: Date) -> (weekday: String, date: String) {
-        let cal = cityCalendar
-        let startNow = cal.startOfDay(for: now)
-        let startTarget = cal.startOfDay(for: date)
-        let diff = cal.dateComponents([.day], from: startNow, to: startTarget).day
-        let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-        let weekday: String = switch diff {
-        case 0: "今天"
-        case 1: "明天"
-        case 2: "后天"
-        default: weekdays[cal.component(.weekday, from: date) - 1]
-        }
-        let month = cal.component(.month, from: date)
-        let day = cal.component(.day, from: date)
-        return (weekday, "\(month)/\(day)")
+        Weather.forecastDayLabel(for: date, now: now, calendar: cityCalendar, includesDayAfterTomorrow: true)
     }
 
-    private func compassDirection(_ value: Double) -> String {
+    private static func compassDirection(_ value: Double) -> String {
         let labels = ["北风", "东北风", "东风", "东南风", "南风", "西南风", "西风", "西北风"]
         return labels[Int((max(0, min(360, value)) / 45).rounded()) % 8]
     }
@@ -2836,5 +2891,20 @@ private func precipitationKindLabel(_ type: String?) -> String? {
     case "ice": "冰雹"
     case "mixed": "雨夹雪"
     default: nil
+    }
+}
+
+
+private struct WeatherPeriodCondition: View {
+    let text: String
+    let animates: Bool
+    @ViewState private var visible = false
+
+    var body: some View {
+        let width = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width
+        ScrollingLine(text: text, label: Text(text).font(.system(size: 12, weight: .medium)),
+                      textWidth: width, height: 18, scroll: animates && visible)
+            .onScrollVisibilityChange(threshold: 0.1) { visible = $0 }
+            .help(text)
     }
 }

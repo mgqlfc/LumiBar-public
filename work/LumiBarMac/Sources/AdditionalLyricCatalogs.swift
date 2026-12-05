@@ -136,7 +136,21 @@ extension OnlineLyricCatalogs {
             // Keep the line clock from the verified line track. Word timings use the source's absolute clock.
             lines[match].words = timing
         }
-        return lines
+        var unique: [Lyric] = []
+        for line in lines {
+            guard let previous = unique.last, previous.time == line.time else {
+                unique.append(line)
+                continue
+            }
+            if previous.words.isEmpty, !line.words.isEmpty {
+                var timed = line
+                if timed.translation == nil, previous.text == line.text { timed.translation = previous.translation }
+                unique[unique.count - 1] = timed
+            } else if previous.translation == nil, previous.text == line.text {
+                unique[unique.count - 1].translation = line.translation
+            }
+        }
+        return unique
     }
 
     private static func deezerWords(_ tokens: [DeezerLyrics.Payload.Word], using text: String) -> [Lyric.Word]? {

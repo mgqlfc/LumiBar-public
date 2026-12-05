@@ -14,13 +14,13 @@ final class MusicCapsuleFlyoutLayout {
     var returnStage: FlyoutReturnStage?
     var infoWidth: CGFloat = 0
     var anchorX: CGFloat = 0
+    var transportPlaying = false
 }
 
 struct MusicCapsuleFlyout: View {
     let layout: MusicCapsuleFlyoutLayout
     let model: MusicModel
     let appearance: AppearanceModel
-    let initiallyPlaying: Bool
     let send: (SystemMedia.Command) -> Void
 
     var body: some View {
@@ -50,7 +50,7 @@ struct MusicCapsuleFlyout: View {
                 }
                 if phase.showsControls && (returnStage == nil || returnStage == .fadingContent) ||
                     phase == .shrinkingGlass || phase == .growingControls {
-                    MusicTransportStrip(model: model, initiallyPlaying: initiallyPlaying, send: send)
+                    MusicTransportStrip(playing: model.track?.playing ?? layout.transportPlaying, send: send)
                         .opacity(phase.showsControls && returnStage == nil ? 1 : 0)
                         .allowsHitTesting(phase == .controls && returnStage == nil)
                         .accessibilityHidden(phase != .controls || returnStage != nil)
@@ -69,13 +69,10 @@ struct MusicCapsuleFlyout: View {
 struct MusicTransportStrip: View {
     static let size = CGSize(width: 108, height: 34)
 
-    let model: MusicModel
-    let initiallyPlaying: Bool
+    let playing: Bool
     let send: (SystemMedia.Command) -> Void
-    @ViewState private var lastReportedPlayback: Bool? = nil
 
     var body: some View {
-        let playing = model.track?.playing ?? lastReportedPlayback ?? initiallyPlaying
         HStack(spacing: 2) {
             key("上一首", symbol: "backward.end.fill", id: "previous", command: .previous)
             key(playing ? "暂停" : "播放", symbol: playing ? "pause.fill" : "play.fill",
@@ -85,9 +82,6 @@ struct MusicTransportStrip: View {
         .frame(width: Self.size.width, height: Self.size.height)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("音乐播控")
-        .onChange(of: model.track?.playing) { _, playing in
-            if let playing { lastReportedPlayback = playing }
-        }
     }
 
     private func key(_ label: String, symbol: String, id: String, command: SystemMedia.Command,

@@ -72,6 +72,20 @@ struct LyricRecording: Sendable {
         return second.contains(cjk) && first.contains(latin)
     }
 
+    func verifiedLatinCredit(for track: Track) -> String? {
+        let credit = Self.identity(artist)
+        let original = Self.identity(track.artist)
+        let albumKey = Self.identity(album)
+        guard !albumKey.isEmpty, albumKey == Self.identity(track.album),
+              !title.isEmpty, Self.identity(title) == Self.identity(track.title),
+              Self.version(in: title) == Self.version(in: track.title),
+              !credit.contains(/[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]/),
+              Self.crossScript(credit, original), Self.closeTransliteration(credit, original),
+              duration.isFinite, track.duration.isFinite, duration > 0, track.duration > 0,
+              abs(duration - track.duration) <= 1.5 else { return nil }
+        return artist
+    }
+
     private static func closeTransliteration(_ first: String, _ second: String) -> Bool {
         let left = identity(first.applyingTransform(.toLatin, reverse: false) ?? first)
         let right = identity(second.applyingTransform(.toLatin, reverse: false) ?? second)
@@ -137,8 +151,16 @@ struct LyricCandidate: Sendable, Identifiable {
 
     var id: String { "\(source.rawValue):\(recording.id)" }
 
-    func score(for track: Track) -> LyricMatchScore? {
-        guard var result = recording.match(to: track),
+    func score(for track: Track, verifiedArtist: String? = nil) -> LyricMatchScore? {
+        var base = recording.match(to: track)
+        if let verifiedArtist {
+            var query = track
+            query.artist = verifiedArtist
+            if let verified = recording.match(to: query), verified.points > (base?.points ?? Int.min) {
+                base = verified
+            }
+        }
+        guard var result = base,
               let vocalLines = timedLines(for: track) else { return nil }
 
         let measured = vocalLines.filter { line in
@@ -175,10 +197,11 @@ struct LyricCandidate: Sendable, Identifiable {
 
 struct RankedLyric: Sendable, Identifiable {
     let candidate: LyricCandidate
-    let score: LyricMatchScore?
+    fileprivate(set) var score: LyricMatchScore?
     var translationSource: MusicModel.LyricSource? = nil
     var rejected = false
     fileprivate(set) var manualSearchTrackKey: String? = nil
+    fileprivate var verifiedSearchCredit: (key: String, artist: String)?
     var id: String { candidate.id }
 
     init(candidate: LyricCandidate, score: LyricMatchScore?, translationSource: MusicModel.LyricSource? = nil,
@@ -194,10 +217,14 @@ struct RankedLyric: Sendable, Identifiable {
         if let manualSearchTrackKey {
             return manualSearchTrackKey == track.key && candidate.timedLines(for: track) != nil
         }
+        if let verifiedSearchCredit {
+            guard verifiedSearchCredit.key == track.key else { return false }
+            return candidate.score(for: track, verifiedArtist: verifiedSearchCredit.artist) != nil
+        }
         return candidate.score(for: track) != nil
     }
 
-    static func rank(_ candidates: [LyricCandidate], for track: Track,
+    static func rank(_ candidates: [LyricCandidate], for track: Track, verifiedArtist: String? = nil,
                      sourceOrder: [MusicModel.LyricSource], rejecting rejectedIDs: Set<String> = []) -> [Self] {
         let priorities = Dictionary(uniqueKeysWithValues: sourceOrder.enumerated().map { ($1, $0) })
         func precedes(_ lhs: Self, _ rhs: Self) -> Bool {
@@ -211,7 +238,7 @@ struct RankedLyric: Sendable, Identifiable {
         }
         let scored = candidates.map { candidate in
             let rejected = rejectedIDs.contains(candidate.id)
-            return Self(candidate: candidate, score: rejected ? nil : candidate.score(for: track), rejected: rejected)
+            return Self(candidate: candidate, score: rejected ? nil : candidate.score(for: track, verifiedArtist: verifiedArtist), rejected: rejected)
         }.sorted(by: precedes)
         let donors = scored.filter { $0.score != nil && $0.candidate.lines.contains { $0.translation?.isEmpty == false } }
         guard !donors.isEmpty else { return scored }
@@ -328,21 +355,26 @@ enum LyricLookup {
 
     private actor Results {
         let track: Track
+        let verifiedArtist: String?
         let rejectedIDs: Set<String>
         let firstMatch: @MainActor @Sendable (RankedLyric) -> Void
-        private(set) var received: [LyricCandidate] = []
+        private(set) var received: [String: LyricCandidate] = [:]
         private var announcedFirstMatch = false
 
-        init(track: Track, rejectedIDs: Set<String>, firstMatch: @escaping @MainActor @Sendable (RankedLyric) -> Void) {
+        init(track: Track, verifiedArtist: String?, rejectedIDs: Set<String>, firstMatch: @escaping @MainActor @Sendable (RankedLyric) -> Void) {
             self.track = track
+            self.verifiedArtist = verifiedArtist
             self.rejectedIDs = rejectedIDs
             self.firstMatch = firstMatch
         }
 
         func accept(_ candidate: LyricCandidate) async {
             guard !candidate.lines.isEmpty, !Task.isCancelled else { return }
-            received.append(candidate)
-            if !announcedFirstMatch, !rejectedIDs.contains(candidate.id), let score = candidate.score(for: track), score.canPreview {
+            let score = candidate.score(for: track, verifiedArtist: verifiedArtist)
+            if let previous = received[candidate.id],
+               (previous.score(for: track, verifiedArtist: verifiedArtist)?.points ?? Int.min) >= (score?.points ?? Int.min) { return }
+            received[candidate.id] = candidate
+            if !announcedFirstMatch, !rejectedIDs.contains(candidate.id), let score, score.canPreview {
                 announcedFirstMatch = true
                 await firstMatch(RankedLyric(candidate: candidate, score: score))
             }
@@ -350,18 +382,24 @@ enum LyricLookup {
     }
 
     @concurrent
-    static func ranked(for track: Track, manualSelectionFor originalTrack: Track? = nil, sources: [Source],
+    static func ranked(for track: Track, manualSelectionFor originalTrack: Track? = nil, verifiedArtist: String? = nil, sources: [Source],
                        sourceOrder: [Source], rejecting rejectedIDs: Set<String> = [],
                        firstMatch: @escaping @MainActor @Sendable (RankedLyric) -> Void = { _ in }) async -> [RankedLyric] {
         let sources = sources.filter { $0 != .automatic && $0 != .local }
-        let catalog = sources.contains(.netease)
-            ? Task { await NeteaseBridge.lyricsRecordings(for: track) } : nil
-        let results = Results(track: track, rejectedIDs: rejectedIDs, firstMatch: firstMatch)
+        var scoringTrack = track
+        if let verifiedArtist { scoringTrack.artist = verifiedArtist }
+        let queries = verifiedArtist == nil ? [track] : [scoringTrack, track]
+        let results = Results(track: track, verifiedArtist: verifiedArtist, rejectedIDs: rejectedIDs, firstMatch: firstMatch)
         await withTaskGroup(of: Bool.self) { tasks in
-            for source in sources {
-                tasks.addTask {
-                    await fetch(source, for: track, catalog: catalog, report: { await results.accept($0) })
-                    return true
+            let catalogs = queries.map { query in
+                sources.contains(.netease) ? Task { await NeteaseBridge.lyricsRecordings(for: query) } : nil
+            }
+            for (query, catalog) in zip(queries, catalogs) {
+                for source in sources {
+                    tasks.addTask {
+                        await fetch(source, for: query, catalog: catalog, report: { await results.accept($0) })
+                        return true
+                    }
                 }
             }
             tasks.addTask {
@@ -369,18 +407,24 @@ enum LyricLookup {
                 return false
             }
 
-            for _ in sources {
+            for _ in 0..<(queries.count * sources.count) {
                 guard await tasks.next() == true, !Task.isCancelled else { break }
             }
             tasks.cancelAll()
-            catalog?.cancel()
+            for catalog in catalogs { catalog?.cancel() }
         }
         guard !Task.isCancelled else { return [] }
-        let ranked = await RankedLyric.rank(results.received, for: track, sourceOrder: sourceOrder, rejecting: rejectedIDs)
-        guard let originalTrack else { return ranked }
+        let candidates = await Array(results.received.values)
+        let ranked = RankedLyric.rank(candidates, for: track, verifiedArtist: verifiedArtist, sourceOrder: sourceOrder, rejecting: rejectedIDs)
         return ranked.map { result in
             var result = result
-            result.manualSearchTrackKey = originalTrack.key
+            result.manualSearchTrackKey = originalTrack?.key
+            if let verifiedArtist {
+                result.verifiedSearchCredit = (track.key, verifiedArtist)
+                if LyricRecording.identity(result.candidate.recording.artist) == LyricRecording.identity(verifiedArtist) {
+                    result.score?.add(0, "使用已核实的歌手别名：\(verifiedArtist)")
+                }
+            }
             return result
         }
     }

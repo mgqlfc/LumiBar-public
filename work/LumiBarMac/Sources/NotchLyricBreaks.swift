@@ -8,6 +8,7 @@ enum NotchLyricBreaks {
         let previousEnd: Int
         let wordsBefore: Int
         let penalty: Double
+        var marksPhrase = false
     }
 
     private struct Choice {
@@ -17,7 +18,7 @@ enum NotchLyricBreaks {
     }
 
     static func ranges(for text: String, using typesetter: CTTypesetter, width: CGFloat,
-                       fullWidth: CGFloat) -> [NSRange]? {
+                       fullWidth: CGFloat, preservesMarkedPhrases: Bool = false) -> [NSRange]? {
         // Keep planning work bounded for malformed cues with thousands of characters.
         guard text.utf16.count <= 512, width > 0 else { return nil }
         let characters = Array(text)
@@ -43,7 +44,8 @@ enum NotchLyricBreaks {
         let particles: Set<Character> = ["的", "地", "得", "了", "着", "著", "过", "過", "吗", "嗎", "呢", "吧", "啊"]
         let leadsIntoPhrase: Set<String> = ["a", "an", "the", "at", "in", "on", "to", "of", "by", "for", "with", "from", "and", "or", "but"]
 
-        var boundaries: [Boundary] = [.init(start: offsets[first], previousEnd: offsets[first], wordsBefore: 0, penalty: 0)]
+        var boundaries: [Boundary] = [.init(start: offsets[first], previousEnd: offsets[first],
+                                             wordsBefore: 0, penalty: 0, marksPhrase: true)]
         var lastVisible = first
         var wordCount = 0
         for index in first...last {
@@ -74,14 +76,31 @@ enum NotchLyricBreaks {
                 } else {
                     kind = 1.4
                 }
-                boundaries.append(.init(start: offset, previousEnd: previousEnd, wordsBefore: wordCount, penalty: kind))
+                boundaries.append(.init(start: offset, previousEnd: previousEnd, wordsBefore: wordCount,
+                                        penalty: kind, marksPhrase: kind < 1 && (separated || clause)))
             }
             if wordStarts.contains(offset) { wordCount += 1 }
             if !character.isWhitespace { lastVisible = index }
         }
-        boundaries.append(.init(start: offsets[last + 1], previousEnd: offsets[last + 1], wordsBefore: wordCount, penalty: 0))
+        boundaries.append(.init(start: offsets[last + 1], previousEnd: offsets[last + 1], wordsBefore: wordCount,
+                                penalty: 0, marksPhrase: true))
 
         let target = fullWidth / max(2, ceil(fullWidth / width))
+        if preservesMarkedPhrases, text.contains(/\p{Han}/) {
+            let anchors = boundaries.indices.filter { boundaries[$0].marksPhrase }
+            var protected = [boundaries[0]]
+            for (first, last) in zip(anchors, anchors.dropFirst()) {
+                let start = boundaries[first].start
+                let stop = boundaries[last].previousEnd
+                let phrase = CTTypesetterCreateLine(typesetter, CFRange(location: start, length: stop - start))
+                if CTLineGetTypographicBounds(phrase, nil, nil, nil) > width + 0.01 {
+                    protected.append(contentsOf: boundaries[(first + 1)...last])
+                } else {
+                    protected.append(boundaries[last])
+                }
+            }
+            boundaries = protected
+        }
         // Only use character boundaries when a word cannot fit on its own.
         return plan(boundaries.filter { $0.penalty < 1 }, using: typesetter, width: width, target: target)
             ?? plan(boundaries, using: typesetter, width: width, target: target)

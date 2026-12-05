@@ -28,29 +28,10 @@ enum LocalLyricFile: String, CaseIterable {
             let isExport = firstLine == Self.lrcMarker
             return (isExport ? Self.readLRC(text) : Lyric.parse(text), isExport)
         case .ttml:
-            guard Self.isUnicodeXMLWithoutDTD(data) else { return ([], false) }
             return AMLLTiming.parseLocal(data)
         }
     }
 
-    private static func isUnicodeXMLWithoutDTD(_ data: Data) -> Bool {
-        // Local lyrics do not need DTDs or legacy XML encodings. Recognize the
-        // text before XMLParser can process any entity declarations.
-        let encodings: [String.Encoding] = [.utf8, .utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian, .utf32BigEndian]
-        for encoding in encodings {
-            guard let xml = String(data: data, encoding: encoding), !xml.contains("\0") else { continue }
-            let document = xml.drop(while: { $0 == "\u{FEFF}" || $0.isWhitespace })
-            guard document.first == "<" else { continue }
-            guard !document.contains("<!DOCTYPE") else { return false }
-            if document.hasPrefix("<?xml"), let end = document.range(of: "?>")?.lowerBound,
-               let declaration = document[..<end].firstMatch(of: /\bencoding\s*=\s*["']([^"']+)["']/) {
-                let names = ["UTF-8", "UTF-16", "UTF-16LE", "UTF-16BE", "UTF-32", "UTF-32LE", "UTF-32BE"]
-                guard names.contains(declaration.1.uppercased()) else { return false }
-            }
-            return true
-        }
-        return false
-    }
 
     func encode(lines: [Lyric], track: Track, offset: Double) -> Data? {
         guard !lines.isEmpty, lines.count < Self.maximumBytes, offset.isFinite,

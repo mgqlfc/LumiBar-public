@@ -12,8 +12,27 @@ enum AMLLTiming {
         read(data, localFile: true)
     }
 
+    private static func isUnicodeXMLWithoutDTD(_ data: Data) -> Bool {
+        // TTML lyrics do not need DTDs or legacy XML encodings. Recognize the
+        // text before XMLParser can process any entity declarations.
+        let encodings: [String.Encoding] = [.utf8, .utf16LittleEndian, .utf16BigEndian, .utf32LittleEndian, .utf32BigEndian]
+        for encoding in encodings {
+            guard let xml = String(data: data, encoding: encoding), !xml.contains("\0") else { continue }
+            let document = xml.drop(while: { $0 == "\u{FEFF}" || $0.isWhitespace })
+            guard document.first == "<" else { continue }
+            guard !document.contains("<!DOCTYPE") else { return false }
+            if document.hasPrefix("<?xml"), let end = document.range(of: "?>")?.lowerBound,
+               let declaration = document[..<end].firstMatch(of: /\bencoding\s*=\s*["']([^"']+)["']/) {
+                let names = ["UTF-8", "UTF-16", "UTF-16LE", "UTF-16BE", "UTF-32", "UTF-32LE", "UTF-32BE"]
+                guard names.contains(declaration.1.uppercased()) else { return false }
+            }
+            return true
+        }
+        return false
+    }
+
     private static func read(_ data: Data, localFile: Bool) -> (lines: [Lyric], isLumiBarExport: Bool) {
-        guard data.count <= 1_048_576 else { return ([], false) }
+        guard data.count <= 1_048_576, isUnicodeXMLWithoutDTD(data) else { return ([], false) }
         let delegate = Reader(localFile: localFile)
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
@@ -77,6 +96,14 @@ enum AMLLTiming {
             }
         }
 
+        func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+            parser.abortParsing()
+        }
+
+        func parser(_ parser: XMLParser, foundExternalEntityDeclarationWithName name: String, publicID: String?, systemID: String?) {
+            parser.abortParsing()
+        }
+
         func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?,
                     qualifiedName: String?, attributes: [String: String]) {
             depth += 1
@@ -87,7 +114,12 @@ enum AMLLTiming {
                 // AMLL and Apple lyric catalogs time words against the whole recording.
                 relativeTiming = isLumiBarExport || (attributes["xmlns:itunes"] == nil && attributes["xmlns:amll"] == nil)
             }
-            if element == "p", let start = attributes["begin"].flatMap(AMLLTiming.seconds) {
+            if element == "p", line != nil {
+                if ignoredDepth == nil { ignoredDepth = depth }
+                return
+            }
+            if element == "p", ignoredDepth == nil, headTranslation == nil,
+               let start = attributes["begin"].flatMap(AMLLTiming.seconds) {
                 let authoredStart = isLumiBarExport ? attributes["lumi:lineBegin"].flatMap(AMLLTiming.seconds) : nil
                 line = Line(depth: depth, start: authoredStart ?? start, id: attributes["itunes:key"] ?? attributes["xml:id"],
                             relativeBase: relativeTiming ? start : 0,

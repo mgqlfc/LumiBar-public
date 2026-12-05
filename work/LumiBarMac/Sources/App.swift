@@ -199,7 +199,7 @@ private final class ManagementWindow: NSWindow, NSWindowDelegate, SettingsSearch
             case "z":
                 let field = firstResponder as? NSTextView
                 if attachedSheet == nil, field?.hasMarkedText() != true, field?.undoManager?.canUndo != true,
-                   let session = lyricEditing?.session, session.canUndo {
+                   let session = lyricEditing?.session, !session.isSaving, session.canUndo {
                     session.undo()
                     return true
                 }
@@ -229,6 +229,9 @@ private final class CapsuleInputView: NSView {
     var onPointerMove: (() -> Void)?
     var transitionImage: NSImage? {
         didSet { if oldValue !== transitionImage { needsDisplay = true } }
+    }
+    var transitionImageOrigin: NSPoint = .zero {
+        didSet { if oldValue != transitionImageOrigin { needsDisplay = true } }
     }
     private var press: (button: Int, point: NSPoint, capsule: MenuBarCapsule)?
     private var pointerTrackingArea: NSTrackingArea?
@@ -272,7 +275,9 @@ private final class CapsuleInputView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        transitionImage?.draw(in: bounds)
+        if let transitionImage {
+            transitionImage.draw(in: NSRect(origin: transitionImageOrigin, size: transitionImage.size))
+        }
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -391,6 +396,8 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     private lazy var music = MusicModel(defaults: defaults)
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let weatherPanel = SurfacePanel(menuBar: true)
+    private var weatherFlyoutHasContent: Bool { weatherPanel.contentView is NSHostingView<WeatherView> }
+    private var weatherFlyoutIsPresented: Bool { weatherPanel.isPresented && weatherFlyoutHasContent }
     private let weatherFlyoutLayout = WeatherFlyoutLayout()
     private lazy var weatherGlassMotion = FlyoutFrameAnimation(panel: weatherPanel)
     private let capsuleGap = MenuBarCapsuleShape.entryGap
@@ -462,6 +469,8 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     private var menuBarCommandSession: Track?
     private var menuBarCommands: [SystemMedia.Command] = []
     private let musicFlyoutPanel = SurfacePanel(menuBar: true)
+    private var musicFlyoutHasContent: Bool { musicFlyoutPanel.contentView is MusicFlyoutHost }
+    private var musicFlyoutIsPresented: Bool { musicFlyoutPanel.isPresented && musicFlyoutHasContent }
     private let musicFlyoutLayout = MusicCapsuleFlyoutLayout()
     private lazy var musicGlassMotion = FlyoutFrameAnimation(panel: musicFlyoutPanel)
     private var musicFlyoutTransition = 0
@@ -497,6 +506,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     private var weatherPreviewPinned = false
     private var weatherDismissedUntilExit = false
     private var musicDismissedUntilExit = false
+    private var hoveredCapsule: MenuBarCapsule?
     private var backgrounded = false
     private var musicScreen: NSScreen? { NSScreen.screens.first }
     private var motion: Bool { appearance.animation && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -556,12 +566,12 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             guard let self else { return }
             if music.ignoresCurrentWebPlayback { menuBarCommandTask?.cancel() }
             updateStatus()
-            notchLyricsPanel.refresh(active: !backgrounded)
+            refreshNotchLyrics()
         }
         music.onDisplayChange = { [weak self] in
             guard let self else { return }
             updateStatus()
-            notchLyricsPanel.refresh(active: !backgrounded)
+            refreshNotchLyrics()
         }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -607,7 +617,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             Task { await music.refreshAppleMusicLyricConnection(reload: true) }
         }
         updateStatus()
-        notchLyricsPanel.refresh(active: !backgrounded)
+        refreshNotchLyrics()
         if preview, arguments.contains("--lyrics") { notchLyricsPanel.toggle() }
         if arguments.contains("--settings") || (!preview && !checkMenuBar) { showSettings() }
         if checkMenuBar {
@@ -720,7 +730,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     }
 
     private func syncCapsuleInputPanel() {
-        guard let native = nativeStatusImageFrame, let window = status.button?.window,
+        guard !displaysSleeping, let native = nativeStatusImageFrame, let window = status.button?.window,
               window.isVisible, !backgrounded, menuBarVisible(on: native, window: window) else {
             if liteSplitAnchor != nil {
                 liteSplitAnchor = nil
@@ -743,9 +753,13 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     }
 
     private func placeCapsuleInputPanel(at frame: NSRect) {
-        if capsuleInputFrame != frame {
+        // Keep fractional image coordinates inside the panel: WindowServer rounds the panel itself.
+        let panelFrame = capsuleInputView.transitionImage == nil ? frame : frame.integral
+        let imageOrigin = NSPoint(x: frame.minX - panelFrame.minX, y: frame.minY - panelFrame.minY)
+        if capsuleInputFrame != frame || capsuleInputView.transitionImageOrigin != imageOrigin {
             capsuleInputFrame = frame
-            capsuleInputPanel.setFrame(frame, display: true)
+            capsuleInputView.transitionImageOrigin = imageOrigin
+            if capsuleInputPanel.frame != panelFrame { capsuleInputPanel.setFrame(panelFrame, display: true) }
         }
         let passesClicks = NSEvent.modifierFlags.contains(.command)
         if capsuleInputPanel.ignoresMouseEvents != passesClicks {
@@ -887,7 +901,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         let modeChanged = splitHasWeather != weather.showWeather || splitUsesLite != weather.liteCapsule
         splitUsesLite = weather.liteCapsule
         splitHasWeather = weather.showWeather
-        let canAnimate = weather.showWeather && motion && !backgrounded && !modeChanged
+        let canAnimate = weather.showWeather && motion && !backgrounded && !displaysSleeping && !modeChanged
         guard splitTarget != target || (splitTask != nil && !canAnimate) else { return }
         let needsAnimation = splitTarget != nil && canAnimate && abs(splitProgress - target) > 0.001
         splitTarget = target
@@ -900,7 +914,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         }
         if splitUsesLite, liteSplitAnchor == nil, let frame = nativeStatusImageFrame,
            let window = status.button?.window, window.isVisible, menuBarVisible(on: frame, window: window) {
-            liteSplitAnchor = NSPoint(x: frame.maxX, y: frame.midY)
+            liteSplitAnchor = liteOverlayAnchor(for: frame)
         }
         let from = splitProgress
         let duration = max(0.16, 0.46 * abs(target - from))
@@ -914,11 +928,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
                 if elapsed >= 1 {
                     if liteSplitAnchor != nil {
                         displayStatusImages()
-                        let deadline = CACurrentMediaTime() + 0.18
-                        while !Task.isCancelled, liteSplitAnchor != nil, CACurrentMediaTime() < deadline,
-                              !liteTransitionMatchesNativeFrame {
-                            try? await Task.sleep(for: .milliseconds(16))
-                        }
+                        await settleLiteSplitAnchor()
                         guard !Task.isCancelled else { return }
                     }
                     splitTask = nil
@@ -936,8 +946,46 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
 
     private var liteTransitionMatchesNativeFrame: Bool {
         guard let frame = capsuleInputFrame, let native = nativeStatusImageFrame else { return false }
-        return abs(frame.maxX - native.maxX) <= 0.5 && abs(frame.midY - native.midY) <= 0.5
+        let anchor = liteOverlayAnchor(for: native)
+        return abs(frame.maxX - anchor.x) <= 0.5 && abs(frame.midY - anchor.y) <= 0.5
             && abs(frame.width - native.width) <= 0.5
+    }
+
+    private func liteOverlayAnchor(for native: NSRect) -> NSPoint {
+        // The compositor shifts the image one backing pixel right of the button frame.
+        let pixel = 1 / statusBackingScale
+        return NSPoint(x: native.maxX + pixel, y: native.midY)
+    }
+
+    private func settleLiteSplitAnchor() async {
+        let start = CACurrentMediaTime()
+        // AppKit can report the final frame before the composited menu bar finishes reflowing.
+        let earliestHandoff = start + (splitProgress == 0 ? 0.54 : 0)
+        let deadline = max(start + 0.58, earliestHandoff + 0.14)
+        var matchingSince: TimeInterval?
+        while !Task.isCancelled, liteSplitAnchor != nil, CACurrentMediaTime() < deadline {
+            if liteTransitionMatchesNativeFrame {
+                let now = CACurrentMediaTime()
+                if now >= earliestHandoff, let matchingSince, now - matchingSince >= 0.06 { return }
+                matchingSince = matchingSince ?? now
+            } else {
+                matchingSince = nil
+            }
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+        }
+        // A layout change from another menu-bar item can legitimately move our slot.
+        // Slide the overlay to the new position before handing it back.
+        guard let anchor = liteSplitAnchor, let native = nativeStatusImageFrame else { return }
+        let destination = liteOverlayAnchor(for: native)
+        for step in 1...7 {
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
+            guard liteSplitAnchor != nil else { return }
+            let progress = CGFloat(step) / 7
+            let eased = progress * progress * (3 - 2 * progress)
+            liteSplitAnchor = NSPoint(x: anchor.x + (destination.x - anchor.x) * eased,
+                                      y: anchor.y + (destination.y - anchor.y) * eased)
+            displayStatusImages()
+        }
     }
 
     private func presentStatusImage(_ image: NSImage, reservingWidth: CGFloat? = nil) {
@@ -963,7 +1011,8 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     private func displayStatusImages() {
         guard let button = status.button else { return }
         let scheme = statusScheme
-        if weather.showWeather, splitTask != nil, let narrowWeatherImage, let musicStatusImage,
+        if weather.showWeather, splitTask != nil, !(splitUsesLite && splitProgress == 0),
+           let narrowWeatherImage, let musicStatusImage,
            splitUsesLite || wideWeatherImage != nil {
             let wideImage = wideWeatherImage
             let progress = splitProgress
@@ -987,7 +1036,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
                 transition.draw(wide: wideImage, music: musicStatusImage, weather: narrowWeatherImage,
                                 scheme: scheme, in: context)
             }
-            let reservedWidth = progress > 0 || splitTarget == 1
+            let reservedWidth = musicWidth > 0 || splitTarget == 1
                 ? narrowWeatherImage.size.width + originalMusicWidth + capsuleGap
                 : size.width
             presentStatusImage(image, reservingWidth: splitUsesLite ? reservedWidth : nil)
@@ -1016,7 +1065,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
                 if let musicImage { draw(musicImage, x: 0) }
                 if let weatherImage { draw(weatherImage, x: weatherX, lightsWeather: true) }
             }
-            presentStatusImage(image)
+            presentStatusImage(image, reservingWidth: liteSplitAnchor == nil ? nil : size.width)
         } else {
             capsuleInputView.transitionImage = nil
             if status.isVisible {
@@ -1146,20 +1195,30 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
 
     @objc private func togglePausedLyricsVisibility() {
         music.notchLyrics.hidesWhenPaused.toggle()
-        notchLyricsPanel.refresh(active: !backgrounded)
+        refreshNotchLyrics()
     }
 
     @objc private func toggleFullScreenLyricsVisibility() {
         music.notchLyrics.hidesInFullScreen.toggle()
-        notchLyricsPanel.refresh(active: !backgrounded)
+        refreshNotchLyrics()
     }
 
-    @objc private func toggleNotchLyrics() { notchLyricsPanel.toggle() }
+    private func refreshNotchLyrics() {
+        guard !displaysSleeping, !backgrounded else { return }
+        notchLyricsPanel.refresh(active: true)
+    }
+
+    @objc private func toggleNotchLyrics() {
+        guard !displaysSleeping, !backgrounded else { return }
+        notchLyricsPanel.toggle()
+    }
 
     private func rememberNativeCapsulePress(_ event: NSEvent, point: NSPoint) {
         nativeCapsulePress = nil
-        guard let nativeWindow = status.button?.window, event.window === nativeWindow,
-              !event.modifierFlags.contains(.command), let hit = capsule(at: point) else { return }
+        // AppKit can deliver the press through a replica of the menu bar item.
+        // Only statusClicked consumes this sample, and it still checks both hit targets.
+        guard event.window !== capsuleInputPanel, !event.modifierFlags.contains(.command),
+              let hit = capsule(at: point) else { return }
         if hit.capsule == .music, musicCapsuleAction(at: point, in: hit.frame) == nil {
             return
         }
@@ -1205,7 +1264,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     private func toggleWeather(at cursor: NSPoint, timestamp: TimeInterval) {
         guard weather.showWeather else { return }
         if weatherDetailOpen {
-            if weatherFlyoutLayout.returnStage == nil {
+            if weatherFlyoutIsPresented, weatherFlyoutLayout.returnStage == nil {
                 returnWeatherToHover()
                 return
             }
@@ -1252,7 +1311,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
 
     private func showWeatherDetail(anchor: NSRect) {
         guard let screen = weatherScreen(anchor: anchor) else { return }
-        let morphs = motion && weatherPanel.isPresented && weatherFlyoutLayout.phase == .quick
+        let morphs = motion && weatherFlyoutIsPresented && weatherFlyoutLayout.phase == .quick
         weatherPanel.prepareForPresentation()
         weatherFlyoutLayout.isDismissing = false
         weatherFlyoutLayout.returnStage = nil
@@ -1410,6 +1469,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             weatherPanel.alphaValue = 1
             weatherFlyoutLayout.phase = .details
         }
+        installWeatherFlyoutIfNeeded()
         repositionOpenWeatherDetail()
     }
 
@@ -1433,7 +1493,8 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     }
 
     private func installWeatherFlyoutIfNeeded() {
-        guard weatherPanel.contentView == nil else { return }
+        // A new NSPanel contains an empty NSView before the SwiftUI host is installed.
+        guard !weatherFlyoutHasContent else { return }
         weatherLayoutGeneration += 1
         let generation = weatherLayoutGeneration
         let view = NSHostingView(rootView: WeatherView(model: weather, appearance: appearance, compact: false,
@@ -1461,6 +1522,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         measuredWeatherHiddenItems = weather.hiddenDetailItems
         let old = weatherPanel.frame
         let height = min(weatherHeightLimit, weatherNaturalHeight ?? old.height)
+        if weatherFlyoutLayout.detailSize.height != height { weatherFlyoutLayout.detailSize.height = height }
         guard abs(old.height - height) > 1 else { return }
         let frame = NSRect(x: old.minX, y: old.maxY - height, width: old.width, height: height)
         NSAnimationContext.runAnimationGroup { context in
@@ -1507,6 +1569,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     @objc private func menuEndedTracking() {
         menuTrackingDepth = max(0, menuTrackingDepth - 1)
         notchLyricsPanel.isTrackingMenu = menuTrackingDepth > 0
+        if menuTrackingDepth == 0 { updateCapsuleHover() }
     }
 
     @objc private func pointerTick() {
@@ -1514,7 +1577,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         if lyricLibraryWindow?.isKeyWindow == true { music.spectrum.refreshInputAvailability() }
         syncCapsuleInputPanel()
         syncMusicTransport()
-        notchLyricsPanel.refresh(active: !backgrounded)
+        refreshNotchLyrics()
         updateCapsuleHover()
         if weatherDetailOpen, weatherFlyoutLayout.phase == .details { weatherFlyoutLayout.sampleRainPointer() }
         guard splitTask == nil, menuTrackingDepth == 0 else { return }
@@ -1532,7 +1595,29 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
 
     @objc private func screensSleeping() {
         displaysSleeping = true
-        dismissMusicTransport()
+        splitTask?.cancel()
+        splitTask = nil
+        splitTarget = nil
+        liteSplitAnchor = nil
+        if weatherDetailOpen && weatherFlyoutLayout.returnStage == nil {
+            // Retain the open detail state, but detach the live content until the display is available.
+            weatherGlassMotion.stop()
+            weatherFlyoutTransition += 1
+            weatherLayoutGeneration += 1
+            weatherPanel.dismiss(animated: false)
+            weatherAlertWindow = nil
+        } else {
+            dismissWeather()
+        }
+        dismissMusic()
+        notchLyricsPanel.hide()
+        nativeCapsulePress = nil
+        capsuleInputView.cancelPress()
+        capsuleInputFrame = nil
+        capsuleInputPanel.orderOut(nil)
+        hoveredCapsule = nil
+        weatherDismissedUntilExit = false
+        musicDismissedUntilExit = false
         timer?.invalidate()
         timer = nil
     }
@@ -1543,18 +1628,31 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         updateStatus()
         restoreWeatherAfterDisplayChange()
         startPointerTimer()
+        music.checkAppleMusicWebPlayback(force: true)
+        refreshNotchLyrics()
     }
 
     private func updateCapsuleHover(reposition: Bool = false) {
-        guard capsuleInputFrame != nil, !backgrounded, menuTrackingDepth == 0,
+        let pointer = NSEvent.mouseLocation
+        let hit = capsule(at: pointer)
+        if hit?.capsule != .music { musicDismissedUntilExit = false }
+        if hit?.capsule != .weather { weatherDismissedUntilExit = false }
+        let nativeCapsuleVisible = capsuleInputFrame == nil && hit != nil && isNativeCapsuleVisible()
+        guard (capsuleInputFrame != nil || nativeCapsuleVisible), !backgrounded, !displaysSleeping, menuTrackingDepth == 0,
               !NSEvent.modifierFlags.contains(.command) else {
+            hoveredCapsule = nil
             capsuleInputView.setCoverHover(nil, animated: motion)
             hideWeatherHover()
             if musicTransportTrack == nil { hideHover(musicFlyoutPanel) }
             return
         }
-        let pointer = NSEvent.mouseLocation
-        let hit = capsule(at: pointer)
+        if let hit, hit.capsule != hoveredCapsule, capsuleInputFrame != nil,
+           !capsuleInputPanel.occlusionState.contains(.visible) {
+            // isVisible can stay true when WindowServer has covered the input panel.
+            // Reorder only on arrival so a covered menu bar is never raised every tick.
+            capsuleInputPanel.orderFrontRegardless()
+        }
+        hoveredCapsule = hit?.capsule
         if weatherDetailOpen, weatherFlyoutLayout.returnStage == .revealingHover, hit?.capsule != .weather { dismissWeather() }
         if musicTransportTrack != nil, musicFlyoutLayout.returnStage == .revealingHover, hit?.capsule != .music { dismissMusicTransport() }
         let cover = hit.flatMap { target in
@@ -1562,15 +1660,13 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
                 ? MusicView.entryCoverFrame(in: target.frame) : nil
         }
         capsuleInputView.setCoverHover(cover, animated: motion)
-        if hit?.capsule != .weather { weatherDismissedUntilExit = false }
-        if hit?.capsule != .music { musicDismissedUntilExit = false }
         if musicTransportTrack != nil {
             hideWeatherHover()
             return
         }
 
         if let hit, hit.capsule == .weather, !weatherDetailOpen, !weatherDismissedUntilExit, !weatherPreviewPinned {
-            if reposition || hit.frame != weatherHoverAnchor || !weatherPanel.isPresented {
+            if reposition || hit.frame != weatherHoverAnchor || !weatherFlyoutIsPresented {
                 showWeatherHover(anchor: hit.frame)
                 weatherHoverAnchor = hit.frame
             }
@@ -1578,10 +1674,15 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             hideWeatherHover()
         }
         if let hit, hit.capsule == .music, !musicDismissedUntilExit {
-            if reposition || !musicFlyoutPanel.isPresented { layoutMusic(anchor: hit.frame) }
+            if reposition || !musicFlyoutIsPresented { layoutMusic(anchor: hit.frame) }
         } else {
             hideHover(musicFlyoutPanel)
         }
+    }
+
+    private func isNativeCapsuleVisible() -> Bool {
+        guard let frame = nativeStatusImageFrame, let window = status.button?.window, window.isVisible else { return false }
+        return menuBarVisible(on: frame, window: window)
     }
 
     private func hideHover(_ panel: SurfacePanel) {
@@ -1596,18 +1697,19 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
 
     @objc private func toggleMusicTransport() -> Bool {
         if musicTransportTrack != nil {
-            if musicFlyoutLayout.returnStage == nil {
+            if musicFlyoutIsPresented, musicFlyoutLayout.returnStage == nil {
                 returnMusicToHover()
                 return true
             }
             dismissMusicTransport()
         }
-        guard canControlMusic, let track = music.track, let anchor = musicFrame,
+        guard canControlMusic, let track = menuBarMusicTrack, let anchor = musicFrame,
               let frame = musicFlyoutFrame(anchor: anchor, size: MusicTransportStrip.size) else { return false }
-        let morphs = motion && musicFlyoutPanel.isPresented
+        let morphs = motion && musicFlyoutIsPresented
         musicFlyoutPanel.prepareForPresentation()
         dismissWeather()
         musicFlyoutLayout.returnStage = nil
+        musicFlyoutLayout.transportPlaying = track.playing
         musicTransportTrack = track
         musicTransportOpenedAt = ProcessInfo.processInfo.systemUptime
         updateStatusAccessibility()
@@ -1618,7 +1720,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         } else if motion {
             musicFlyoutLayout.phase = .growingControls
             musicFlyoutPanel.alphaValue = 0
-            presentMusicFlyout(track, anchor: anchor, frame: flyoutSeed(at: frame), key: true)
+            presentMusicFlyout(anchor: anchor, frame: flyoutSeed(at: frame), key: true)
             musicFlyoutTransition += 1
             let transition = musicFlyoutTransition
             musicGlassMotion.move(to: frame, duration: 0.17) { [weak self] in
@@ -1626,7 +1728,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             }
         } else {
             musicFlyoutLayout.phase = .controls
-            presentMusicFlyout(track, anchor: anchor, frame: frame, key: true)
+            presentMusicFlyout(anchor: anchor, frame: frame, key: true)
         }
         return true
     }
@@ -1678,7 +1780,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         musicFlyoutPanel.ignoresMouseEvents = true
         let original = musicFlyoutPanel.frame
         let hoverFrame = hit.flatMap { hit -> NSRect? in
-            guard hit.capsule == .music, let track = music.track,
+            guard hit.capsule == .music, let track = menuBarMusicTrack,
                   var frame = musicInformationFrame(for: track, anchor: hit.frame) else { return nil }
             frame.origin.y = original.maxY - frame.height
             musicFlyoutLayout.infoWidth = frame.width
@@ -1688,7 +1790,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             musicFlyoutLayout.returnStage = .fadingContent
         } completion: { [weak self] in
             guard let self, self.musicFlyoutTransition == transition else { return }
-            if hasHoverBacking, hoverFrame != nil {
+            if hasHoverBacking, let hoverFrame, hoverFrame == original {
                 withAnimation(.easeInOut(duration: 0.14), completionCriteria: .removed) {
                     self.musicFlyoutLayout.phase = .information
                     self.musicFlyoutLayout.returnStage = .movingGlass
@@ -1709,10 +1811,13 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     }
 
     private func revealMusicHover(transition: Int) {
-        guard let hit = capsule(at: NSEvent.mouseLocation), hit.capsule == .music, music.track != nil else {
+        guard let hit = capsule(at: NSEvent.mouseLocation), hit.capsule == .music,
+              let track = menuBarMusicTrack, let frame = musicInformationFrame(for: track, anchor: hit.frame) else {
             dismissMusicTransport()
             return
         }
+        musicFlyoutLayout.infoWidth = frame.width
+        presentMusicFlyout(anchor: hit.frame, frame: frame)
         musicFlyoutPanel.title = "LumiBar 曲目信息"
         withAnimation(.easeIn(duration: 0.08), completionCriteria: .removed) {
             musicFlyoutLayout.returnStage = .revealingHover
@@ -1724,6 +1829,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             self.musicDismissedUntilExit = false
             self.musicFlyoutLayout.anchorX = hit.frame.midX - self.musicFlyoutPanel.frame.minX
             self.updateStatusAccessibility()
+            self.updateCapsuleHover(reposition: true)
         }
     }
 
@@ -1734,9 +1840,14 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
             return
         }
         musicTransportTrack = track
-        if musicFlyoutLayout.returnStage == nil, !musicFlyoutLayout.phase.keepsOriginalWindow, let anchor = musicFrame,
-           let frame = musicFlyoutFrame(anchor: anchor, size: MusicTransportStrip.size) {
-            presentMusicFlyout(track, anchor: anchor, frame: frame)
+        if musicFlyoutLayout.transportPlaying != track.playing { musicFlyoutLayout.transportPlaying = track.playing }
+        guard let anchor = musicFrame else { return }
+        if musicFlyoutLayout.returnStage == .revealingHover, let frame = musicInformationFrame(for: track, anchor: anchor) {
+            if musicFlyoutLayout.infoWidth != frame.width { musicFlyoutLayout.infoWidth = frame.width }
+            presentMusicFlyout(anchor: anchor, frame: frame)
+        } else if musicFlyoutLayout.returnStage == nil, !musicFlyoutLayout.phase.keepsOriginalWindow,
+                  let frame = musicFlyoutFrame(anchor: anchor, size: MusicTransportStrip.size) {
+            presentMusicFlyout(anchor: anchor, frame: frame)
         }
     }
 
@@ -1800,14 +1911,14 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     }
 
     private func layoutMusic(anchor: NSRect) {
-        guard let track = music.track, let frame = musicInformationFrame(for: track, anchor: anchor) else { return }
+        guard let track = menuBarMusicTrack, let frame = musicInformationFrame(for: track, anchor: anchor) else { return }
         musicFlyoutPanel.prepareForPresentation()
         musicFlyoutLayout.phase = .information
         musicFlyoutLayout.returnStage = nil
         musicFlyoutLayout.infoWidth = frame.width
         musicFlyoutPanel.title = "LumiBar 曲目信息"
         musicFlyoutPanel.ignoresMouseEvents = true
-        presentMusicFlyout(track, anchor: anchor, frame: frame)
+        presentMusicFlyout(anchor: anchor, frame: frame)
     }
 
     private func musicInformationFrame(for track: Track, anchor: NSRect) -> NSRect? {
@@ -1817,13 +1928,13 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         return musicFlyoutFrame(anchor: anchor, size: CGSize(width: width, height: MusicView.hoverHeight))
     }
 
-    private func presentMusicFlyout(_ track: Track, anchor: NSRect, frame: NSRect, key: Bool = false) {
+    private func presentMusicFlyout(anchor: NSRect, frame: NSRect, key: Bool = false) {
         let anchorX = anchor.midX - frame.minX
         if musicFlyoutLayout.anchorX != anchorX { musicFlyoutLayout.anchorX = anchorX }
-        if musicFlyoutPanel.contentView == nil {
+        // A newly created NSPanel already has an empty AppKit content view.
+        if !musicFlyoutHasContent {
             let view = MusicFlyoutHost(rootView: MusicCapsuleFlyout(layout: musicFlyoutLayout, model: music,
-                appearance: appearance, initiallyPlaying: track.playing,
-                send: { [weak self] command in self?.enqueueMenuBarCommand(command) }))
+                appearance: appearance, send: { [weak self] command in self?.enqueueMenuBarCommand(command) }))
             view.sizingOptions = []
             musicFlyoutPanel.contentView = view
         }
@@ -1836,7 +1947,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
     @objc private func screensChanged() {
         DisplaySpaces.refresh()
         liteSplitAnchor = nil
-        notchLyricsPanel.refresh(active: !backgrounded)
+        refreshNotchLyrics()
         updateStatus()
         restoreWeatherAfterDisplayChange()
     }
@@ -1853,6 +1964,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         nativeCapsulePress = nil
         capsuleInputView.cancelPress()
         capsuleInputFrame = nil
+        hoveredCapsule = nil
         if capsuleInputPanel.isVisible { capsuleInputPanel.orderOut(nil) }
         if liteSplitAnchor != nil {
             liteSplitAnchor = nil
@@ -1882,7 +1994,7 @@ final class LumiBarController: NSObject, NSApplicationDelegate {
         updateStatus()
         restoreWeatherAfterDisplayChange()
         startPointerTimer()
-        notchLyricsPanel.refresh(active: true)
+        refreshNotchLyrics()
         refreshWeather()
     }
 

@@ -127,7 +127,6 @@ final class WeatherFlyoutLayout {
     var showingDataCenter = false
     var isDismissing = false
     var hasMeasuredForecast = false
-    @ObservationIgnored fileprivate weak var rainPointer: WeatherRainPointer.TrackingView?
     @ObservationIgnored private var plotPointers: [WeakPlotPointer] = []
 
     func registerPlotPointer(_ view: WeatherPlotPointer.TrackingView) {
@@ -135,8 +134,11 @@ final class WeatherFlyoutLayout {
         plotPointers.append(WeakPlotPointer(view: view))
     }
 
+    func unregisterPlotPointer(_ view: WeatherPlotPointer.TrackingView) {
+        plotPointers.removeAll { $0.view == nil || $0.view === view }
+    }
+
     func sampleRainPointer() {
-        rainPointer?.samplePointer()
         plotPointers.removeAll { $0.view == nil }
         for entry in plotPointers { entry.view?.samplePointer() }
     }
@@ -332,13 +334,7 @@ struct WeatherView: View {
             if empty, showingDataCenter { setShowingDataCenter(false) }
         }
         .onChange(of: showingDataCenter) { _, open in
-            if open {
-                alertWindowChanged(nil)
-                if let flyout, flyout.detailSize.height < 600 {
-                    lastReportedHeight = 640
-                    measured(640)
-                }
-            }
+            if open { alertWindowChanged(nil) }
         }
     }
 
@@ -590,10 +586,10 @@ struct WeatherView: View {
             .background { weatherGlow(weather) }
             VStack(spacing: 0) {
                 let feelsLike = model.fahrenheit ? weather.feelsLike * 1.8 + 32 : weather.feelsLike
-                hoverReading("体感温度", feelsLike, unit: "°", symbol: "thermometer.medium",
+                hoverReading("体感温度", abs(feelsLike) < 0.5 ? 0 : feelsLike, unit: "°", symbol: "thermometer.medium",
                              accessibilityUnit: model.fahrenheit ? "℉" : "℃")
                 hoverReading("临近降水", weather.rain, unit: "%", symbol: "cloud.rain")
-                hoverReading("空气质量", weather.aqi, unit: "", symbol: "leaf",
+                hoverReading("空气质量", Weather.nonnegativeReading(weather.aqi), unit: "", symbol: "leaf",
                              stateDot: aqiStateDot(weather.aqi), state: airCategory(weather))
             }
             .padding(.leading, 13)
@@ -1052,7 +1048,13 @@ struct WeatherView: View {
         let lowColumnWidth = max(58, temperatureWidth + lowInset)
         let columnSpacing: CGFloat = 10
         let barSpacing: CGFloat = 12
-        let labels = weather.days.enumerated().map { dayLabel($0.element.date, index: $0.offset) }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = weather.resolvedTimeZone(cityTimeZone: model.city?.timezone)
+        let reference = now
+        let labels: [(weekday: String, date: String)] = weather.days.map { day in
+            guard let date = Weather.forecastDate(day.date, calendar: calendar) else { return ("", day.date) }
+            return Weather.forecastDayLabel(for: date, now: reference, calendar: calendar)
+        }
         let weekdayFont = NSFont.systemFont(ofSize: 14)
         let dateFont = NSFont.systemFont(ofSize: 11)
         let weekdayWidth = labels.map { ($0.weekday as NSString).size(withAttributes: [.font: weekdayFont]).width }.max() ?? 0
@@ -1117,16 +1119,6 @@ struct WeatherView: View {
             .frame(width: width, alignment: .trailing)
     }
 
-    private func dayLabel(_ text: String, index: Int) -> (weekday: String, date: String) {
-        let parts = text.prefix(10).split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 3 else { return ("", text) }
-        let calendar = Calendar(identifier: .gregorian)
-        let day = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
-        let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-        let weekday = index == 0 ? "今天" : index == 1 ? "明天" : day.map { weekdays[calendar.component(.weekday, from: $0) - 1] } ?? ""
-        return (weekday, "\(parts[1])/\(parts[2])")
-    }
-
     private func temperatureColor(_ t: Double) -> Color {
         let x = min(1, max(0, t))
         let cool = (71.0, 153.0, 255.0), center = (164.0, 151.0, 218.0), warm = (255.0, 165.0, 79.0)
@@ -1143,13 +1135,13 @@ struct WeatherView: View {
             if model.showsDetail(.wind) { windReading(weather) }
             if model.showsDetail(.airQuality) {
                 reading("空气 · \(weather.aqiStandard ?? "AQI")",
-                        weather.aqi.map { decimal($0) } ?? "—", "leaf",
+                        Weather.nonnegativeReading(weather.aqi).map { decimal($0) } ?? "—", "leaf",
                         note: airCategory(weather)?.replacingOccurrences(of: "污染", with: ""))
                     .help([weather.pm25.map { "PM₂.₅ " + decimal($0) },
                            weather.pm10.map { "PM₁₀ " + decimal($0) }].compactMap { $0 }.joined(separator: "  "))
             }
             if model.showsDetail(.ultraviolet) {
-                reading("紫外线 · UVI", weather.uvIndex.map { decimal($0, digits: 1) } ?? "—", "sun.max",
+                reading("紫外线 · UVI", Weather.nonnegativeReading(weather.uvIndex).map { decimal($0, digits: 1) } ?? "—", "sun.max",
                         note: ultravioletCategory(weather.uvIndex))
             }
         }
@@ -1307,7 +1299,7 @@ struct WeatherNearTermChart: View {
                 }
             }.frame(height: 74)
                 .overlay {
-                    WeatherRainPointer(flyout: flyout) { point, plotWidth in
+                    WeatherPlotPointer(flyout: flyout) { point, plotWidth in
                         let next = point.flatMap { position -> Int? in
                             guard (Self.rainPlotTop - 5...Self.rainPlotBottom + 11).contains(position.y) else { return nil }
                             let width = max(1, plotWidth - Self.rainPlotInset - Self.rainPlotTrailing)
@@ -1343,61 +1335,6 @@ struct WeatherNearTermChart: View {
         return curve
     }
 
-}
-
-private struct WeatherRainPointer: NSViewRepresentable {
-    let flyout: WeatherFlyoutLayout?
-    let onMove: (CGPoint?, CGFloat) -> Void
-
-    func makeNSView(context: Context) -> TrackingView {
-        let view = TrackingView()
-        view.clipsToBounds = true
-        view.samplesFromMenuBar = flyout != nil
-        flyout?.rainPointer = view
-        return view
-    }
-    func updateNSView(_ view: TrackingView, context: Context) { view.onMove = onMove }
-
-    final class TrackingView: NSView {
-        var onMove: ((CGPoint?, CGFloat) -> Void)?
-        var samplesFromMenuBar = false
-        private var rainTrackingArea: NSTrackingArea?
-        private var lastPointer: CGPoint?
-
-        override var isFlipped: Bool { true }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            guard !samplesFromMenuBar else { return }
-            if let rainTrackingArea { removeTrackingArea(rainTrackingArea) }
-            let area = NSTrackingArea(rect: .zero,
-                options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
-                owner: self, userInfo: nil)
-            addTrackingArea(area)
-            rainTrackingArea = area
-        }
-
-        override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-        override func mouseMoved(with event: NSEvent) {
-            let local = convert(event.locationInWindow, from: nil)
-            reportPointer(local)
-        }
-        override func mouseExited(with event: NSEvent) { reportPointer(nil) }
-
-        func samplePointer() {
-            guard let window, window.isVisible, !window.ignoresMouseEvents else { return }
-            let location = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-            reportPointer(convert(location, from: nil))
-        }
-
-        private func reportPointer(_ local: CGPoint?) {
-            let visible = local.flatMap { visibleRect.contains($0) ? $0 : nil }
-            guard visible != lastPointer else { return }
-            lastPointer = visible
-            onMove?(visible, bounds.width)
-        }
-    }
 }
 
 private let weatherAlertDetailSize = CGSize(width: 300, height: 220)

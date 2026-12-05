@@ -41,7 +41,7 @@ enum BrowserLyricOrigin: Equatable, Sendable {
 struct Track: Equatable, Sendable {
     let player: Player
     let title: String
-    let artist: String
+    var artist: String
     let album: String
     var duration: Double
     var position: Double
@@ -214,11 +214,27 @@ struct Lyric: Identifiable, Sendable, Codable {
         return time.isFinite && time >= 0 && !spokenText.isEmpty && !Self.isNonVocalText(spokenText)
     }
 
+    private static let creditPattern = try! NSRegularExpression(
+        pattern: #"""
+        ^\s*(?:
+            (?:作[词詞曲](?:人|者)? | [编編]曲(?:人|者)? | 填[词詞](?:人|者)? | [词詞]曲
+              | [制製]作(?:人)? | 演唱(?:者)? | 歌手 | [艺藝]人 | 音[乐樂]人
+              | 混音(?:[师師])? | [录錄]音(?:[师師])? | 和[声聲] | [监監][制製]
+              | Lyrics\s+by | Composed\s+by | Composer | Arranger | Producer)
+            \s*[,，]?\s*(?:[:：]|[-‐‑‒–—―−－]+)
+          | [词詞曲]\s*[:：]
+        )
+        """#,
+        options: [.caseInsensitive, .allowCommentsAndWhitespace])
+
+    static func isCreditText(_ text: String) -> Bool {
+        creditPattern.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil
+    }
+
     static func isNonVocalText(_ text: String) -> Bool {
-        let credits = /^(?:作词|作曲|编曲|制作|演唱|歌手|词|曲|混音|录音|Lyrics by|Composed by)\s*[:：]/.ignoresCase()
         let instrumental = /^(?:(?:此歌曲为)?(?:没有填词的)?纯音乐(?:[，,]\s*请(?:您)?欣赏)?|\[?instrumental(?:\s+version)?\]?|no lyrics(?: available)?)[。！!.]?$/
             .ignoresCase()
-        return text.firstMatch(of: credits) != nil || text.firstMatch(of: instrumental) != nil
+        return isCreditText(text) || text.firstMatch(of: instrumental) != nil
     }
 
     static func firstVocal(in lyrics: [Lyric], for track: Track, acceptsManualText: Bool = false,

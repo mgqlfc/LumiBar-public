@@ -830,12 +830,26 @@ private struct ScrollingTrackText: View {
     let size: CGFloat
     let weight: Font.Weight
     var linePadding: CGFloat = 5
+
+    var body: some View {
+        ScrollingLine(text: text, label: appearance.styledText(text, size: size, weight: weight),
+                      textWidth: appearance.textWidth(text, size: size, weight: weight),
+                      height: size + linePadding, scroll: scroll)
+    }
+}
+
+struct ScrollingLine: View {
+    let text: String
+    let label: Text
+    let textWidth: CGFloat
+    let height: CGFloat
+    let scroll: Bool
     @ViewState private var began = Date.now
 
     var body: some View {
         GeometryReader { geometry in
-            let width = ceil(appearance.textWidth(text, size: size, weight: weight))
-            let label = appearance.styledText(text, size: size, weight: weight).lineLimit(1)
+            let width = ceil(textWidth)
+            let label = label.lineLimit(1)
             let viewport = geometry.size
             ZStack(alignment: .leading) {
                 Group {
@@ -875,7 +889,7 @@ private struct ScrollingTrackText: View {
                     .accessibilityAddTraits(.isStaticText)
             }
         }
-        .frame(height: size + linePadding)
+        .frame(height: height)
         .onChange(of: text) { _, _ in began = .now }
     }
 }

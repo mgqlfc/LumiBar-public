@@ -4,10 +4,9 @@ import WebKit
 
 struct AppleMusicSourceSettings: View {
     let music: MusicModel
-    @ViewState private var login: AppleMusicLoginWindow?
-    @ViewState private var message: String?
-    @ViewState private var disconnecting = false
     @ViewState private var authorizingKeychain = false
+
+    private var login: AppleMusicLoginSession { music.appleMusicLogin }
 
     private var connectionLabel: String {
         switch music.appleMusicLyricConnection {
@@ -23,7 +22,7 @@ struct AppleMusicSourceSettings: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     LyricSourceLabel(source: .appleMusic)
-                    if message == nil {
+                    if login.message == nil {
                         Text(connectionLabel).font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
@@ -37,43 +36,54 @@ struct AppleMusicSourceSettings: View {
                         }
                     }
                 } else if !music.appleMusicLyricConnection.canSearch {
-                    Button(music.appleMusicLyricConnection == .reconnect ? "重新连接…" : "连接…", action: connect)
+                    Button(music.appleMusicLyricConnection == .reconnect ? "重新连接…" : "连接…") { login.connect(music: music) }
                         .accessibilityLabel("连接 Apple Music 歌词")
                 }
                 if music.appleMusicLyricConnection != .disconnected {
-                    Button("断开", action: disconnect).accessibilityLabel("断开 Apple Music 歌词")
+                    Button("断开") { login.disconnect(music: music) }.accessibilityLabel("断开 Apple Music 歌词")
                 }
             }
-            if let message {
+            if let message = login.message {
                 InlineNoticeBanner(kind: .error, message: message)
             }
         }
         .buttonStyle(.glass).controlSize(.small)
-        .disabled(music.previewSpectrum != nil || disconnecting || authorizingKeychain)
+        .disabled(music.previewSpectrum != nil || login.disconnecting || authorizingKeychain)
         .task { await music.refreshAppleMusicLyricConnection() }
     }
+}
 
-    private func connect() {
-        if let login { login.showWindow(nil); return }
+@MainActor
+@Observable
+final class AppleMusicLoginSession {
+    private var window: AppleMusicLoginWindow?
+    private(set) var message: String?
+    private(set) var disconnecting = false
+
+    func connect(music: MusicModel) {
+        guard !disconnecting else { return }
+        NSApp.activate()
+        if let window { window.showWindow(nil); return }
         message = nil
-        let controller = AppleMusicLoginWindow { result in
-            login = nil
-            guard !disconnecting else { return }
+        let controller = AppleMusicLoginWindow { [weak self, weak music] result in
+            guard let self else { return }
+            self.window = nil
+            guard !self.disconnecting else { return }
             if let result {
-                message = result
-            } else {
+                self.message = result
+            } else if let music {
                 Task { await music.refreshAppleMusicLyricConnection(reload: true) }
             }
         }
-        login = controller
-        NSApp.activate()
+        window = controller
         controller.showWindow(nil)
     }
 
-    private func disconnect() {
+    func disconnect(music: MusicModel) {
+        guard !disconnecting else { return }
         disconnecting = true
-        login?.close()
-        login = nil
+        window?.close()
+        window = nil
         Task {
             defer { disconnecting = false }
             do {
@@ -139,6 +149,11 @@ private final class AppleMusicLoginWindow: NSWindowController, NSWindowDelegate,
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    isolated deinit {
+        poll?.invalidate()
+        checking?.cancel()
+    }
 
     func windowWillClose(_ notification: Notification) {
         if let closing = notification.object as? NSWindow, closing === popup {
