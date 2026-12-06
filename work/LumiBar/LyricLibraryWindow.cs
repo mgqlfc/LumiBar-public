@@ -585,7 +585,11 @@ internal sealed partial class LyricLibraryWindow : Window
     private void BuildSidebar()
     {
         for(var i=0;i<4;i++)_sidebar.RowDefinitions.Add(new(){Height=i==2?new GridLength(1,GridUnitType.Star):GridLength.Auto});
-        var search=new Grid{ColumnSpacing=4,MinHeight=36,Padding=new Thickness(8,0,3,0),CornerRadius=new CornerRadius(10),Background=Ui.AccentBrush(13)};
+        var searchIdle=Ui.AccentBrush(13);
+        var searchFocused=Ui.AccentBrush(42);
+        var searchHost=new Grid{MinHeight=36,CornerRadius=new CornerRadius(10),Background=searchIdle};
+        var search=new Grid{ColumnSpacing=4,Padding=new Thickness(8,0,3,0)};
+        searchHost.Children.Add(search);
         search.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
         search.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
         search.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
@@ -596,7 +600,7 @@ internal sealed partial class LyricLibraryWindow : Window
         _search.Padding=new Thickness(5,8,3,8);
         _search.VerticalContentAlignment=VerticalAlignment.Center;
         _search.MinHeight=36;
-        var focusOutline=new Border{CornerRadius=search.CornerRadius,BorderThickness=new Thickness(1),
+        var focusOutline=new Border{CornerRadius=searchHost.CornerRadius,BorderThickness=new Thickness(1),
             BorderBrush=Ui.AccentBrush(120),Visibility=Visibility.Collapsed,IsHitTestVisible=false};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_search,"搜索歌曲");
         Grid.SetColumn(_search,1);search.Children.Add(_search);
@@ -609,12 +613,14 @@ internal sealed partial class LyricLibraryWindow : Window
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_clearSearch,"清除搜索");
         _clearSearch.Click+=(_,_)=>{_search.Text="";_search.Focus(FocusState.Programmatic);};
         Grid.SetColumn(_clearSearch,2);search.Children.Add(_clearSearch);
-        Grid.SetColumnSpan(focusOutline,search.ColumnDefinitions.Count);search.Children.Add(focusOutline);
+        searchHost.Children.Add(focusOutline);
         void UpdateSearchClear()
         {
             var focused=_search.FocusState!=FocusState.Unfocused;
             _clearSearch.Visibility=_search.Text.Length>0&&!focused?Visibility.Visible:Visibility.Collapsed;
-            focusOutline.Visibility=focused&&!AccessibilityMode.HighContrast?Visibility.Visible:Visibility.Collapsed;
+            var cue=focused&&!AccessibilityMode.HighContrast;
+            searchHost.Background=cue?searchFocused:searchIdle;
+            focusOutline.Visibility=cue?Visibility.Visible:Visibility.Collapsed;
         }
         _search.GotFocus+=(_,_)=>UpdateSearchClear();
         _search.LostFocus+=(_,_)=>UpdateSearchClear();
@@ -623,7 +629,7 @@ internal sealed partial class LyricLibraryWindow : Window
             UpdateSearchClear();
             if(!_ignoreSelection&&!OperationInProgress)ApplyFilter();
         };
-        _sidebar.Children.Add(search);
+        _sidebar.Children.Add(searchHost);
 
         foreach(var label in Filters)_filter.Items.Add(label);_filter.SelectedIndex=0;
         foreach(var item in new[]{"最近更新","歌名","歌手","专辑"})_sort.Items.Add(item);_sort.SelectedIndex=0;

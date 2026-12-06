@@ -463,26 +463,33 @@ internal sealed partial class LyricLibraryWindow
                     Math.Abs(iconCenter.Value-searchHeight*.5)<=1.5&&
                     (!placeholderCenter.HasValue||Math.Abs(placeholderCenter.Value-searchHeight*.5)<=2.5),
                     new{searchHeight,placeholder=placeholder?.Name,placeholderCenter,iconCenter});
-                if(_search.Parent is Grid searchHost)
+                if(_search.Parent is Grid {Parent:Grid searchHost})
                 {
                     var focus=searchHost.Children.OfType<Border>().FirstOrDefault();
                     _filterOptions.Focus(FocusState.Programmatic);
                     if(!await WaitForInspection(()=>_search.FocusState==FocusState.Unfocused&&focus?.Visibility==Visibility.Collapsed))
                         throw new InvalidOperationException("The search field remained focused before its idle snapshot.");
                     var outlineIdle=focus?.Visibility==Visibility.Collapsed;
+                    var idleAlpha=(searchHost.Background as LinearGradientBrush)?.GradientStops[0].Color.A;
                     await App.CaptureInspectionImage(searchHost,Path.Combine(Preferences.DataPath,"library-search-idle.png"));
+                    await App.CaptureInspectionImage(_root,Path.Combine(Preferences.DataPath,"library-search-idle-window.png"));
                     var idleWidth=searchHost.ActualWidth;var idleHeight=searchHost.ActualHeight;
                     _search.Focus(FocusState.Programmatic);
                     await WaitForInspection(()=>_search.FocusState!=FocusState.Unfocused);
                     await Task.Delay(70);
                     await App.CaptureInspectionImage(searchHost,Path.Combine(Preferences.DataPath,"library-search-focused.png"));
+                    await App.CaptureInspectionImage(_root,Path.Combine(Preferences.DataPath,"library-search-focused-window.png"));
+                    var focusedAlpha=(searchHost.Background as LinearGradientBrush)?.GradientStops[0].Color.A;
+                    var outlineBounds=focus?.TransformToVisual(searchHost).TransformPoint(new Windows.Foundation.Point());
                     var tile=InspectionTree(_search).OfType<Border>().FirstOrDefault(border=>border.Name=="BorderElement");
                     Record("聚焦时沿用搜索行的圆角和尺寸，输入框内不出现第二层底",
-                        outlineIdle&&focus?.Visibility==Visibility.Visible&&focus.CornerRadius.Equals(searchHost.CornerRadius)&&
+                        outlineIdle&&idleAlpha==13&&focusedAlpha==42&&focus?.Visibility==Visibility.Visible&&
+                        focus.CornerRadius.Equals(searchHost.CornerRadius)&&outlineBounds is {X:0,Y:0}&&
+                        Math.Abs(focus.ActualWidth-searchHost.ActualWidth)<.1&&Math.Abs(focus.ActualHeight-searchHost.ActualHeight)<.1&&
                         Math.Abs(idleWidth-searchHost.ActualWidth)<.1&&Math.Abs(idleHeight-searchHost.ActualHeight)<.1&&
                         tile?.Background is SolidColorBrush {Color.A:0},
                         new{idleWidth,idleHeight,activeWidth=searchHost.ActualWidth,activeHeight=searchHost.ActualHeight,
-                            outlineIdle,focus=focus?.Visibility.ToString(),inner=tile?.Background?.ToString()});
+                            outlineIdle,focus=focus?.Visibility.ToString(),idleAlpha,focusedAlpha,outlineWidth=focus?.ActualWidth,outlineHeight=focus?.ActualHeight,inner=tile?.Background?.ToString()});
                 }
                 InvokeInspectionButton(_filterOptions);
                 var opened=await WaitForInspection(()=>panel.IsLoaded&&panel.ActualHeight>0);
