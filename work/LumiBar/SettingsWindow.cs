@@ -551,7 +551,7 @@ internal sealed partial class SettingsWindow:SurfaceWindow
     {
         var page=_pageRevision;
         var attempt=0;
-        var defaultName=title=="中文字体"?FontDefaults.ChineseDisplayName:"Geist";
+        var defaultName=title=="中文字体"?FontDefaults.Chinese:FontDefaults.Western;
         var group=Ui.Stack(8);group.Children.Add(Ui.Text(title,16));
         var input=new AutoSuggestBox{PlaceholderText=$"默认：{defaultName}（内置），也可搜索电脑字体",Text=selected??"",
             DisplayMemberPath=nameof(InstalledFont.DisplayName),TextMemberPath=nameof(InstalledFont.DisplayName)};

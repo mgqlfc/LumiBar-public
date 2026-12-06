@@ -2,7 +2,7 @@
 
 ## 字体
 
-- Windows 默认中文字体为 Adobe 思源黑体简体版（Source Han Sans SC VF 2.005R）。构建从固定的 Adobe 上游提交获取字体、验证 SHA-256，并把字体与 `work/LumiBar/Assets/Fonts/SourceHanSans-OFL.txt` 的版权和 SIL Open Font License 1.1 文本一起放入安装包。
+- Windows 0.8.4 起默认中文字体为 OPPO Sans 4.0。构建从 OPPO 官方包获取原版字体，核对 SHA-256，并随应用保留官方许可全文。设置的「关于」页标明字体名称。源码仓不单独分发字体文件。
 - macOS 的中文默认使用系统字体回退。西文使用随应用提供的 Geist，两端都保留 `work/LumiBar/Assets/Fonts/Geist-OFL.txt` 的版权和许可全文。
 
 ## 仓库公开

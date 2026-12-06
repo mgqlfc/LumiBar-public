@@ -229,6 +229,7 @@ internal sealed partial class SettingsWindow
             product.Inlines.Add(new Run{Text=$" ({version})",FontSize=12,FontWeight=Microsoft.UI.Text.FontWeights.Normal});
         name.Children.Add(product);
         name.Children.Add(Ui.Text("任务栏天气、音乐与歌词",13,.75));
+        name.Children.Add(Ui.Text($"使用 {FontDefaults.Chinese} 字体",12,.8));
         intro.Children.Add(name);
         var hero=new Grid();
         hero.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});
@@ -272,7 +273,8 @@ internal sealed partial class SettingsWindow
         var sources=Ui.Stack(10);
         sources.Children.Add(Ui.Text("天气与空气 · 和风天气、Open-Meteo、MET Norway",13));
         sources.Children.Add(Ui.Text("媒体与歌词 · Windows 系统媒体会话、WASAPI、在线歌词及本地 LRC / TTML",13));
-        sources.Children.Add(Ui.Text("默认字体 · 西文 Geist，中文为该版本随附的字体",13));
+        sources.Children.Add(Ui.Text($"默认字体 · 中文 {FontDefaults.Chinese}，西文 {FontDefaults.Western}",13));
+        sources.Children.Add(Ui.Text("OPPO Sans 字体版权归 OPPO 广东移动通信有限公司所有。",12,.8));
         _page.Children.Add(new Expander{Header="数据来源与字体",Content=sources,HorizontalAlignment=HorizontalAlignment.Stretch});
     }
 }

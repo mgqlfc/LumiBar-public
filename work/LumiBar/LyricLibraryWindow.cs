@@ -596,6 +596,8 @@ internal sealed partial class LyricLibraryWindow : Window
         _search.Padding=new Thickness(5,8,3,8);
         _search.VerticalContentAlignment=VerticalAlignment.Center;
         _search.MinHeight=36;
+        var focusOutline=new Border{CornerRadius=search.CornerRadius,BorderThickness=new Thickness(1),
+            BorderBrush=Ui.AccentBrush(120),Visibility=Visibility.Collapsed,IsHitTestVisible=false};
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_search,"搜索歌曲");
         Grid.SetColumn(_search,1);search.Children.Add(_search);
         ConfigureButton(_clearSearch,"清除搜索");
@@ -607,8 +609,13 @@ internal sealed partial class LyricLibraryWindow : Window
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_clearSearch,"清除搜索");
         _clearSearch.Click+=(_,_)=>{_search.Text="";_search.Focus(FocusState.Programmatic);};
         Grid.SetColumn(_clearSearch,2);search.Children.Add(_clearSearch);
-        void UpdateSearchClear()=>_clearSearch.Visibility=_search.Text.Length>0&&_search.FocusState==FocusState.Unfocused?
-            Visibility.Visible:Visibility.Collapsed;
+        Grid.SetColumnSpan(focusOutline,search.ColumnDefinitions.Count);search.Children.Add(focusOutline);
+        void UpdateSearchClear()
+        {
+            var focused=_search.FocusState!=FocusState.Unfocused;
+            _clearSearch.Visibility=_search.Text.Length>0&&!focused?Visibility.Visible:Visibility.Collapsed;
+            focusOutline.Visibility=focused&&!AccessibilityMode.HighContrast?Visibility.Visible:Visibility.Collapsed;
+        }
         _search.GotFocus+=(_,_)=>UpdateSearchClear();
         _search.LostFocus+=(_,_)=>UpdateSearchClear();
         _search.TextChanged+=(_,_)=>
@@ -1736,6 +1743,22 @@ internal sealed partial class LyricLibraryWindow : Window
 
     private sealed class LibrarySearchBox : TextBox
     {
+        internal LibrarySearchBox()
+        {
+            // Let the surrounding search row own the outline and fill in normal themes.
+            var transparent=Ui.Brush(Colors.Transparent);
+            foreach(var theme in new[]{"Light","Dark"})
+            {
+                var resources=new ResourceDictionary();
+                foreach(var state in new[]{"","PointerOver","Focused","Disabled"})
+                {
+                    resources["TextControlBackground"+state]=transparent;
+                    resources["TextControlBorderBrush"+state]=transparent;
+                }
+                Resources.ThemeDictionaries[theme]=resources;
+            }
+        }
+
         protected override void OnApplyTemplate()
         {
             base.OnApplyTemplate();

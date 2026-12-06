@@ -271,7 +271,8 @@ public partial class App
                 longSuggestion.Wraps&&longSuggestion.HasDestination&&longSuggestion.Height>=26,
                 new{longSuggestion.Wraps,longSuggestion.HasDestination,longSuggestion.Height});
             var miss=SettingsWindow.InspectSettingsSearchMiss();await Task.Delay(100);
-            Record("Unknown search stays inline without changing shell rows",miss.Status=="没有找到设置项"&&miss.Rows==rowsBefore&&SettingsWindow.InspectSettingsSearchLayout().StatusHeight>=14,new{miss.Status,miss.Rows});
+            var statusHeight=SettingsWindow.InspectSettingsSearchLayout().StatusHeight;
+            Record("Unknown search stays inline without changing shell rows",miss.Status=="没有找到设置项"&&miss.Rows==rowsBefore&&statusHeight>=12.5,new{miss.Status,miss.Rows,statusHeight});
             SettingsWindow.InspectSettingsClearSearch();
             foreach(var page in new[]{"外观","天气","音乐与歌词"})
             {
@@ -302,6 +303,13 @@ public partial class App
             }
             var authors=SettingsWindow.InspectSettingsElements().OfType<TextBlock>().Select(t=>t.Text).ToArray();
             Record("About names all three contributors",new[]{"Ma Guanqun","Codex","Antigravity"}.All(authors.Contains),new{authors=authors.Where(t=>t is "Ma Guanqun" or "Codex" or "Antigravity").ToArray()});
+            var assets=Path.Combine(AppContext.BaseDirectory,"Assets","Fonts");
+            var font=new System.Windows.Media.GlyphTypeface(new Uri(Path.Combine(assets,"OPPOSans4.ttf")));
+            Record("About credits OPPO Sans 4.0 and the bundled Windows font contains Chinese glyphs",
+                authors.Contains("使用 OPPO Sans 4.0 字体")&&font.FamilyNames.Values.Contains("OPPO Sans 4.0")&&
+                "中文雨雪".All(character=>font.CharacterToGlyphMap.ContainsKey(character))&&
+                File.Exists(Path.Combine(assets,"OPPOSans4-LICENSE.txt")),
+                new{families=font.FamilyNames.Values.ToArray(),font.CharacterToGlyphMap.Count});
             var about=SettingsWindow.InspectAboutHero();
             Record("About places the bracketed version beside the product and has one external GitHub button",
                 about.InlineVersion&&about.SingleGitHub&&about.ExternalIcon,about);

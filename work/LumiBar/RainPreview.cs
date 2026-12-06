@@ -7,13 +7,20 @@ using Windows.Foundation;
 namespace LumiBar;
 internal sealed class RainPreview:Grid
 {
-    private readonly Canvas _chart=new(){Height=74};private readonly PrecipitationTrend? _trend;
+    private readonly Canvas _chart=new(){Height=74};
+    private readonly Forecast _forecast;
+    private readonly DispatcherTimer _clock=new(){Interval=TimeSpan.FromMinutes(1)};
+    private readonly TextBlock _title=Ui.Text("",13.5);
     private readonly TextBlock _probe=Ui.Text("",10,.8);
     private readonly TimeZoneInfo? _zone;
+    private PrecipitationTrend? _trend;
+    private DateTimeOffset _evaluatedAt;
     private int _selectedInterval=-1;
-    internal RainPreview(PrecipitationTrend? trend,TimeZoneInfo? zone=null)
+    internal RainPreview(Forecast forecast,TimeZoneInfo? zone,DateTimeOffset now)
     {
-        _trend=trend;_zone=zone;CornerRadius=new CornerRadius(12);Padding=new Thickness(14,10,14,10);BorderThickness=new Thickness(1);
+        _forecast=forecast;_zone=zone;
+        _trend=Precipitation.NextHour(forecast.ShortTermPrecipitation,now);_evaluatedAt=now;
+        CornerRadius=new CornerRadius(12);Padding=new Thickness(14,10,14,10);BorderThickness=new Thickness(1);
         void ApplySurface()
         {
             var dark=ActualTheme==ElementTheme.Dark;
@@ -22,11 +29,9 @@ internal sealed class RainPreview:Grid
         }
         ApplySurface();
         var grid=new Grid{ColumnSpacing=12};grid.ColumnDefinitions.Add(new(){Width=new GridLength(148)});grid.ColumnDefinitions.Add(new(){Width=new GridLength(1,GridUnitType.Star)});var words=Ui.Stack(5);words.VerticalAlignment=VerticalAlignment.Center;
-        var hasKnown=trend!=null&&Precipitation.KnownSegments(trend).Count>0;
-        var hasRain=hasKnown&&trend!.Intervals.Any(item=>item?.AmountMm is >0.01);
-        var headline=!hasKnown?"未来 1 小时降水":hasRain?"未来 1 小时预计有降水":"未来 1 小时无降水";
         var chartHost=new ContentControl{Content=_chart,IsTabStop=true,UseSystemFocusVisuals=true,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-        var title=Ui.Text(headline,13.5);title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;words.Children.Add(title);words.Children.Add(_probe);ResetProbe();grid.Children.Add(words);Grid.SetColumn(chartHost,1);grid.Children.Add(chartHost);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>{ApplySurface();Draw();};
+        _title.Text=Precipitation.Headline(_trend,forecast,zone);_title.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+        words.Children.Add(_title);words.Children.Add(_probe);ResetProbe();grid.Children.Add(words);Grid.SetColumn(chartHost,1);grid.Children.Add(chartHost);Children.Add(grid);_chart.SizeChanged+=(_,_)=>Draw();ActualThemeChanged+=(_,_)=>{ApplySurface();Draw();};
         ToolTipService.SetToolTip(_probe,_trend?.PrecisionNote);
         grid.SizeChanged+=(_,e)=>
         {
@@ -58,8 +63,34 @@ internal sealed class RainPreview:Grid
             _selectedInterval=args.Key switch{Windows.System.VirtualKey.Home=>0,Windows.System.VirtualKey.End=>_trend.Intervals.Count-1,Windows.System.VirtualKey.Left=>Math.Max(0,_selectedInterval-1),_=>Math.Min(_trend.Intervals.Count-1,_selectedInterval+1)};
             ShowInterval(_trend.Intervals[_selectedInterval]);args.Handled=true;
         };
-
+        _clock.Tick+=(_,_)=>UpdateTrend();
+        Unloaded+=(_,_)=>_clock.Stop();
     }
+
+    internal void SetActive(bool active)
+    {
+        if(!active){_clock.Stop();return;}
+        if(_clock.IsEnabled||_forecast.ShortTermPrecipitation==null)return;
+        UpdateTrend();
+        _clock.Start();
+    }
+
+    private void UpdateTrend()
+    {
+        var now=DateTimeOffset.UtcNow;
+        if((now-_evaluatedAt).Duration()<TimeSpan.FromSeconds(1))return;
+        _evaluatedAt=now;
+        var trend=Precipitation.NextHour(_forecast.ShortTermPrecipitation,now);
+        if(_trend==null&&trend==null)return;
+        var previous=_trend!=null&&_selectedInterval>=0?_trend.Intervals[_selectedInterval].Start:(DateTimeOffset?)null;
+        _trend=trend;
+        _title.Text=Precipitation.Headline(trend,_forecast,_zone);
+        ToolTipService.SetToolTip(_probe,trend?.PrecisionNote);
+        _selectedInterval=previous is {} at?trend?.Intervals.FindIndex(item=>item.Start==at)??-1:-1;
+        if(_selectedInterval<0)ResetProbe();else ShowInterval(trend!.Intervals[_selectedInterval]);
+        Draw();
+    }
+
     private const double MinPlotLeft=28,PlotRight=3;
     private double _plotLeft=MinPlotLeft;
     private void ResetProbe()=>_probe.Text=_trend switch
@@ -99,7 +130,8 @@ internal sealed class RainPreview:Grid
             var y=y0+i*(y1-y0)/2;var tick=new Grid{Width=numberWidth+unitWidth};
             tick.ColumnDefinitions.Add(new(){Width=new GridLength(numberWidth)});tick.ColumnDefinitions.Add(new(){Width=new GridLength(unitWidth)});
             tick.Children.Add(tickNumbers[i]);var unit=Ui.Text("mm",9,.85);unit.TextWrapping=TextWrapping.NoWrap;unit.VerticalAlignment=VerticalAlignment.Top;unit.Margin=new Thickness(0,tickNumbers[i].BaselineOffset-unitProbe.BaselineOffset,0,0);Grid.SetColumn(unit,1);tick.Children.Add(unit);
-            Canvas.SetLeft(tick,x0-4-tick.Width);Canvas.SetTop(tick,y-5);_chart.Children.Add(tick);
+            tick.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            Canvas.SetLeft(tick,x0-4-tick.Width);Canvas.SetTop(tick,y-tick.DesiredSize.Height/2-.5);_chart.Children.Add(tick);
             var line=new Line{X1=x0,X2=w,Y1=y,Y2=y,Stroke=Ui.Brush(ColorHelper.FromArgb(20,128,128,128)),StrokeThickness=1};_chart.Children.Add(line);
         }
         Text("现在",x0,59);Text("30 分钟",x0+width/2-22,59,44,TextAlignment.Center);Text("60 分钟",Math.Max(0,w-46),59,46,TextAlignment.Right);

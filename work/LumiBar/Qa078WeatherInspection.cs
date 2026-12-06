@@ -8,11 +8,32 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Automation.Provider;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Ellipse=Microsoft.UI.Xaml.Shapes.Ellipse;
+using Line=Microsoft.UI.Xaml.Shapes.Line;
+using Windows.Graphics.Imaging;
+using Windows.Security.Cryptography;
+using Windows.Storage.Streams;
 
 namespace LumiBar;
 
 public partial class App
 {
+    internal static async Task CaptureInspectionImage(FrameworkElement visual,string path)
+    {
+        var image=new RenderTargetBitmap();
+        await image.RenderAsync(visual);
+        CryptographicBuffer.CopyToByteArray(await image.GetPixelsAsync(),out var pixels);
+        using var stream=new InMemoryRandomAccessStream();
+        var encoder=await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId,stream);
+        encoder.SetPixelData(BitmapPixelFormat.Bgra8,BitmapAlphaMode.Premultiplied,(uint)image.PixelWidth,
+            (uint)image.PixelHeight,96,96,pixels);
+        await encoder.FlushAsync();
+        stream.Seek(0);
+        using var file=File.Create(path);
+        await stream.AsStreamForRead().CopyToAsync(file);
+    }
+
     private async Task InspectQa078Weather()
     {
         var isolated=Environment.GetEnvironmentVariable("LUMIBAR_DATA_DIR");
@@ -46,6 +67,24 @@ public partial class App
                 foreach(var nested in Descendants(child))yield return nested;
             }
         }
+        Task Capture(string name)=>CaptureInspectionImage(WeatherWindow.Root,Path.Combine(Preferences.DataPath,name));
+        bool SolarMarker(WeatherCenterView view)
+        {
+            var corona=Descendants(view).OfType<Ellipse>().FirstOrDefault(shape=>shape.Width==20&&shape.Fill is RadialGradientBrush);
+            if(corona?.Fill is not RadialGradientBrush glow||
+               VisualTreeHelper.GetParent(corona) is not Canvas canvas)return false;
+            var core=canvas.Children.OfType<Ellipse>().FirstOrDefault(shape=>shape.Width==8);
+            return core?.Fill is SolidColorBrush ink&&ink.Color.R==255&&ink.Color.G>=245&&ink.Color.B>=220&&
+                glow.GradientStops[^1].Color.A==0&&Math.Abs(Canvas.GetLeft(corona)+10-Canvas.GetLeft(core)-4)<.01;
+        }
+        bool EqualRangeMarker(FrameworkElement root)
+        {
+            var ratio=TemperaturePalette.Position(7,3,12);
+            return Descendants(root).OfType<Border>().Any(marker=>
+                VisualTreeHelper.GetParent(marker) is Canvas track&&Math.Abs(track.ActualHeight-5)<.5&&track.ActualWidth>20&&
+                marker.Background is SolidColorBrush ink&&ink.Color==TemperaturePalette.At(ratio)&&
+                Math.Abs(marker.ActualWidth-4)<.5&&Math.Abs(Canvas.GetLeft(marker)+marker.ActualWidth/2-track.ActualWidth*ratio)<.5);
+        }
         try
         {
             Prefs.City=new("界面验收",39.9,116.4,"中国","Asia/Shanghai");
@@ -53,11 +92,15 @@ public partial class App
             Prefs.ShowMusic=false;Prefs.ShowWeather=false;Prefs.AutoLyrics=false;
             var now=DateTimeOffset.UtcNow;var zone=WeatherClock.Zone(Prefs.City.TimeZone);
             var today=WeatherClock.Today(now,zone);
+            var astro=new WeatherAstro(now.AddHours(-2).ToString("O"),now.AddHours(4).ToString("O"),null,null,null);
+            var showers=new PrecipitationSeries(now,"和风天气","5 分钟临近预报",
+                Enumerable.Range(0,12).Select(i=>new RainInterval(now.AddMinutes(5*i),now.AddMinutes(5*(i+1)),
+                    i is 3 or 4 ? .12 : 0){Type=i is 3 or 4 ? "rain" : null}).ToList());
             var forecast=new Forecast(8,5,3,66,14.1,45,20,
                 Enumerable.Range(1,24).Select(i=>new HourForecast(WeatherClock.Local(now.AddHours(i),zone),8+i*.05,3,20,
                     FeelsLike:5+i*.05,ForecastTime:now.AddHours(i))).ToList(),
-                Enumerable.Range(0,10).Select(i=>new DayForecast(today.AddDays(i),3,12,3,20)).ToList(),
-                now.LocalDateTime,83,24,51,null,"界面预览",HourlyTimeZone:zone?.Id,ObservedAt:now,AqiStandard:"CN AQI");
+                Enumerable.Range(0,10).Select(i=>new DayForecast(today.AddDays(i),i==0?7:3,i==0?7:12,3,20,Astro:i==0?astro:null)).ToList(),
+                now.LocalDateTime,83,24,51,null,"界面预览",ShortTermPrecipitation:showers,HourlyTimeZone:zone?.Id,ObservedAt:now,AqiStandard:"CN AQI");
             var names=new[]{"运动","洗车","穿衣","钓鱼","紫外线","旅游","花粉","舒适度","感冒","空气","扩散","太阳镜","防晒","晾晒","交通","护肤"};
             var indices=Enumerable.Range(0,3).SelectMany(day=>names.Select((name,i)=>
                 new WeatherLifeIndex(today.AddDays(day),(i+1).ToString(),name,i==4?"弱":"适宜",$"{name} · 第{day+1}天的静态验收说明。"))).ToArray();
@@ -68,8 +111,54 @@ public partial class App
             var dpi=Native.GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(WeatherWindow))/96d;
             Native.Place(WeatherWindow,100,80,(int)Math.Round(520*dpi),(int)Math.Round(720*dpi));
             WeatherWindow.ShowSurface(false,false);await Task.Delay(180);
+            var palette=new[]{"4799FF","6B97FD","8596F9","9995F2","AA96EA","D58ED6","F48BB1","FF9585","FFA54F"};
+            string Hex(Windows.UI.Color color)=>$"{color.R:X2}{color.G:X2}{color.B:X2}";
+            var anchors=TemperaturePalette.Stops(0,1).Select(stop=>Hex(stop.Color)).ToArray();
+            Record("The temperature ramp matches the nine agreed colors",anchors.SequenceEqual(palette),anchors);
+            var narrow=TemperaturePalette.Stops(.71,.79).ToArray();
+            var reversed=TemperaturePalette.Stops(.79,.71).ToArray();
+            Record("Short and descending slices retain the original pink stop",
+                narrow.Length==3&&reversed.Length==3&&Hex(narrow[1].Color)=="F48BB1"&&narrow.Select(s=>s.Color).SequenceEqual(reversed.Select(s=>s.Color).Reverse()),
+                narrow.Select(stop=>new{stop.Offset,color=Hex(stop.Color)}));
+            Record("Equal temperatures use a single middle color and small spans retain both ends",
+                TemperaturePalette.Range(.5,.5) is SolidColorBrush flat&&Hex(flat.Color)=="AA96EA"&&
+                TemperaturePalette.Position(7,7,7)==.5&&TemperaturePalette.Position(8,7,8)==1,
+                new{flat=Hex(TemperaturePalette.At(.5))});
+            await Capture("t42-temperature-dark.png");
+            var precipitation=Descendants(WeatherWindow.Root).OfType<RainPreview>().FirstOrDefault();
+            var rainTexts=precipitation==null?Array.Empty<TextBlock>():Descendants(precipitation).OfType<TextBlock>().ToArray();
+            Record("The live rain card explains minutes and rain intensity with the bundled Chinese font",
+                rainTexts.Any(t=>t.Text.Contains("分钟",StringComparison.Ordinal)&&t.Text.Contains("小雨",StringComparison.Ordinal)&&
+                    t.Inlines.OfType<Microsoft.UI.Xaml.Documents.Run>().Any(run=>run.FontFamily.Source.Contains("OPPOSans4.ttf",StringComparison.Ordinal))),
+                rainTexts.Where(t=>t.Text.Contains("小雨",StringComparison.Ordinal)).Select(t=>t.Text).ToArray());
+            var rainChart=precipitation==null?null:Descendants(precipitation).OfType<Canvas>().FirstOrDefault();
+            var ticks=rainChart?.Children.OfType<Grid>().ToArray()??[];
+            var rules=rainChart?.Children.OfType<Line>().ToArray()??[];
+            var offsets=ticks.Zip(rules,(tick,rule)=>Canvas.GetTop(tick)+tick.ActualHeight/2-rule.Y1).ToArray();
+            Record("All millimetre labels align to their rules at the raised optical centre",
+                offsets.Length==3&&offsets.All(offset=>Math.Abs(offset+.5)<.4),offsets);
+            var chart=Descendants(WeatherWindow.Root).OfType<HourlyForecastView>().FirstOrDefault();
+            var chartNodes=chart==null?Array.Empty<string>():Descendants(chart).OfType<Ellipse>()
+                .Select(node=>node.Stroke).OfType<SolidColorBrush>().Select(node=>Hex(node.Color)).ToArray();
+            Record("A native narrow-temperature forecast uses the cold and warm colors on its nodes",
+                chartNodes.Contains(palette[0])&&chartNodes.Contains(palette[^1]),chartNodes);
+            Record("Overview draws the equal-temperature marker at the true position",EqualRangeMarker(WeatherWindow.Root),new{low=7,high=7});
             Invoke(WeatherWindow,"SetCenter",true,1);
             var center=(WeatherCenterView)Field(WeatherWindow,"_center");
+            center.Refresh(Prefs.City,forecast,details,null,false);center.Jump(2,true);await Task.Delay(220);
+            Record("Ten-day detail renders a warm white sun and a transparent-edged corona in dark mode",
+                SolarMarker(center),new{theme=center.ActualTheme.ToString()});
+            Record("Ten-day detail draws the same equal-temperature marker",EqualRangeMarker(center),new{low=7,high=7});
+            await Capture("t42-sun-dark.png");
+            WeatherWindow.Root.RequestedTheme=ElementTheme.Light;await Task.Delay(150);
+            center.Refresh(Prefs.City,forecast,details,null,false);center.Jump(2,true);await Task.Delay(160);
+            Record("The warm white sun and soft corona render on the light theme",
+                center.ActualTheme==ElementTheme.Light&&SolarMarker(center),new{theme=center.ActualTheme.ToString()});
+            await Capture("t42-sun-light.png");
+            Invoke(WeatherWindow,"SetCenter",false,0);await Task.Delay(160);
+            await Capture("t42-temperature-light.png");
+            WeatherWindow.Root.RequestedTheme=ElementTheme.Dark;await Task.Delay(120);
+            Invoke(WeatherWindow,"SetCenter",true,1);
             center.Refresh(Prefs.City,forecast,details,null,false);center.Jump(1,true);await Task.Delay(220);
             var first=View(center,today);var firstBody=BodyOf(first);var firstButtons=ButtonsOf(first);
             var stage=(WeatherBodyStage)Field(center,"_indexBodyStage");

@@ -49,7 +49,7 @@ internal sealed partial class SettingsWindow
         new("外观","动态光效","动画 动效",1),
         new("外观","着色浓度","透明 强度",1),
         new("外观","封面饱和度","颜色 饱和",1),
-        new("外观","中文字体","苹方 思源 font",2),
+        new("外观","中文字体","OPPO Sans 苹方 思源 font",2),
         new("外观","西文字体","英文字体 Geist font",2),
         new("任务栏","全屏时隐藏","Fullscreen"),
         new("任务栏","胶囊间距","间隔"),

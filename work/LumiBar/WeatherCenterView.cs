@@ -1216,12 +1216,9 @@ internal sealed class WeatherCenterView : Grid
         var highText=App.Instance.Temperature(day.Max);
         var low=Ui.Tabular(Ui.Text(lowText,13,.68));low.HorizontalAlignment=HorizontalAlignment.Right;low.TextWrapping=TextWrapping.NoWrap;
         SetColumn(low,1);range.Children.Add(low);
-        var totalLow=days.Min(d=>d.Min);var totalHigh=days.Max(d=>d.Max);var span=Math.Max(1,totalHigh-totalLow);
-        var track=new Grid{Height=5,VerticalAlignment=VerticalAlignment.Center,CornerRadius=new CornerRadius(3),Background=Ui.Brush(ColorHelper.FromArgb(28,128,128,142))};
-        foreach(var width in new[]{Math.Max(.01,day.Min-totalLow),Math.Max(.1,day.Max-day.Min),Math.Max(.01,totalHigh-day.Max)})
-            track.ColumnDefinitions.Add(new(){Width=new GridLength(width,GridUnitType.Star)});
-        var fill=new Border{CornerRadius=new CornerRadius(3),Background=TemperaturePalette.Range((day.Min-totalLow)/span,(day.Max-totalLow)/span)};
-        SetColumn(fill,1);track.Children.Add(fill);SetColumn(track,2);range.Children.Add(track);
+        var track=TemperaturePalette.RangeTrack(day.Min,day.Max,days.Min(d=>d.Min),days.Max(d=>d.Max),
+            ColorHelper.FromArgb(28,128,128,142));
+        SetColumn(track,2);range.Children.Add(track);
         var high=Ui.Tabular(Ui.Text(highText,13));high.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;high.HorizontalAlignment=HorizontalAlignment.Right;high.TextWrapping=TextWrapping.NoWrap;
         SetColumn(high,3);range.Children.Add(high);
         body.Children.Add(range);

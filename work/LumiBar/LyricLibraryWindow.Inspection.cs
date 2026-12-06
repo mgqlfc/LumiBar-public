@@ -463,6 +463,27 @@ internal sealed partial class LyricLibraryWindow
                     Math.Abs(iconCenter.Value-searchHeight*.5)<=1.5&&
                     (!placeholderCenter.HasValue||Math.Abs(placeholderCenter.Value-searchHeight*.5)<=2.5),
                     new{searchHeight,placeholder=placeholder?.Name,placeholderCenter,iconCenter});
+                if(_search.Parent is Grid searchHost)
+                {
+                    var focus=searchHost.Children.OfType<Border>().FirstOrDefault();
+                    _filterOptions.Focus(FocusState.Programmatic);
+                    if(!await WaitForInspection(()=>_search.FocusState==FocusState.Unfocused&&focus?.Visibility==Visibility.Collapsed))
+                        throw new InvalidOperationException("The search field remained focused before its idle snapshot.");
+                    var outlineIdle=focus?.Visibility==Visibility.Collapsed;
+                    await App.CaptureInspectionImage(searchHost,Path.Combine(Preferences.DataPath,"library-search-idle.png"));
+                    var idleWidth=searchHost.ActualWidth;var idleHeight=searchHost.ActualHeight;
+                    _search.Focus(FocusState.Programmatic);
+                    await WaitForInspection(()=>_search.FocusState!=FocusState.Unfocused);
+                    await Task.Delay(70);
+                    await App.CaptureInspectionImage(searchHost,Path.Combine(Preferences.DataPath,"library-search-focused.png"));
+                    var tile=InspectionTree(_search).OfType<Border>().FirstOrDefault(border=>border.Name=="BorderElement");
+                    Record("聚焦时沿用搜索行的圆角和尺寸，输入框内不出现第二层底",
+                        outlineIdle&&focus?.Visibility==Visibility.Visible&&focus.CornerRadius.Equals(searchHost.CornerRadius)&&
+                        Math.Abs(idleWidth-searchHost.ActualWidth)<.1&&Math.Abs(idleHeight-searchHost.ActualHeight)<.1&&
+                        tile?.Background is SolidColorBrush {Color.A:0},
+                        new{idleWidth,idleHeight,activeWidth=searchHost.ActualWidth,activeHeight=searchHost.ActualHeight,
+                            outlineIdle,focus=focus?.Visibility.ToString(),inner=tile?.Background?.ToString()});
+                }
                 InvokeInspectionButton(_filterOptions);
                 var opened=await WaitForInspection(()=>panel.IsLoaded&&panel.ActualHeight>0);
                 try

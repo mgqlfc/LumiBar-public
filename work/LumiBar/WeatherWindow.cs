@@ -14,6 +14,7 @@ internal sealed class WeatherWindow : SurfaceWindow
 {
     private readonly Grid _weatherLight=new(){Width=334,Height=244,HorizontalAlignment=HorizontalAlignment.Left,VerticalAlignment=VerticalAlignment.Top,IsHitTestVisible=false};
     private readonly WeatherAtmosphere _atmosphere;private FrameworkElement? _currentWeather;
+    private RainPreview? _rainPreview;
     private readonly StackPanel _header=Ui.Stack(5);
     private const double CenterToggleWidth=48,CenterToggleHeight=46,CenterToggleBottom=2;
     private readonly Grid _pageStage=new();
@@ -64,6 +65,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         {
             if(open&&_pageSliding)ResetPageStage();
             _atmosphere.SetActive(open&&!_showCenter);
+            _rainPreview?.SetActive(open&&!_showCenter);
             if(open&&_showCenter)_=LoadDetails();
             if(!open)
             {
@@ -359,6 +361,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _tenDayEntry=null;
         _overviewReadings.Child=null;
         _overviewReadings.Visibility=Visibility.Collapsed;
+        _rainPreview?.SetActive(false);_rainPreview=null;
         _currentWeather=null;_weatherLight.Visibility=Visibility.Collapsed;_content.Children.Clear();
         if(app.Prefs.City==null)
         {
@@ -444,7 +447,8 @@ internal sealed class WeatherWindow : SurfaceWindow
             info.Children.Add(rangeLine);
         }
         Grid.SetColumn(info,2);current.Children.Add(info);_content.Children.Add(current);
-        _content.Children.Add(new RainPreview(Precipitation.NextHour(f.ShortTermPrecipitation,DateTimeOffset.UtcNow),zone));
+        _rainPreview=new RainPreview(f,zone,forecastNow);_content.Children.Add(_rainPreview);
+        _rainPreview.SetActive(IsOpen);
         var hourly=Ui.Stack(5);var ht=Ui.Text("未来 24 小时",15);ht.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;hourly.Children.Add(ht);
         var future=WeatherClock.FutureHours(f,zone?.Id,forecastNow);
         var observations=WeatherClock.IsFreshObservation(f,forecastNow)?
@@ -475,7 +479,9 @@ internal sealed class WeatherWindow : SurfaceWindow
             row.ColumnDefinitions.Add(new(){Width=new GridLength(3,GridUnitType.Star)});
             row.ColumnDefinitions.Add(new(){Width=new GridLength(36)});
             var date=Ui.Row(0);var day=Ui.Text(WeatherClock.DayLabel(d.Date,today),13.5);day.TextWrapping=TextWrapping.NoWrap;date.Children.Add(day);var calendar=Ui.Tabular(Ui.Text(" "+d.Date.ToString("M/d",System.Globalization.CultureInfo.InvariantCulture),11,.65));calendar.TextWrapping=TextWrapping.NoWrap;date.Children.Add(calendar);row.Children.Add(date);var ic=new WeatherGlyph(d.Code,true,24){HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center};Grid.SetColumn(ic,1);row.Children.Add(ic);var lo=Ui.Tabular(Ui.Text(app.Temperature(d.Min),13.5,.65));lo.TextWrapping=TextWrapping.NoWrap;lo.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(lo,2);row.Children.Add(lo);
-            var range=new Grid{Height=5,VerticalAlignment=VerticalAlignment.Center,Background=Ui.Brush(ColorHelper.FromArgb(28,125,125,125)),CornerRadius=new CornerRadius(3)};var span=Math.Max(1,max-min);range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,d.Min-min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.1,d.Max-d.Min),GridUnitType.Star)});range.ColumnDefinitions.Add(new(){Width=new GridLength(Math.Max(.01,max-d.Max),GridUnitType.Star)});var fill=new Border{CornerRadius=new CornerRadius(3),Background=TemperaturePalette.Range((d.Min-min)/span,(d.Max-min)/span)};Grid.SetColumn(fill,1);range.Children.Add(fill);Grid.SetColumn(range,3);row.Children.Add(range);var hi=Ui.Tabular(Ui.Text(app.Temperature(d.Max),13.5));hi.TextWrapping=TextWrapping.NoWrap;hi.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(hi,4);row.Children.Add(hi);daily.Children.Add(row);}
+            var range=TemperaturePalette.RangeTrack(d.Min,d.Max,min,max,ColorHelper.FromArgb(28,125,125,125));
+            Grid.SetColumn(range,3);row.Children.Add(range);
+            var hi=Ui.Tabular(Ui.Text(app.Temperature(d.Max),13.5));hi.TextWrapping=TextWrapping.NoWrap;hi.HorizontalAlignment=HorizontalAlignment.Right;Grid.SetColumn(hi,4);row.Children.Add(hi);daily.Children.Add(row);}
         _content.Children.Add(Section(daily));
 
         var humidityNote=f.Humidity switch{<35=>"干燥",<=70=>"适度",_=>"潮湿"};
@@ -680,6 +686,7 @@ internal sealed class WeatherWindow : SurfaceWindow
         _pageBatch?.Dispose();_pageBatch=null;
 
         _atmosphere.SetActive(IsOpen&&!show);
+        if(show)_rainPreview?.SetActive(false);
         _renderPending=false;
         UpdateCenterToggle(animateFace:animate);
 

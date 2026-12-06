@@ -42,20 +42,24 @@ internal sealed class HourlyForecastView : StackPanel
         var middle=low+(high-low)/2;
         var column=_chart.ActualWidth/_hours.Length;
         var points=_hours.Select((h,i)=>new Point(column*(i+.5),PlotHeight/2-(h.Temperature-middle)/span*30)).ToArray();
-        double Ratio(int i)=>Math.Clamp((_hours[i].Temperature-low)/span,0,1);
+        double Ratio(int i)=>TemperaturePalette.Position(_hours[i].Temperature,low,high);
         if(points.Length>1)
         {
             var area=new PathFigure{StartPoint=points[0],IsClosed=true,IsFilled=true};
             var line=new PathFigure{StartPoint=points[0],IsFilled=false};
             var ramp=new LinearGradientBrush{StartPoint=new(0,.5),EndPoint=new(1,.5)};
-            for(var i=0;i<points.Length;i++)
+            ramp.GradientStops.Add(new GradientStop{Color=TemperaturePalette.At(Ratio(0)),Offset=0});
+            for(var i=1;i<points.Length;i++)
             {
-                if(i>0)
+                area.Segments.Add(new LineSegment{Point=points[i]});
+                line.Segments.Add(new LineSegment{Point=points[i]});
+                foreach(var stop in TemperaturePalette.Stops(Ratio(i-1),Ratio(i)).Skip(1))
                 {
-                    area.Segments.Add(new LineSegment{Point=points[i]});
-                    line.Segments.Add(new LineSegment{Point=points[i]});
+                    ramp.GradientStops.Add(new GradientStop
+                    {
+                        Color=stop.Color,Offset=(i-1+stop.Offset)/(points.Length-1)
+                    });
                 }
-                ramp.GradientStops.Add(new GradientStop{Color=TemperaturePalette.At(Ratio(i)),Offset=i/(double)(points.Length-1)});
             }
             area.Segments.Add(new LineSegment{Point=new(points[^1].X,PlotHeight)});
             area.Segments.Add(new LineSegment{Point=new(points[0].X,PlotHeight)});
@@ -63,16 +67,17 @@ internal sealed class HourlyForecastView : StackPanel
             {
                 Data=new PathGeometry{Figures={area}},
                 Fill=new LinearGradientBrush{StartPoint=new(0,0),EndPoint=new(0,1),GradientStops=
-                    {new GradientStop{Color=TemperaturePalette.At(1,33),Offset=0},new GradientStop{Color=TemperaturePalette.At(0,0),Offset=1}}}
+                    {new GradientStop{Color=TemperaturePalette.At(.5,33),Offset=0},new GradientStop{Color=TemperaturePalette.At(.5,0),Offset=1}}}
             });
             _chart.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
             {
-                Data=new PathGeometry{Figures={line}},Stroke=ramp,StrokeThickness=1.8,StrokeLineJoin=PenLineJoin.Round
+                Data=new PathGeometry{Figures={line}},Stroke=high==low?Ui.Brush(TemperaturePalette.At(.5)):ramp,
+                StrokeThickness=1.8,StrokeLineJoin=PenLineJoin.Round
             });
         }
         for(var i=0;i<points.Length;i++){
             var p=points[i];var temperatureRatio=Ratio(i);
-            var pointColor=TemperaturePalette.Range(Math.Clamp(temperatureRatio-.08,0,1),Math.Clamp(temperatureRatio+.08,0,1));
+            var pointColor=Ui.Brush(TemperaturePalette.At(temperatureRatio));
             var dot=new Ellipse{Width=5,Height=5,Fill=_hours[i].IsObservation?pointColor:Ui.Brush(dark?ColorHelper.FromArgb(255,35,53,62):ColorHelper.FromArgb(255,237,248,249)),Stroke=pointColor,StrokeThickness=1.4};Canvas.SetLeft(dot,p.X-2.5);Canvas.SetTop(dot,p.Y-2.5);_chart.Children.Add(dot);
             // The corresponding grid cell owns the only visible temperature label.
         }

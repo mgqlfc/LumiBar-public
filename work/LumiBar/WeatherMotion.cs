@@ -342,13 +342,22 @@ internal static class WeatherAstronomyVisuals
                 var p=Math.Clamp((now-rise).TotalSeconds/(set-rise).TotalSeconds,0,1);
                 var sx=left+span*p;
                 var sy=horizonY-(horizonY-arcTop)*Math.Sin(p*Math.PI);
-                var halo=new Ellipse
+                var corona=new RadialGradientBrush{GradientStops=
                 {
-                    Width=14,Height=14,
-                    Fill=Ui.Brush(ColorHelper.FromArgb(dark?(byte)68:(byte)55,sunColor.R,sunColor.G,sunColor.B))
+                    new GradientStop{Color=ColorHelper.FromArgb(dark?(byte)160:(byte)135,255,181,53),Offset=0},
+                    new GradientStop{Color=ColorHelper.FromArgb(dark?(byte)108:(byte)90,255,181,53),Offset=.32},
+                    new GradientStop{Color=ColorHelper.FromArgb(0,255,181,53),Offset=1}
+                }};
+                var halo=new Ellipse{Width=20,Height=20,Fill=corona};
+                Canvas.SetLeft(halo,sx-10);Canvas.SetTop(halo,sy-10);canvas.Children.Add(halo);
+                var marker=new Ellipse
+                {
+                    Width=8,Height=8,
+                    Fill=Ui.Brush(ColorHelper.FromArgb(255,255,249,223)),
+                    Stroke=Ui.Brush(dark?ColorHelper.FromArgb(255,255,198,91):ColorHelper.FromArgb(255,208,117,30)),
+                    StrokeThickness=.75
                 };
-                Canvas.SetLeft(halo,sx-7);Canvas.SetTop(halo,sy-7);canvas.Children.Add(halo);
-                Dot(sx,sy,7,dark?ColorHelper.FromArgb(255,254,240,138):ColorHelper.FromArgb(255,245,158,11));
+                Canvas.SetLeft(marker,sx-4);Canvas.SetTop(marker,sy-4);canvas.Children.Add(marker);
             }
         }
         canvas.SizeChanged+=(_,_)=>Render();
