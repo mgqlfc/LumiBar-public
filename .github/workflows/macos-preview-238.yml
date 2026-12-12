@@ -1,0 +1,75 @@
+name: Mac 0.2.1 preview 238
+on:
+  push:
+    branches: [codex/macos-preview-238]
+    paths: [.github/workflows/macos-preview-238.yml]
+permissions:
+  contents: read
+env:
+  SOURCE: e125575d7d301d076103279cb3c299227f1f615b
+  IMAGE: LumiBar-0.2.1-238-macOS-arm64.dmg
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - name: Build Apple silicon preview
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          xcrun --sdk macosx --show-sdk-version
+          brew install media-control
+          LUMIBAR_SIGN_IDENTITY=- LUMIBAR_MEDIA_CONTROL_ROOT="$(brew --prefix media-control)" bash work/LumiBarMac/build.sh "$RUNNER_TEMP/build"
+          app="$RUNNER_TEMP/build/LumiBar.app"
+          test "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = 238
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = com.lumibar.macos
+          test -x "$app/Contents/Resources/media-control/bin/media-control"
+          codesign --verify --strict "$app"
+          bash work/LumiBarMac/package.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/$IMAGE"
+          hdiutil verify "$RUNNER_TEMP/$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-238
+          path: ${{ runner.temp }}/${{ env.IMAGE }}
+          if-no-files-found: error
+          retention-days: 3
+  prerelease:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview-238
+      - name: Publish Mac pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum "$IMAGE" > "$IMAGE.sha256"
+          cat > notes.md <<'NOTES'
+          ## LumiBar for Mac 0.2.1 · build 238
+
+          适用于 Apple 芯片 Mac，要求 macOS 27.0 或更高版本。请下载下方的 **LumiBar-0.2.1-238-macOS-arm64.dmg**，打开磁盘映像后将 LumiBar 拖入「应用程序」。
+
+          ### 这版有什么变化
+
+          - 无刘海屏幕可以显示贴顶双行歌词，默认 196 × 48 pt，省去摄像头留白。有刘海的 Mac 继续按摄像头安全区排版。
+          - 正式安装后首次运行会注册为登录项。启动时只在菜单栏显示，可右键天气或音乐胶囊打开设置。
+          - 空气质量「良」使用青柠黄，改进歌词恢复、匹配和切歌时的播放控制。
+
+          ### 测试范围与签名
+
+          这是测试用的临时签名版本，未经 Apple 公证。macOS 可能阻止首次打开，换用不同签名也可能需要重新授权。若系统拒绝打开，请保留现有安全设置并反馈提示。
+
+          本机已核对稳定签名版的安装与启动。无刘海布局已通过隔离检查，尚未在 MacBook Neo 或无刘海 MacBook Air 上实测。欢迎反馈机型、显示缩放和菜单栏截图。
+          NOTES
+          gh release create macos-v0.2.1-preview.238 "$IMAGE" "$IMAGE.sha256" --target "$SOURCE" --title "LumiBar for Mac 0.2.1 · Preview 238" --prerelease --latest=false --notes-file notes.md
