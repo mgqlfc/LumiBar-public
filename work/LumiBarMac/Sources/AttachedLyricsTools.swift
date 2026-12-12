@@ -38,17 +38,20 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     private let music: MusicModel
     private let prepareMenu: () -> Void
     private let openLyricLibrary: () -> Void
+    private let openLyricImport: () -> Void
     private var buttons: [ToolButton] = []
     private var currentHover: AttachedLyricsHeader.Item?
     private var currentCover: NSColor?
     private weak var optionsMenu: NSMenu?
-    private var opensLibraryAfterMenu = false
+    private var afterOptionsMenu: (() -> Void)?
     var isShowingOptions: Bool { optionsMenu != nil }
 
-    init(music: MusicModel, prepareMenu: @escaping () -> Void, openLyricLibrary: @escaping () -> Void) {
+    init(music: MusicModel, prepareMenu: @escaping () -> Void, openLyricLibrary: @escaping () -> Void,
+         openLyricImport: @escaping () -> Void) {
         self.music = music
         self.prepareMenu = prepareMenu
         self.openLyricLibrary = openLyricLibrary
+        self.openLyricImport = openLyricImport
         super.init(frame: .zero)
         for (index, tool) in Self.tools.enumerated() {
             let button = ToolButton(symbol: tool.symbol, name: tool.name, identifier: tool.identifier,
@@ -104,30 +107,41 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
         }
     }
 
+    func offsetUnavailableReason(for item: AttachedLyricsHeader.Item) -> String? {
+        guard let delta = item.offsetDelta else { return nil }
+        guard music.currentTrackAllowsLyrics, !music.currentTrackIsInstrumental else {
+            return "当前曲目不支持调整歌词时移"
+        }
+        if delta < 0 ? music.offset <= -60 : music.offset >= 60 { return "已达到歌词时移上限" }
+        return nil
+    }
+
     func update(header: AttachedLyricsHeader, cover: NSColor?, animated: Bool) {
         let tintChanged = currentHover != header.hovered || currentCover != cover
         for (tool, button) in zip(Self.tools, buttons) {
             if tintChanged || button.contentTintColor == nil {
                 button.contentTintColor = header.tint(for: tool.item, cover: cover)
             }
-            if let delta = tool.item.offsetDelta {
-                let offset = music.offset
-                let enabled = music.currentTrackAllowsLyrics && (delta < 0 ? offset > -60 : offset < 60)
+            if tool.item.offsetDelta != nil {
+                let reason = offsetUnavailableReason(for: tool.item)
+                let enabled = reason == nil
                 if button.isEnabled != enabled { button.isEnabled = enabled }
-                let help = tool.item.offsetHint(at: offset)
+                let help = reason ?? tool.item.offsetHint(at: music.offset)
                 if button.accessibilityHelp() != help { button.setAccessibilityHelp(help) }
+                if button.toolTip != reason { button.toolTip = reason }
             }
-            button.updateFeedback(header.backgroundOpacity(for: tool.item), animated: animated)
+            button.updateFeedback(button.isEnabled ? header.backgroundOpacity(for: tool.item) : 0, animated: animated)
         }
         currentHover = header.hovered
         currentCover = cover
     }
 
     @objc private func activateTool(_ sender: NSButton) {
-        switch Self.tools[sender.tag].item {
+        let item = Self.tools[sender.tag].item
+        switch item {
         case .options: showOptions(from: sender)
         case .offsetDown, .offsetUp:
-            if let delta = Self.tools[sender.tag].item.offsetDelta { music.adjustOffset(delta) }
+            if offsetUnavailableReason(for: item) == nil, let delta = item.offsetDelta { music.adjustOffset(delta) }
         default: break
         }
     }
@@ -162,10 +176,9 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
         menu.popUp(positioning: nil, at: CGPoint(x: button.bounds.minX, y: menuY), in: button)
         volume.stop()
         optionsMenu = nil
-        if opensLibraryAfterMenu {
-            opensLibraryAfterMenu = false
-            openLyricLibrary()
-        }
+        let action = afterOptionsMenu
+        afterOptionsMenu = nil
+        action?()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -196,12 +209,12 @@ final class AttachedLyricsTools: NSView, NSMenuDelegate {
     }
 
     @objc private func importLyrics() {
+        afterOptionsMenu = openLyricImport
         optionsMenu?.cancelTracking()
-        music.importLyrics()
     }
 
     @objc private func showLyricLibrary() {
-        if isShowingOptions { opensLibraryAfterMenu = true }
+        if isShowingOptions { afterOptionsMenu = openLyricLibrary }
         else { openLyricLibrary() }
     }
 

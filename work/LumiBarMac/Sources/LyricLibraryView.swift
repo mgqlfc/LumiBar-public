@@ -168,7 +168,9 @@ struct LyricLibraryView: View {
         entries.filter { !$0.lines.isEmpty && music.libraryLyricsAreAdjusted($0) }
     }
 
-    private var visible: [LyricLibraryEntry] {
+    private var visible: [LyricLibraryEntry] { filtered(entries) }
+
+    private func filtered(_ entries: [LyricLibraryEntry]) -> [LyricLibraryEntry] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return entries.filter { entry in
             matchesSource(entry) && includes(entry, in: filter) && (search.isEmpty ||
@@ -194,12 +196,20 @@ struct LyricLibraryView: View {
 
     private var selection: LyricLibraryEntry? {
         if let editingSong { return entries.first(where: { $0.id == editingSong.id }) ?? editingSong }
-        let resolved = selected.map { library.id(for: $0) }
-        return visible.first(where: { $0.id == resolved }) ?? visible.first
+        return selectedSong(in: visible)
+    }
+
+    private func selectedSong(in songs: [LyricLibraryEntry]) -> LyricLibraryEntry? {
+        guard let selected else { return songs.first }
+        let resolved = library.id(for: selected)
+        return songs.first(where: { $0.id == resolved }) ?? songs.first
     }
 
     var body: some View {
-        let song = editingSong ?? selection
+        // Share the sorted snapshot only for this render. Deferred actions still resolve live data.
+        let allSongs = entries
+        let songs = filtered(allSongs)
+        let song = editingSong ?? selectedSong(in: songs)
         let presentedDialog = dialog?.presented(for: song)
         let presentsDialog = presentedDialog != nil
         let alignedHeaderHeight: CGFloat? = if editingSong == nil, song?.lines.isEmpty == false {
@@ -208,7 +218,7 @@ struct LyricLibraryView: View {
             nil
         }
         HSplitView {
-            sidebar(alignedHeaderHeight: alignedHeaderHeight)
+            sidebar(allSongs: allSongs, songs: songs, selectedID: song?.id, alignedHeaderHeight: alignedHeaderHeight)
                 .frame(minWidth: 242, idealWidth: 300, maxWidth: 355)
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { sidebarWidth = $0 }
             // Keep the split pane's identity independent of the selected song and detail state.
@@ -217,7 +227,7 @@ struct LyricLibraryView: View {
                     detail(song, alignedHeaderHeight: alignedHeaderHeight)
                 } else if library.loading {
                     ProgressView("读取本地歌词…")
-                } else if entries.isEmpty {
+                } else if allSongs.isEmpty {
                     ContentUnavailableView("还没有歌词记录", systemImage: "music.note.list",
                                            description: Text("播放过的曲目会在歌词匹配后出现在这里。"))
                 } else {
@@ -277,7 +287,7 @@ struct LyricLibraryView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             ZStack {
-                if let toast {
+                if let toast, library.writeFailureMessage == nil {
                     LibrarySuccessToast(message: toast.message)
                         .id(toast.id)
                         .transition(.opacity)
@@ -305,7 +315,7 @@ struct LyricLibraryView: View {
             if music.previewSpectrum == nil { await library.load() }
             if selected == nil { selected = currentID ?? visible.first?.id }
         }
-        .onChange(of: selection?.id) { _, _ in
+        .onChange(of: song?.id) { _, _ in
             status = nil
             showingActions = false
             if case .candidates = dialog { dialog = nil }
@@ -321,7 +331,7 @@ struct LyricLibraryView: View {
         .onChange(of: presentsDialog) { _, presented in
             if presented { searchFocused = false }
         }
-        .onChange(of: visible.map(\.id)) { _, ids in
+        .onChange(of: songs.map(\.id)) { _, ids in
             guard editingSong == nil, let selected,
                   !ids.contains(library.id(for: selected)) else { return }
             self.selected = ids.first
@@ -363,11 +373,9 @@ struct LyricLibraryView: View {
         }
     }
 
-    private func sidebar(alignedHeaderHeight: CGFloat?) -> some View {
-        let songs = visible
+    private func sidebar(allSongs: [LyricLibraryEntry], songs: [LyricLibraryEntry], selectedID: String?,
+                         alignedHeaderHeight: CGFloat?) -> some View {
         let currentID = currentID
-        let selectedID = selection?.id
-        let allSongs = entries
         let checkedIDs = selectedForBatch.map { Set($0.map { library.id(for: $0) }) }
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
@@ -403,6 +411,13 @@ struct LyricLibraryView: View {
             .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { sidebarHeaderHeight = $0 }
             .frame(minHeight: alignedHeaderHeight, alignment: .topLeading)
             Divider().opacity(0.45)
+            if let message = library.writeFailureMessage {
+                InlineNoticeBanner(kind: .error, message: message,
+                                   actionTitle: library.retryingWrites ? "重试中" : "重试",
+                                   action: library.retryFailedWrites)
+                    .disabled(library.retryingWrites || deleting)
+                    .padding(.horizontal, 10).padding(.top, 6)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 3) {
@@ -476,7 +491,9 @@ struct LyricLibraryView: View {
 
     private func selectSong(_ id: String, scroll: Bool = false, action: @escaping @MainActor () -> Void = {}) {
         editing.selectSong(id) {
-            guard visible.contains(where: { $0.id == id }) else { return }
+            // Recheck after a possible save/discard prompt without sorting unrelated songs.
+            guard let entry = library.entries[id].map(music.displayedLibraryLyrics) ?? entries.first(where: { $0.id == id }),
+                  !filtered([entry]).isEmpty else { return }
             selected = id
             status = nil
             if scroll { scrollTarget = id }
@@ -487,7 +504,8 @@ struct LyricLibraryView: View {
     private func moveSelection(_ step: Int) {
         let songs = visible
         guard !songs.isEmpty else { return }
-        let index = songs.firstIndex(where: { $0.id == selection?.id })
+        let selectedID = editingSong?.id ?? selectedSong(in: songs)?.id
+        let index = songs.firstIndex(where: { $0.id == selectedID })
         let next = index.map { min(songs.count - 1, max(0, $0 + step)) } ?? 0
         if index != next { selectSong(songs[next].id, scroll: true) }
     }
@@ -1067,7 +1085,8 @@ struct LyricLibraryView: View {
                 Button("切换歌词", systemImage: "text.magnifyingglass") { openCandidates(entry) }
                     .disabled(deleting || batchTask != nil || entry.isInstrumental)
                 Button("编辑", systemImage: "pencil") { startEditing(entry) }
-                    .disabled(libraryBusy || entry.isInstrumental)
+                    .disabled(libraryBusy || entry.isInstrumental || selectedForBatch != nil)
+                    .help(selectedForBatch != nil ? "结束多选后可编辑歌词" : "编辑歌词")
                 Button { showingActions.toggle() } label: {
                     Image(systemName: "ellipsis").frame(height: 14)
                 }
@@ -1151,7 +1170,7 @@ struct LyricLibraryView: View {
     }
 
     private func startEditing(_ entry: LyricLibraryEntry) {
-        guard editing.session == nil, !entry.isInstrumental else { return }
+        guard selectedForBatch == nil, editing.session == nil, !entry.isInstrumental else { return }
         follow = false
         searchFocused = false
         songListFocused = false
@@ -1294,6 +1313,8 @@ struct LyricLibraryView: View {
     }
 
     private func candidateDetails(_ entry: LyricLibraryEntry) -> some View {
+        let canSearch = onlineCandidateSearch && !libraryBusy &&
+            !candidateTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let rejected = music.lyricRejections(for: entry.track)
         let decisions = searchedDecisions ?? entry.decisions
         let unlisted = rejected.subtracting(decisions.map(\.id)).sorted()
@@ -1302,7 +1323,14 @@ struct LyricLibraryView: View {
             HStack(spacing: 8) {
                 Text("切换歌词").font(.title2.weight(.semibold))
                 Spacer()
-                if searchingID == entry.id { ProgressView().controlSize(.small).accessibilityLabel("正在搜索歌词") }
+                if let searchingID {
+                    if searchingID == entry.id {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在搜索歌词")
+                    } else {
+                        Label("正在为另一首歌搜索歌词", systemImage: "clock")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Button("完成") { dialog = nil }.buttonStyle(.glass)
             }
             HStack(spacing: 7) {
@@ -1310,13 +1338,20 @@ struct LyricLibraryView: View {
                 candidateSearchField("歌手", text: $candidateArtist, original: entry.artist)
                 Button("联网搜索", systemImage: "magnifyingglass") { searchCandidates(entry) }
                     .buttonStyle(.glassProminent)
-                    .disabled(!onlineCandidateSearch || libraryBusy || candidateTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSearch)
                 Button("自动匹配", systemImage: Self.rematchSymbol) { lookUp(entry, rematch: true) }
                     .buttonStyle(.glass).help("重新自动匹配")
                     .disabled(!canRematch(entry, fromDialog: true))
             }
             .controlSize(.small).lineLimit(1)
             .onSubmit { searchCandidates(entry) }
+            if entry.missingSelectionReport && searchedDecisions == nil {
+                InlineNoticeBanner(kind: .info, message: onlineCandidateSearch
+                    ? "这份歌词未保存完整的历史评分。联网搜索可查看当前评分，不会更换歌词。"
+                    : "这份歌词未保存完整的历史评分。已保存的歌词仍可使用。")
+            } else if searchedDecisions?.isEmpty == false {
+                Text("本次搜索结果 · 未更改已采用的歌词").font(.caption).foregroundStyle(.secondary)
+            }
             if candidateLockFailed {
                 InlineNoticeBanner(kind: .error, message: "无法锁定这份歌词，请重试或选择其他候选。")
             }
@@ -1332,7 +1367,7 @@ struct LyricLibraryView: View {
                     Text("可按上方的歌名和歌手联网搜索。")
                 } actions: {
                     Button("搜索这首歌") { searchCandidates(entry) }
-                        .buttonStyle(.glass).disabled(!onlineCandidateSearch || libraryBusy)
+                        .buttonStyle(.glass).disabled(!canSearch)
                 }
             }
             ScrollView {
@@ -1397,7 +1432,13 @@ struct LyricLibraryView: View {
                     Label("已采用", systemImage: "checkmark").font(.caption).foregroundStyle(tint)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityLabel(isExpanded ? "收起当前歌词预览" : "展开当前歌词预览")
-            if isExpanded { candidatePreview(entry.lines, entry: entry) }
+            if isExpanded {
+                if entry.edited != true, entry.source != .local,
+                   let warning = LyricCandidate.creditConflict(in: entry.lines, for: entry.track) {
+                    Text(warning).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                candidatePreview(entry.lines, entry: entry)
+            }
         }.padding(9).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -1410,25 +1451,34 @@ struct LyricLibraryView: View {
 
     private func candidateRow(_ decision: LyricLibraryEntry.Decision, marked: Bool, entry: LyricLibraryEntry) -> some View {
         let cached = candidateSongID == entry.id ? candidates.first(where: { $0.id == decision.id }) : nil
-        let match = cached ?? (currentID == entry.id ? music.rankedLyrics.first(where: { $0.id == decision.id }) : nil)
+        let results = cached != nil ? candidates : (currentID == entry.id ? music.rankedLyrics : [])
+        let match = cached ?? results.first(where: { $0.id == decision.id })
         let adopted = decision.id == entry.selectionID
-        let lines = match?.candidate.lines ?? (adopted ? entry.lines : [])
+        let lines = adopted && searchedDecisions == nil ? entry.lines : (match?.candidate.lines ?? (adopted ? entry.lines : []))
         let opened = expandedCandidate == decision.id
         let score = marked ? nil : decision.points
-        let reasons = (marked && !decision.reasons.contains("已标记为匹配错误")
-            ? ["已标记为匹配错误"] + decision.reasons : decision.reasons).joined(separator: " · ")
+        let savedConflict = decision.reasons.first { $0.hasPrefix(LyricMatchScore.conflictPrefix) }
+        let conflict = savedConflict ?? (adopted && searchedDecisions == nil && entry.edited != true && entry.source != .local
+            ? LyricCandidate.creditConflict(in: lines, for: entry.track) : nil)
+        var notes = decision.reasons
+        if savedConflict == nil, let conflict { notes.append(conflict) }
+        if marked && !notes.contains("已标记为匹配错误") { notes.insert("已标记为匹配错误", at: 0) }
+        let reasons = notes.joined(separator: " · ")
         let metadata = [decision.artist, decision.album, decision.duration.flatMap { lengthDifference($0, entry.duration) }]
             .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button { expandedCandidate = opened ? nil : decision.id } label: {
                     HStack(spacing: 9) {
-                        candidateScore(score, reasons: reasons)
+                        if adopted && !marked && score == nil {
+                            Text("未记录").font(.caption2).foregroundStyle(.secondary).frame(width: 42, height: 38)
+                        } else {
+                            candidateScore(score, reasons: reasons)
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 4) {
                                 LibraryBadge(kind: .source(decision.source))
-                                if decision.hasWordTiming == true || lines.contains(where: { !$0.words.isEmpty }) || (decision.hasWordTiming == nil &&
-                                    decision.reasons.contains(where: { $0.contains("真实逐字") })) {
+                                if decision.showsWordTiming(lines: lines, track: entry.track) {
                                     LibraryBadge(kind: .wordTiming, compact: true)
                                 }
                                 if decision.hasTranslation == true || lines.contains(where: { $0.translation?.isEmpty == false }) || (decision.hasTranslation == nil &&
@@ -1436,7 +1486,7 @@ struct LyricLibraryView: View {
                                     LibraryBadge(kind: .translation(nil), compact: true)
                                 }
                             }
-                            let summary = marked || decision.points == nil ? reasons : metadata
+                            let summary = marked || decision.points == nil ? reasons : (conflict ?? metadata)
                             if !summary.isEmpty {
                                 Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(summary)
                             }
@@ -1448,13 +1498,14 @@ struct LyricLibraryView: View {
                 }
                 .buttonStyle(LibraryHoverStyle(radius: 8))
                 .accessibilityLabel(opened ? "收起歌词预览" : "展开歌词预览")
-                .accessibilityValue(decision.source.title + (score.map { " · 得分 \(LyricMatchScore.displayPoints($0))" } ?? " · 排除"))
+                .accessibilityValue(decision.source.title + (score.map { " · 得分 \(LyricMatchScore.displayPoints($0))" }
+                    ?? (adopted && !marked ? " · 评分未记录" : " · 排除")))
                 if adopted {
                     Label("已采用", systemImage: "checkmark").font(.caption.weight(.medium)).foregroundStyle(tint)
                 }
                 if (!adopted || !entry.locked), !marked, let match, match.canLock(for: entry.track), music.previewSpectrum == nil {
                     Button("选用") {
-                        music.lockLyricCandidate(match, for: entry.track) { succeeded in
+                        music.lockLyricCandidate(match, for: entry.track, results: results) { succeeded in
                             if succeeded { presentFeedback(.success("已锁定这份歌词。")) }
                             if case .candidates(let open) = dialog, open.id == entry.id {
                                 if succeeded { dialog = nil }
@@ -1510,23 +1561,50 @@ struct LyricLibraryView: View {
                     .buttonStyle(.glass).controlSize(.small).disabled(!onlineCandidateSearch || libraryBusy)
             }
         } else {
-            let first = Lyric.firstVocal(in: lines, for: entry.track)?.index ?? lines.startIndex
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(lines[first...].prefix(4).enumerated()), id: \.offset) { _, line in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(previewTimestamp(line.time)).font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary).frame(width: 35, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(line.text).font(.callout.weight(.medium))
-                            if let translation = line.translation, !translation.isEmpty {
-                                Text(translation).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }.fixedSize(horizontal: false, vertical: true)
+            let maximumHeight = min(176, max(92, libraryHeight * 0.23))
+            ViewThatFits(in: .vertical) {
+                if lines.count <= 4 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        candidatePreviewRows(lines)
+                    }
+                    .padding(9)
+                }
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        candidatePreviewRows(lines)
+                    }
+                    .padding(9)
+                    .background(alignment: .topLeading) {
+                        CandidatePreviewScrollBoundary()
+                            .frame(width: 0, height: 0)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
+                .frame(height: maximumHeight)
+                .scrollIndicators(.never, axes: .vertical)
+                .scrollBounceBehavior(.basedOnSize)
+                .accessibilityLabel("完整歌词预览")
+            }
+            .frame(maxWidth: .infinity, maxHeight: maximumHeight, alignment: .topLeading)
+            .background(.primary.opacity(0.065), in: .rect(cornerRadius: 7))
+        }
+    }
+
+    private func candidatePreviewRows(_ lines: [Lyric]) -> some View {
+        ForEach(lines.indices, id: \.self) { index in
+            let line = lines[index]
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(previewTimestamp(line.time)).font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary).frame(width: 35, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(line.text).font(.callout.weight(.medium))
+                    if let translation = line.translation, !translation.isEmpty {
+                        Text(translation).font(.caption).foregroundStyle(.secondary)
+                    }
+                }.fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(9).background(.primary.opacity(0.065), in: .rect(cornerRadius: 7))
         }
     }
 
@@ -1571,7 +1649,7 @@ struct LyricLibraryView: View {
             }
             let result = await music.searchLibraryLyrics(for: entry, rematch: rematch, keywords: keywords)
             guard !Task.isCancelled, selection?.id == entry.id else { return }
-            if keywords != nil {
+            if keywords != nil || (!result.applied && !result.candidates.isEmpty) {
                 searchedDecisions = result.candidates.map(LyricLibraryEntry.Decision.init)
             }
             if keywords != nil || !result.candidates.isEmpty {
@@ -1584,6 +1662,9 @@ struct LyricLibraryView: View {
             } else if rematch {
                 if result.applied {
                     showSuccess("已更新匹配结果。")
+                } else if !result.candidates.contains(where: \.allowsAutomaticUse),
+                          result.candidates.contains(where: { $0.score?.creditConflict != nil }) {
+                    status = .warning("已跳过歌手和专辑均不符的歌词。")
                 } else if result.candidates.contains(where: { $0.score != nil }) {
                     status = .info("已保留当前选用的歌词。")
                 } else {

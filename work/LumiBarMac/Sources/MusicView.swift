@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct MusicView: View {
@@ -43,10 +44,13 @@ struct MusicView: View {
     }
 
     static func entryBands(from levels: [Double], response: Double) -> [Int] {
-        let count = 5
-        return (0..<count).map { index in
-            let sample = levels.isEmpty ? 0 : levels[index * levels.count / count]
-            return Int((pow(min(1, max(0, sample)), 1 / response) * 11).rounded())
+        let count = SpectrumLevels.capsuleCount
+        let grouped = SpectrumLevels.groupedPeaks(levels, count: count)
+        guard !grouped.isEmpty else { return Array(repeating: 0, count: count) }
+        // Put the two bass bands at the center, with mids and treble on either side.
+        let bandOrder = [4, 2, 0, 1, 3, 5]
+        return bandOrder.map { band in
+            Int((pow(min(1, max(0, grouped[band])), 1 / response) * 22).rounded())
         }
     }
 
@@ -109,12 +113,12 @@ struct MusicView: View {
                 .background(.primary.opacity(backgroundOpacity), in: Circle())
         } else {
             Canvas { context, size in
-                let barWidth: CGFloat = 2
-                let step: CGFloat = 3.5
+                let barWidth: CGFloat = 1.6
+                let step: CGFloat = 2.75
                 let span = barWidth + CGFloat(max(0, bands.count - 1)) * step
                 let inset = (size.width - span) / 2
                 for (index, band) in bands.enumerated() {
-                    let height = 2 + CGFloat(band)
+                    let height = 2 + CGFloat(band) / 2
                     let rect = CGRect(x: inset + CGFloat(index) * step, y: (size.height - height) / 2,
                                       width: barWidth, height: height)
                     context.fill(Path(roundedRect: rect, cornerRadius: barWidth / 2),
@@ -163,13 +167,13 @@ struct MusicView: View {
         let content = VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
                 GeometryReader { geometry in
-                    let spectrumHeight = attached ? min(142, max(42, geometry.size.height * 0.30)) : 142
-                    let opacity = spectrumInk.opacity * (spectrumHeight / 142)
+                    let spectrumHeight = attached ? min(184, max(42, geometry.size.height * 0.40)) : 142
+                    let opacity = spectrumInk.opacity * min(1, spectrumHeight / 142)
                     let lyricTop: CGFloat = attached ? 4 : 30
                     let lyricHeight = max(44, min(lyricViewport, geometry.size.height - lyricTop))
                     let fadeExtension = attached && !showsTrackSummary ? min(12, appearance.lyricsSize * 0.65) : 0
                     ZStack(alignment: .topLeading) {
-                        spectrumBars(height: spectrumHeight, opacity: opacity, color: spectrumInk.color)
+                        spectrumBars(height: spectrumHeight, opacity: opacity, color: spectrumInk.color, emphasizesPeaks: attached)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                             .zIndex(attached ? 0 : 1)
                         lyricView(track, attached: attached, fadeExtension: fadeExtension)
@@ -430,13 +434,17 @@ struct MusicView: View {
     }
 
 
-    private func spectrumBars(height: CGFloat, opacity: Double, color: Color = .white) -> some View {
+    private func spectrumBars(height: CGFloat, opacity: Double, color: Color, emphasizesPeaks: Bool) -> some View {
         let enabled = model.spectrumEnabled && model.track?.playing == true && !reduceMotion
-        return TimelineView(.animation(minimumInterval: 1 / 25, paused: !enabled)) { _ in
-            let values = model.previewSpectrum ?? (enabled ? model.spectrum.levels : [])
-            SpectrumColumns(levels: values, color: color, opacity: opacity)
-                .frame(height: height)
-        }.accessibilityHidden(true).allowsHitTesting(false)
+        return ExpandedSpectrumColumns(
+            color: color, opacity: opacity, showsAudio: enabled, usesInertia: appearance.animation,
+            expandedResponse: emphasizesPeaks ? model.expandedSpectrumResponse : nil, trackKey: model.track?.key
+        ) {
+            model.previewSpectrum ?? (enabled ? model.spectrum.levels : [])
+        }
+        .frame(height: height)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 
     private func detailSpectrumInk(attached: Bool) -> SpectrumInk {
@@ -604,6 +612,7 @@ private struct LyricsPane: View {
     let acceptsManualText: Bool
     let attachedStyle: AttachedLyricsStyle?
     @ViewState private var focusedFrame: CGRect?
+    @ViewState private var followScroll = FollowScroll()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum RowID: Hashable {
@@ -620,6 +629,12 @@ private struct LyricsPane: View {
         let step: CGFloat
     }
 
+    private struct FollowLayout: Equatable {
+        let focus: ScrollFocus
+        let y: CGFloat
+    }
+
+    private nonisolated static let contentSpace = "lyrics-content"
     private var gap: CGFloat { min(18, max(9, appearance.lyricsSize * 0.5)) }
     private var step: CGFloat { appearance.lyricsSize * 1.3 + gap }
     private var focusTop: CGFloat {
@@ -634,6 +649,8 @@ private struct LyricsPane: View {
             let name = "lyrics-viewport"
             let height = max(1, geometry.size.height)
             let originalHeight = max(1, height - fadeExtension)
+            let attachedFocusTop = min(max(1, originalHeight - appearance.lyricsSize * 1.3) * 0.67,
+                                       scrollFocusTop) + fadeExtension
             ScrollViewReader { reader in
                 TimelineView(.animation(minimumInterval: attachedStyle == nil ? 0.12 : 0.06,
                                         paused: frozen || !track.playing)) { _ in
@@ -646,11 +663,14 @@ private struct LyricsPane: View {
                     let countdown = showsCountdown ? LyricCountdown.current(in: lines, track: track, position: position,
                                                                             offset: shift, acceptsManualText: acceptsManualText) : nil
                     let anchor = countdown?.nextIndex ?? active
+                    let released = countdown == nil && attachedStyle != nil && motion
+                        ? releasedRow(before: active, at: position, usesVocalTiming: usesVocalTiming) : nil
                     let line = (anchor ?? lines.indices.first).map { lines[$0] }
                     let focus = ScrollFocus(index: anchor, isCountdown: countdown != nil, cueTime: line?.time, text: line?.text,
                                             translation: line?.translation, viewport: geometry.size, step: step)
+                    let attachedFocusIndex = attachedStyle == nil ? nil : anchor ?? lines.indices.first
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: gap) {
+                        lyricStack {
                             ForEach(lines.indices, id: \.self) { index in
                                 if let countdown, countdown.nextIndex == index {
                                     ExpandedCountdownDots(countdown: countdown, style: attachedStyle,
@@ -658,6 +678,13 @@ private struct LyricsPane: View {
                                         .frame(height: appearance.lyricsSize * 1.3)
                                         .frame(maxWidth: .infinity, alignment: .leading)
                                         .accessibilityAddTraits(.isSelected)
+                                        .onGeometryChange(for: FollowLayout?.self, of: { proxy in
+                                            attachedFocusIndex == index
+                                                ? FollowLayout(focus: focus, y: proxy.frame(in: .named(Self.contentSpace)).minY)
+                                                : nil
+                                        }) { layout in
+                                            if let layout { followScroll.request(layout, top: attachedFocusTop, motion: motion) }
+                                        }
                                         .id(RowID.countdown(index))
                                 }
                                 let line = lines[index]
@@ -665,26 +692,41 @@ private struct LyricsPane: View {
                                 let intensity = singing ? 1 : (anchor.map {
                                     abs($0 - index) <= 2 ? AttachedLyricsStyle.adjacentOpacity : 0.40
                                 } ?? 0.78)
-                                lyricRow(line, active: singing, width: geometry.size.width)
-                                    .opacity(attachedStyle != nil ? intensity : active.map {
-                                        $0 == index ? 1 : abs($0 - index) <= 2 ? 0.62 : 0.30
-                                    } ?? 0.78)
+                                let opacity = attachedStyle != nil ? intensity : active.map {
+                                    $0 == index ? 1 : abs($0 - index) <= 2 ? 0.62 : 0.30
+                                } ?? 0.78
+                                let releaseStart = released?.index == index ? released?.start : nil
+                                lyricRow(line, active: singing, releaseStart: releaseStart, width: geometry.size.width)
+                                    .animation(motion ? .easeInOut(duration: 0.52) : nil) { row in
+                                        row.opacity(opacity)
+                                    }
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .accessibilityAddTraits(singing ? .isSelected : [])
-                                    .animation(motion ? .easeInOut(duration: 0.52) : nil, value: active)
                                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .named(name)) }) { rect in
                                         if attachedStyle == nil, active == index { focusedFrame = rect }
+                                    }
+                                    .onGeometryChange(for: FollowLayout?.self, of: { proxy in
+                                        attachedFocusIndex == index && countdown == nil
+                                            ? FollowLayout(focus: focus, y: proxy.frame(in: .named(Self.contentSpace)).minY)
+                                            : nil
+                                    }) { layout in
+                                        if let layout { followScroll.request(layout, top: attachedFocusTop, motion: motion) }
                                     }
                                     .id(RowID.lyric(index))
                             }
                         }
                         .padding(.top, min(scrollFocusTop, originalHeight * 0.54) + fadeExtension)
                         .padding(.bottom, max(step * 1.5, originalHeight - focusTop))
+                        .coordinateSpace(name: Self.contentSpace)
+                        .background {
+                            if attachedStyle != nil { FollowMarker(scroll: followScroll) }
+                        }
                     }
                     .coordinateSpace(name: name)
                     .scrollIndicators(.never, axes: .vertical)
                     .onChange(of: focus, initial: true) { old, new in
+                        guard attachedStyle == nil else { return }
                         guard let index = new.index ?? lines.indices.first else { return }
                         if new.index == nil { focusedFrame = nil }
                         let lineHeight = max(appearance.lyricsSize * 1.3, focusedFrame?.height ?? 0)
@@ -705,6 +747,7 @@ private struct LyricsPane: View {
                     }
                 }
             }
+            .onDisappear { followScroll.reset() }
             .mask {
                 let top = focusedFrame?.minY ?? focusTop
                 let lineHeight = focusedFrame?.height ?? appearance.lyricsSize * 1.3
@@ -723,12 +766,132 @@ private struct LyricsPane: View {
         }
     }
 
+    // Move the actual clip bounds. SwiftUI's animated scrollTo can briefly
+    // restore a stale position even after the rows have completed layout.
+    @MainActor private final class FollowScroll: NSObject {
+        private var layout: FollowLayout?
+        private weak var content: NSView?
+        private var pending: Task<Void, Never>?
+        private var link: CADisplayLink?
+        private var advanceStep: ((CADisplayLink) -> Void)?
+
+        func connect(_ view: NSView) {
+            content = view
+        }
+
+        func request(_ next: FollowLayout, top: CGFloat, motion: Bool) {
+            let old = layout
+            guard old != next else { return }
+            layout = next
+            pending?.cancel()
+            pending = Task { @MainActor [weak self] in
+                guard !Task.isCancelled, let self else { return }
+                self.pending = nil
+                guard let content = self.content, let scroll = content.enclosingScrollView else { return }
+                let previous = old?.focus
+                let focus = next.focus
+                let animate = motion && previous?.viewport == focus.viewport && previous?.step == focus.step
+                    && (previous?.index != focus.index || previous?.isCountdown != focus.isCountdown)
+                    && previous?.index.map { abs($0 - (focus.index ?? 0)) <= 2 } == true
+                self.move(scroll, content: content, offset: next.y - top, animate: animate)
+            }
+        }
+
+        private func move(_ scroll: NSScrollView, content: NSView, offset: CGFloat, animate: Bool) {
+            stop()
+            scroll.layoutSubtreeIfNeeded()
+            let clip = scroll.contentView
+            let from = clip.bounds.origin
+            let bounds = clip.convert(content.bounds, from: content)
+            let rawY = clip.isFlipped ? bounds.minY + offset : bounds.maxY - offset - clip.bounds.height
+            let target = clip.constrainBoundsRect(NSRect(origin: NSPoint(x: from.x, y: rawY),
+                                                         size: clip.bounds.size)).origin
+            guard abs(target.y - from.y) > 0.5 else { return }
+            guard animate, let screen = scroll.window?.screen else {
+                clip.scroll(to: target)
+                scroll.reflectScrolledClipView(clip)
+                return
+            }
+            let start = CACurrentMediaTime()
+            var lastY = from.y
+            advanceStep = { [weak self, weak scroll] link in
+                guard let self, let scroll, scroll.window?.isVisible == true,
+                      abs(scroll.contentView.bounds.minY - lastY) < 2 else {
+                    self?.stop()
+                    return
+                }
+                let time = min(1, max(0, (link.targetTimestamp - start) / 0.68))
+                let fraction = time * time * (3 - 2 * time)
+                let clip = scroll.contentView
+                clip.scroll(to: NSPoint(x: from.x, y: from.y + (target.y - from.y) * fraction))
+                scroll.reflectScrolledClipView(clip)
+                lastY = clip.bounds.minY
+                if time == 1 { self.stop() }
+            }
+            let link = screen.displayLink(target: self, selector: #selector(advance(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            self.link = link
+            link.add(to: .main, forMode: .common)
+        }
+
+        func reset() {
+            pending?.cancel()
+            pending = nil
+            layout = nil
+            stop()
+        }
+
+        private func stop() {
+            link?.invalidate()
+            link = nil
+            advanceStep = nil
+        }
+
+        @objc private func advance(_ link: CADisplayLink) {
+            if self.link === link { advanceStep?(link) }
+        }
+    }
+
+    private struct FollowMarker: NSViewRepresentable {
+        let scroll: FollowScroll
+
+        func makeNSView(context: Context) -> Marker { Marker() }
+
+        func updateNSView(_ view: Marker, context: Context) {
+            scroll.connect(view)
+        }
+
+        final class Marker: NSView {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+    }
+
     @ViewBuilder
-    private func lyricRow(_ line: Lyric, active: Bool, width: CGFloat) -> some View {
+    private func lyricStack<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
+        if attachedStyle == nil {
+            LazyVStack(alignment: .leading, spacing: gap, content: rows)
+        } else {
+            // Fix the row positions before follow-play scrolls so removing an
+            // offscreen row cannot revise the estimated scroll offset mid-move.
+            VStack(alignment: .leading, spacing: gap, content: rows)
+        }
+    }
+
+    private func releasedRow(before active: Int?, at position: Double, usesVocalTiming: Bool)
+        -> (index: Int, start: Double)? {
+        guard let active, active > 0 else { return nil }
+        let start = usesVocalTiming ? lines[active].vocalStartTime : lines[active].time
+        guard position - start < AttachedLyricRow.releaseDuration,
+              let previous = lines[..<active].lastIndex(where: { !usesVocalTiming || $0.isVocalLine }) else { return nil }
+        return (previous, start)
+    }
+
+    @ViewBuilder
+    private func lyricRow(_ line: Lyric, active: Bool, releaseStart: Double?, width: CGFloat) -> some View {
         if let attachedStyle {
             AttachedLyricRow(line: line, track: track, offset: offset, calibration: calibration,
                              width: max(1, width), style: attachedStyle,
-                             active: active, frozen: frozen)
+                             active: active, releaseStart: releaseStart, frozen: frozen)
         } else {
             appearance.styledText(LyricDisplayText(line.text).string, size: appearance.lyricsSize, weight: .semibold)
         }

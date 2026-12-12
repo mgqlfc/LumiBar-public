@@ -4,7 +4,7 @@ import QuartzCore
 @MainActor
 final class HDRLyricView: NSView {
     private static let linearRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
-    private static let headroom: Float = 1.4
+    static let standardHeadroom: Float = 1.4
     private let inkLayer = CALayer()
     private var drawingOnScreen: (() -> Void)?
 
@@ -20,14 +20,21 @@ final class HDRLyricView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    static func highlightColor(_ color: NSColor) -> CGColor? {
+    static func highlightColor(_ color: NSColor, compensatesDimTint: Bool = false) -> CGColor? {
         guard let linear = color.cgColor.converted(to: Self.linearRGB, intent: .relativeColorimetric, options: nil),
               let components = linear.components, components.count == 4 else {
             return nil
         }
         let maximum = components.prefix(3).max() ?? 0
         guard maximum > 0 else { return nil }
-        let gain = CGFloat(Self.headroom) / maximum
+        var headroom = CGFloat(standardHeadroom)
+        if compensatesDimTint {
+            // At the same channel peak, blue and purple can be much dimmer than yellow.
+            let relativeLuminance = (0.2126 * components[0] + 0.7152 * components[1] + 0.0722 * components[2]) / maximum
+            let compensation = min(1, max(0, (0.68 - relativeLuminance) / 0.46))
+            headroom += 0.18 * compensation
+        }
+        let gain = headroom / maximum
         return CGColor(colorSpace: Self.linearRGB, components: [
             components[0] * gain, components[1] * gain, components[2] * gain, 1
         ])
@@ -59,7 +66,7 @@ final class HDRLyricView: NSView {
         drawingOnScreen?()
     }
 
-    func render(size: CGSize, drawing: (CGContext) -> Void) {
+    func render(size: CGSize, contentHeadroom: Float = HDRLyricView.standardHeadroom, drawing: (CGContext) -> Void) {
         guard let window, let screen = window.screen, screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1,
               size.width > 0, size.height > 0 else { clearPixels(); return }
         let scale = window.backingScaleFactor
@@ -77,7 +84,7 @@ final class HDRLyricView: NSView {
         context.scaleBy(x: scale, y: scale)
         drawing(context)
         guard let frame = context.makeImage(),
-              let image = CGImageCreateCopyWithContentHeadroom(Self.headroom, frame) else {
+              let image = CGImageCreateCopyWithContentHeadroom(contentHeadroom, frame) else {
             clearPixels()
             return
         }

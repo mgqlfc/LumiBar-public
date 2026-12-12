@@ -107,18 +107,25 @@ struct LyricRecording: Sendable {
     }
 
     private static func version(in text: String) -> Set<String> {
-        let words = text.lowercased()
+        let words = text.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+            .lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         var versions = Set<String>()
-        if words.contains("现场") || words.contains("演唱会") || words.trimmingCharacters(in: .whitespaces) == "live" ||
-            words.contains(/\b(?:live (?:at|from|in)|live album|in concert)\b|\(live\)/) {
+        if words.contains("现场") || words.contains("演唱会") || words == "live" ||
+            words.contains(/\b(?:live (?:at|from|in)|live album|in concert)\b|(?:[(\[]|[-–—]\s*)\s*live\b/) {
             versions.insert("live")
         }
         if words.contains("伴奏") || words.contains(/\b(?:instrumental|karaoke)\b/) {
             versions.insert("instrumental")
         }
-        if words.contains(/\b(?:radio edit|extended mix|sped up|slowed)\b/) {
-            versions.insert("alternate")
-        }
+        // Mutually incompatible edits may have the same duration. These are
+        // eligibility checks only, before ranking and translation alignment.
+        if words.contains(/\bradio[ -](?:edit|mix|version)\b/) { versions.insert("radio") }
+        if words.contains(/\bextended[ -](?:mix|edit|version)\b/) || words.contains("加长版") { versions.insert("extended") }
+        if words.contains(/\bsped[ -]up\b/) || words.contains("加速版") { versions.insert("spedUp") }
+        if words.contains(/\bslowed\b/) || words.contains("慢速版") || words.contains("降速版") { versions.insert("slowed") }
+        if words.contains(/\bremix(?:es)?\b/) || words.contains("混音版") { versions.insert("remix") }
+        if words.contains(/\b(?:acoustic|unplugged)\b/) || words.contains("不插电") { versions.insert("acoustic") }
+        if words.contains(/\bdemos?\b/) || words.contains("小样版") { versions.insert("demo") }
         return versions
     }
 }
@@ -131,6 +138,9 @@ struct LyricMatchScore: Sendable {
     private(set) var reasons: [String]
     var hasWordTiming = false
     var canPreview = true
+    static let conflictPrefix = "自动匹配跳过："
+    var creditConflict: String?
+    var allowsAutomaticUse: Bool { creditConflict == nil }
 
     mutating func add(_ points: Int, _ reason: String) {
         self.points += points
@@ -151,6 +161,43 @@ struct LyricCandidate: Sendable, Identifiable {
 
     var id: String { "\(source.rawValue):\(recording.id)" }
 
+    // Treat only explicit, unambiguous opening credits as evidence. Songwriters,
+    // original artists, missing fields and localized credits aren't disqualifiers.
+    static func creditConflict(in lines: [Lyric], for track: Track, verifiedArtist: String? = nil) -> String? {
+        var artists = Set<String>(), albums = Set<String>()
+        for line in lines.prefix(10) where line.time <= 45 {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let colon = text.firstIndex(where: { $0 == ":" || $0 == "：" }) else { continue }
+            let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]"))
+            let label = text[..<colon].trimmingCharacters(in: trim).lowercased()
+            let value = text[text.index(after: colon)...].trimmingCharacters(in: trim)
+            guard !value.isEmpty, value.count <= 128 else { continue }
+            switch label {
+            case "artist", "ar", "歌手", "演唱", "演唱者", "艺人", "藝人": artists.insert(value)
+            case "album", "al", "专辑", "專輯", "所属专辑": albums.insert(value)
+            default: continue
+            }
+        }
+        guard artists.count == 1, albums.count == 1, let artist = artists.first, let album = albums.first else { return nil }
+
+        func differs(_ lhs: String, _ rhs: String) -> Bool {
+            let a = LyricRecording.identity(lhs), b = LyricRecording.identity(rhs)
+            let unknown = ["unknown", "unknownartist", "unknownalbum", "variousartists", "未知", "未知歌手", "未知专辑", "群星"]
+            guard a.count >= 2, b.count >= 2, !unknown.contains(a), !unknown.contains(b),
+                  !a.contains(b), !b.contains(a) else { return false }
+            let cjk = /[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]/
+            return (a.contains(cjk) && b.contains(cjk)) ||
+                (a.contains(/\p{Latin}/) && b.contains(/\p{Latin}/) && !a.contains(cjk) && !b.contains(cjk))
+        }
+        guard differs(album, track.album), differs(artist, track.artist),
+              verifiedArtist.map({ differs(artist, $0) }) ?? true else { return nil }
+        let separators = CharacterSet(charactersIn: "/／、,，;；&")
+        let performers = artist.components(separatedBy: separators)
+        let expected = track.artist.components(separatedBy: separators)
+        guard performers.allSatisfy({ name in expected.allSatisfy { differs(name, $0) } }) else { return nil }
+        return LyricMatchScore.conflictPrefix + "歌词署名为「\(artist)」，专辑为「\(album)」，两项均与本曲不符"
+    }
+
     func score(for track: Track, verifiedArtist: String? = nil) -> LyricMatchScore? {
         var base = recording.match(to: track)
         if let verifiedArtist {
@@ -163,6 +210,34 @@ struct LyricCandidate: Sendable, Identifiable {
         guard var result = base,
               let vocalLines = timedLines(for: track) else { return nil }
 
+        if let conflict = Self.creditConflict(in: lines, for: track, verifiedArtist: verifiedArtist) {
+            result.creditConflict = conflict
+            result.canPreview = false
+            result.add(0, conflict)
+        }
+        let coverage = Self.wordTimingCoverage(in: vocalLines, for: track)
+        if coverage.qualified {
+            let measured = coverage.count
+            result.hasWordTiming = true
+            result.add(40 + measured * 8 / vocalLines.count, "真实逐字时间轴 \(measured)/\(vocalLines.count) 行")
+        } else {
+            result.add(0, "逐行时间轴")
+            if coverage.count > 0 {
+                result.add(0, "有效逐字覆盖 \(coverage.count)/\(vocalLines.count) 行，未达到逐字标准")
+            }
+        }
+        let translated = vocalLines.filter { $0.translation?.isEmpty == false }.count
+        if translated > 0 { result.add(max(1, translated * 4 / vocalLines.count), "有译文") }
+        return result
+    }
+
+    static func hasWordTiming(in lines: [Lyric], for track: Track) -> Bool {
+        guard lines.contains(where: { $0.words.count >= 2 }),
+              let vocalLines = timedLines(in: lines, for: track) else { return false }
+        return wordTimingCoverage(in: vocalLines, for: track).qualified
+    }
+
+    private static func wordTimingCoverage(in vocalLines: [Lyric], for track: Track) -> (count: Int, qualified: Bool) {
         let measured = vocalLines.filter { line in
             let timed = line.words.filter { word in
                 word.duration.isFinite && word.duration > 0 && word.time.isFinite
@@ -172,18 +247,14 @@ struct LyricCandidate: Sendable, Identifiable {
             }
             return Set(timed.map(\.time)).count >= 2
         }.count
-        if measured >= min(2, vocalLines.count), measured * 5 >= vocalLines.count * 3 {
-            result.hasWordTiming = true
-            result.add(40 + measured * 8 / vocalLines.count, "真实逐字时间轴 \(measured)/\(vocalLines.count) 行")
-        } else {
-            result.add(0, "逐行时间轴")
-        }
-        let translated = vocalLines.filter { $0.translation?.isEmpty == false }.count
-        if translated > 0 { result.add(max(1, translated * 4 / vocalLines.count), "有译文") }
-        return result
+        return (measured, measured >= min(2, vocalLines.count) && measured * 5 >= vocalLines.count * 3)
     }
 
     fileprivate func timedLines(for track: Track) -> [Lyric]? {
+        Self.timedLines(in: lines, for: track)
+    }
+
+    private static func timedLines(in lines: [Lyric], for track: Track) -> [Lyric]? {
         guard let first = Lyric.firstVocal(in: lines, for: track) else { return nil }
         let vocalLines = lines[first.index...].filter {
             $0.time.isFinite && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -203,6 +274,7 @@ struct RankedLyric: Sendable, Identifiable {
     fileprivate(set) var manualSearchTrackKey: String? = nil
     fileprivate var verifiedSearchCredit: (key: String, artist: String)?
     var id: String { candidate.id }
+    var allowsAutomaticUse: Bool { !rejected && score?.allowsAutomaticUse == true }
 
     init(candidate: LyricCandidate, score: LyricMatchScore?, translationSource: MusicModel.LyricSource? = nil,
          rejected: Bool = false) {
@@ -240,13 +312,13 @@ struct RankedLyric: Sendable, Identifiable {
             let rejected = rejectedIDs.contains(candidate.id)
             return Self(candidate: candidate, score: rejected ? nil : candidate.score(for: track, verifiedArtist: verifiedArtist), rejected: rejected)
         }.sorted(by: precedes)
-        let donors = scored.filter { $0.score != nil && $0.candidate.lines.contains { $0.translation?.isEmpty == false } }
+        let donors = scored.filter { $0.allowsAutomaticUse && $0.candidate.lines.contains { $0.translation?.isEmpty == false } }
         guard !donors.isEmpty else { return scored }
         return scored.map { $0.withTranslation(from: donors, for: track) }.sorted(by: precedes)
     }
 
     private func withTranslation(from donors: [Self], for track: Track) -> Self {
-        guard var score, score.hasWordTiming, let start = Lyric.firstVocal(in: candidate.lines, for: track)?.index else { return self }
+        guard var score, score.allowsAutomaticUse, score.hasWordTiming, let start = Lyric.firstVocal(in: candidate.lines, for: track)?.index else { return self }
         let body = candidate.lines[start...]
         let missing = body.filter { $0.translation?.isEmpty != false }.count
         guard missing > 0 else { return self }
@@ -371,8 +443,12 @@ enum LyricLookup {
         func accept(_ candidate: LyricCandidate) async {
             guard !candidate.lines.isEmpty, !Task.isCancelled else { return }
             let score = candidate.score(for: track, verifiedArtist: verifiedArtist)
-            if let previous = received[candidate.id],
-               (previous.score(for: track, verifiedArtist: verifiedArtist)?.points ?? Int.min) >= (score?.points ?? Int.min) { return }
+            if let previous = received[candidate.id] {
+                func priority(_ score: LyricMatchScore?) -> (Int, Int) {
+                    (score?.allowsAutomaticUse == true ? 1 : 0, score?.points ?? Int.min)
+                }
+                guard priority(score) > priority(previous.score(for: track, verifiedArtist: verifiedArtist)) else { return }
+            }
             received[candidate.id] = candidate
             if !announcedFirstMatch, !rejectedIDs.contains(candidate.id), let score, score.canPreview {
                 announcedFirstMatch = true
@@ -458,7 +534,10 @@ enum LyricLookup {
                 var otherCandidates: [LyricCandidate] = []
                 for await candidates in variants {
                     guard !Task.isCancelled else { return }
-                    if candidates.contains(where: { $0.score(for: track)?.hasWordTiming == true }) {
+                    if candidates.contains(where: {
+                        guard let score = $0.score(for: track) else { return false }
+                        return score.allowsAutomaticUse && score.hasWordTiming
+                    }) {
                         variants.cancelAll()
                         for candidate in candidates { await report(candidate) }
                         return

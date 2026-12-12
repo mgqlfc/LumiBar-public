@@ -1,0 +1,6 @@
+Lunar surface texture credit: NASA's Scientific Visualization Studio, CGI Moon Kit.
+https://svs.gsfc.nasa.gov/4720/
+
+Derived from the LRO/LROC 2019 color map lroc_color_poles_1k.jpg.
+LumiBar projects the near side orthographically from latitude and longitude 0°,
+reduces the resolution to 144 × 144 pixels, and adjusts the tones for a small icon.

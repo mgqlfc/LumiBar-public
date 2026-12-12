@@ -30,6 +30,10 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
     @ObservationIgnored private var weatherProxyKey: String?
     @ObservationIgnored private var extendedFetchedAt: Date?
     @ObservationIgnored private var fetchGeneration: UInt64 = 0
+    // Both endpoints return the base forecast. Their tasks may finish out of order.
+    @ObservationIgnored private var requestSequence: UInt64 = 0
+    @ObservationIgnored private var lastSuccess: UInt64 = 0
+    @ObservationIgnored private var lastRefreshFailure: UInt64 = 0
     @ObservationIgnored private var locationTask: Task<Void, Never>?
     private var locationState = LocationState.idle
 
@@ -223,6 +227,37 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
         if let data = try? JSONEncoder().encode(cached) { defaults.set(data, forKey: "weather.cached") }
     }
 
+    private func acceptForecast(_ result: Weather, request: UInt64, key: ExtendedCacheKey, extended: Bool) {
+        let current = weatherProxyKey == key.proxyKey ? weather : nil
+        let sameSource = current?.source == result.source
+        let latest = request > lastSuccess
+        guard latest || sameSource else { return }
+
+        var merged = result
+        if let current, sameSource {
+            merged = current.mergingExtended(from: result, preferIncomingOnTie: latest)
+        }
+        if extended {
+            let fetchedAt = Date.now
+            cacheExtendedForecast(merged, for: key, at: fetchedAt)
+            extendedFetchedAt = fetchedAt
+            extendedAttempted = true
+        } else {
+            if let cached = cachedExtendedForecast(for: key), cached.weather.source == merged.source {
+                merged = merged.mergingExtended(from: cached.weather, preferIncomingOnTie: false)
+                // Keep alert revisions on a return visit without extending the modules' TTL.
+                extendedCache[key] = (cached.fetchedAt, merged)
+            }
+            if !sameSource {
+                extendedFetchedAt = nil
+                extendedAttempted = false
+            }
+        }
+        lastSuccess = max(lastSuccess, request)
+        if request > lastRefreshFailure { error = nil }
+        persistWeather(merged, proxyKey: key.proxyKey)
+    }
+
     func refresh() {
         guard !isPreview, let city else { return }
         let generation = fetchGeneration
@@ -230,6 +265,8 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
         let proxyKey = effectiveProxyKey
         let cacheKey = ExtendedCacheKey(cityID: targetCityID, proxyKey: proxyKey)
         refreshTask?.cancel()
+        requestSequence &+= 1
+        let request = requestSequence
         loading = true
         error = nil
         onChange?()
@@ -239,20 +276,13 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
                 try Task.checkCancellation()
                 guard self.fetchGeneration == generation, self.city?.id == targetCityID,
                       self.effectiveProxyKey == proxyKey else { return }
-                let canMergeCurrent = self.weatherProxyKey == proxyKey && self.weather?.source == result.source
-                var merged = canMergeCurrent ? (self.weather?.mergingExtended(from: result) ?? result) : result
-                if let cached = cachedExtendedForecast(for: cacheKey),
-                   cached.weather.source == merged.source {
-                    merged = merged.mergingExtended(from: cached.weather)
-                }
-                if !canMergeCurrent {
-                    extendedFetchedAt = nil
-                    extendedAttempted = false
-                }
-                persistWeather(merged, proxyKey: proxyKey)
+                acceptForecast(result, request: request, key: cacheKey, extended: false)
             } catch {
                 guard !Task.isCancelled, self.fetchGeneration == generation, self.city?.id == targetCityID else { return }
-                self.error = "天气更新失败，请检查网络后重试。"
+                if request > lastSuccess {
+                    lastRefreshFailure = request
+                    self.error = "天气更新失败，请检查网络后重试。"
+                }
             }
             if self.fetchGeneration == generation, self.city?.id == targetCityID {
                 loading = false
@@ -283,9 +313,9 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
             if sameProxy && isFresh && (weather?.hasExtendedData == true || (extendedAttempted && extendedError == nil)) {
                 return
             }
-            if let cached = cachedExtendedForecast(for: cacheKey) {
-                let canMergeCurrent = sameProxy && weather?.source == cached.weather.source
-                let merged = canMergeCurrent ? (weather?.mergingExtended(from: cached.weather) ?? cached.weather) : cached.weather
+            if let cached = cachedExtendedForecast(for: cacheKey),
+               weather == nil || (sameProxy && weather?.source == cached.weather.source) {
+                let merged = weather?.mergingExtended(from: cached.weather, preferIncomingOnTie: false) ?? cached.weather
                 extendedFetchedAt = cached.fetchedAt
                 extendedAttempted = true
                 extendedError = nil
@@ -294,6 +324,8 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
             }
         }
         extendedTask?.cancel()
+        requestSequence &+= 1
+        let request = requestSequence
         loadingExtended = true
         extendedError = nil
         extendedTask = Task {
@@ -302,13 +334,7 @@ final class WeatherModel: NSObject, CLLocationManagerDelegate {
                 try Task.checkCancellation()
                 guard self.fetchGeneration == generation, self.city?.id == targetCityID,
                       self.effectiveProxyKey == proxyKey else { return }
-                let fetchedAt = Date.now
-                cacheExtendedForecast(result, for: cacheKey, at: fetchedAt)
-                let canMergeCurrent = self.weatherProxyKey == proxyKey && self.weather?.source == result.source
-                let merged = canMergeCurrent ? (weather?.mergingExtended(from: result) ?? result) : result
-                extendedFetchedAt = fetchedAt
-                extendedAttempted = true
-                persistWeather(merged, proxyKey: proxyKey)
+                acceptForecast(result, request: request, key: cacheKey, extended: true)
                 onChange?()
             } catch {
                 guard !Task.isCancelled, self.fetchGeneration == generation, self.city?.id == targetCityID else { return }
@@ -606,7 +632,7 @@ final class MusicModel {
     private let lyricFileStore = LyricFileStore()
     nonisolated private static let lyricLockByteLimit = 4_194_304
     static let playbackCalibrationRange = -3.0...3.0
-    static let capsuleSpectrumResponseRange = 0.5...2.0
+    static let spectrumResponseRange = 0.5...2.0
     private let defaults: UserDefaults
     private var polling: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
@@ -629,7 +655,16 @@ final class MusicModel {
     private var lastSpectrumPID: pid_t?
     var track: Track?
     @ObservationIgnored private var ignoredWebTrack: Track?
-    private var observedTrack: Track? { track ?? ignoredWebTrack }
+    private struct CompetingPlayback {
+        let id = UUID()
+        var alternate: Track?
+        var lastConfirmation: ContinuousClock.Instant = .now
+    }
+    @ObservationIgnored private var competingPlayback: CompetingPlayback?
+    private var observedTrack: Track? {
+        if let interruption = competingPlayback { return interruption.alternate }
+        return track ?? ignoredWebTrack
+    }
     var ignoresCurrentWebPlayback: Bool { ignoredWebTrack != nil }
     var artwork: NSImage?
     var colors = neutralCoverColors
@@ -742,6 +777,15 @@ final class MusicModel {
     var capsuleGlow: Bool {
         didSet { defaults.set(capsuleGlow, forKey: "music.capsuleGlow"); onDisplayChange?() }
     }
+    private var savedExpandedSpectrumResponse: Double
+    var expandedSpectrumResponse: Double {
+        get { savedExpandedSpectrumResponse }
+        set {
+            savedExpandedSpectrumResponse = Self.boundedSpectrumResponse(newValue)
+            defaults.set(savedExpandedSpectrumResponse, forKey: "music.expandedSpectrumResponse")
+        }
+    }
+
     private var savedCapsuleSpectrumResponse: Double
     var capsuleSpectrumResponse: Double {
         get { savedCapsuleSpectrumResponse }
@@ -761,9 +805,11 @@ final class MusicModel {
             if notchLyrics.enabled != oldValue.enabled { updatePlaybackObservation() }
             if notchLyrics.onlyAcceptsVerifiedWebMusic != oldValue.onlyAcceptsVerifiedWebMusic,
                let observedTrack, observedTrack.browserLyricOrigin != nil {
-                let previousKind = track?.lyricKind(onlyVerifiedWebMusic: oldValue.onlyAcceptsVerifiedWebMusic)
-                select(observedTrack, checksAnchorOrder: false)
-                if let previousKind, let currentLyricKind, previousKind != currentLyricKind { reloadTrackLyrics() }
+                if competingPlayback == nil {
+                    let previousKind = track?.lyricKind(onlyVerifiedWebMusic: oldValue.onlyAcceptsVerifiedWebMusic)
+                    select(observedTrack, checksAnchorOrder: false)
+                    if let previousKind, let currentLyricKind, previousKind != currentLyricKind { reloadTrackLyrics() }
+                }
                 checkAppleMusicWebPlayback(force: true)
             }
         }
@@ -841,6 +887,8 @@ final class MusicModel {
         capsuleGlow = defaults.object(forKey: "music.capsuleGlow") as? Bool ?? true
         savedCapsuleSpectrumResponse = Self.boundedSpectrumResponse(
             defaults.object(forKey: "music.capsuleSpectrumResponse") as? Double ?? 1)
+        savedExpandedSpectrumResponse = Self.boundedSpectrumResponse(
+            defaults.object(forKey: "music.expandedSpectrumResponse") as? Double ?? 1)
         notchLyrics = NotchLyricsOptions.load(from: defaults)
         spectrumEnabled = defaults.bool(forKey: "music.spectrum")
         let calibration = defaults.double(forKey: "music.playbackCalibration")
@@ -867,7 +915,7 @@ final class MusicModel {
 
     private static func boundedSpectrumResponse(_ value: Double) -> Double {
         guard value.isFinite else { return 1 }
-        return min(capsuleSpectrumResponseRange.upperBound, max(capsuleSpectrumResponseRange.lowerBound, value))
+        return min(spectrumResponseRange.upperBound, max(spectrumResponseRange.lowerBound, value))
     }
 
     func start() {
@@ -909,6 +957,7 @@ final class MusicModel {
         polling?.cancel()
         polling = nil
         webDurationProbe?.cancel()
+        competingPlayback = nil
     }
 
     private func observeSystemMedia(using executable: URL) async {
@@ -955,11 +1004,15 @@ final class MusicModel {
         while !Task.isCancelled {
             let interval: Duration = track?.estimatedPosition == true ? .seconds(1) : .milliseconds(2_500)
             do { try await Task.sleep(for: interval) } catch { return }
+            checkAppleMusicWebPlayback()
+            if let interruption = competingPlayback, let current = track {
+                await refreshCompetingPlayback(interruption, current: current, using: executable)
+                continue
+            }
             if let current = observedTrack, current.player == .netease, !current.playing,
-               !Self.isRunningNetease(pid: current.pid) {
+               !Self.isRunningPlayer(current) {
                 handleMissingSystemPlayback()
             }
-            checkAppleMusicWebPlayback()
             if ignoresCurrentWebPlayback || track?.webDurationVerified == true { continue }
             guard let current = track, current.systemSession, current.playing,
                   playbackCommand == nil, confirmingPlaybackSeeks == 0 else { continue }
@@ -976,20 +1029,95 @@ final class MusicModel {
         }
     }
 
-    private static func isRunningNetease(pid: pid_t) -> Bool {
-        guard pid > 0, let player = NSRunningApplication(processIdentifier: pid) else { return false }
-        return !player.isTerminated && player.bundleIdentifier == Player.netease.rawValue
+    private static func isRunningPlayer(_ track: Track) -> Bool {
+        guard track.pid > 0, let player = NSRunningApplication(processIdentifier: track.pid) else { return false }
+        return !player.isTerminated && player.bundleIdentifier == track.player.rawValue
     }
 
     private func handleMissingSystemPlayback() {
-        // NetEase may release Now Playing shortly after publishing its restored pause.
-        // Keep only the track confirmed by that live process, never a history entry.
-        if let current = observedTrack, current.player == .netease, current.systemSession,
-           !current.playing, Self.isRunningNetease(pid: current.pid) { return }
         if observedTrack != nil { systemPlaybackRevision &+= 1 }
         lastSystemSnapshot = nil
         lastSystemEventSnapshot = nil
-        select(nil)
+        selectSystemTrack(nil)
+    }
+
+    private func selectSystemTrack(_ incoming: Track?) {
+        // A newly preferred system session doesn't establish that the music shown by LumiBar stopped.
+        if let current = track, current.keepsSelection(over: incoming), Self.isRunningPlayer(current) {
+            if competingPlayback == nil {
+                competingPlayback = CompetingPlayback(alternate: incoming)
+            } else {
+                competingPlayback?.alternate = incoming
+            }
+            return
+        }
+        competingPlayback = nil
+        select(incoming, checksAnchorOrder: false)
+    }
+
+    private func refreshCompetingPlayback(_ interruption: CompetingPlayback, current: Track,
+                                         using executable: URL) async {
+        guard Self.isRunningPlayer(current) else { endCompetingPlayback(); return }
+        let revision = systemPlaybackRevision
+        async let system = SystemMedia.snapshot(using: executable, timeout: 0.65)
+        let trusted = AXIsProcessTrusted()
+        let sample: (playing: Bool?, track: Track?)
+        let hasPlayerState: Bool
+        if current.player == .netease {
+            sample = await NeteaseBridge.shared.sampleLocalPlayback(for: current, trusted: trusted)
+            hasPlayerState = true
+        } else if trusted, let playing = await DesktopPlaybackMenu.shared.playing(current) {
+            sample = (playing, nil)
+            hasPlayerState = true
+        } else {
+            let audio = AudioPlayback.applicationObjects(pid: current.pid, bundleID: current.player.rawValue)
+            sample = (AudioPlayback.hasOutput(audio) ? true : nil, nil)
+            hasPlayerState = false
+        }
+        let snapshot = await system
+        guard !Task.isCancelled, competingPlayback?.id == interruption.id,
+              let latest = track, latest.sharesPlayer(with: current), latest.key == current.key else { return }
+        guard Self.isRunningPlayer(latest) else { endCompetingPlayback(); return }
+        if revision == systemPlaybackRevision, let snapshot, let systemTrack = snapshot.track(at: .now),
+           !latest.keepsSelection(over: systemTrack) {
+            applySystemSnapshot(snapshot)
+            if competingPlayback == nil { return }
+        }
+        guard revision == systemPlaybackRevision, playbackCommand == nil, confirmingPlaybackSeeks == 0,
+              latest.playing == current.playing else { return }
+        if let playing = sample.playing {
+            competingPlayback?.lastConfirmation = .now
+            if hasPlayerState {
+                selectLocalPlayback(latest, playing: playing, live: sample.track)
+            }
+        } else if latest.playing,
+                  ContinuousClock.now - interruption.lastConfirmation >= .seconds(2) {
+            endCompetingPlayback()
+        }
+    }
+
+    private func selectLocalPlayback(_ current: Track, playing: Bool, live: Track?) {
+        guard live != nil || playing != current.playing else { return }
+        var next = current
+        if let live, !NeteaseBridge.matchesRecording(current, live) {
+            next = live
+            next.systemSession = true
+        } else if let live, !live.estimatedPosition {
+            next.setPlaybackPosition(live.position, at: live.observedAt)
+            next.estimatedPosition = false
+        } else if playing != next.playing {
+            next.setPlaybackPosition(current.position(at: .now))
+            next.estimatedPosition = true
+        }
+        next.playing = playing
+        next.playbackRate = playing ? max(1, next.playbackRate) : 0
+        if next != current { select(next, checksAnchorOrder: false) }
+    }
+
+    private func endCompetingPlayback() {
+        let alternate = competingPlayback?.alternate
+        competingPlayback = nil
+        select(alternate, checksAnchorOrder: false)
     }
 
     private func applySystemSnapshot(_ snapshot: SystemMedia.Snapshot, clockOnly: Bool = false) {
@@ -1007,8 +1135,8 @@ final class MusicModel {
                 handleMissingSystemPlayback()
                 return
             }
-            if let incoming = next, incoming.player == .netease, !Self.isRunningNetease(pid: incoming.pid) {
-                if let previous, previous.player == .netease, !Self.isRunningNetease(pid: previous.pid) {
+            if let incoming = next, incoming.player == .netease, !Self.isRunningPlayer(incoming) {
+                if let previous, previous.player == .netease, !Self.isRunningPlayer(previous) {
                     handleMissingSystemPlayback()
                 }
                 return
@@ -1087,7 +1215,7 @@ final class MusicModel {
         if clockOnly, previous == next { return }
         neteaseStatus = next?.player == .netease ? "已通过系统播放连接网易云音乐。"
             : "通过 macOS 正在播放自动识别播放器。"
-        select(next, checksAnchorOrder: false)
+        selectSystemTrack(next)
         checkAppleMusicWebPlayback(force: seeksOnWebPage)
     }
 
@@ -1122,7 +1250,7 @@ final class MusicModel {
             latest.setPlaybackPosition(sample.position, at: sample.observedAt)
             latest.estimatedPosition = false
             if firstVerification { self.rememberLyrics(for: latest, lines: [], source: nil) }
-            self.select(latest, checksAnchorOrder: false)
+            self.selectSystemTrack(latest)
             AppleMusicWebPlayback.report("Web playback visible: \(self.track != nil), lyrics loading: \(self.lyricsLoading)")
         }
     }
@@ -1142,7 +1270,8 @@ final class MusicModel {
             return (track.playing || acceptsPaused || confirmingPlaybackSeeks > 0) && allowsLyrics(for: track)
         }
         if track.browserLyricOrigin == .unverified,
-           notchLyrics.onlyAcceptsVerifiedWebMusic || (track.playing && track.lyricMediaKind == .uncertain) { return true }
+           notchLyrics.onlyAcceptsVerifiedWebMusic
+            || (track.playing && (track.lyricMediaKind == .uncertain || competingPlayback != nil)) { return true }
         return appleMusicLyricConnection.canSearch && allowsLyrics(for: track)
     }
 
@@ -1178,13 +1307,16 @@ final class MusicModel {
         trackNavigationDeadline = nil
         let result = await SystemMedia.send(command, to: current, using: executable, allowingTrackChanges: allowingTrackChanges,
                                             onlyVerifiedWebMusic: notchLyrics.onlyAcceptsVerifiedWebMusic)
+        if let result, result.before == nil, command == .playPause, !Task.isCancelled {
+            await refreshLocalAfterToggle(current)
+        }
         playbackCommand = nil
         guard let receipt = result, !Task.isCancelled, !ignoresCurrentWebPlayback else { return false }
         if (command == .previous || command == .next), track == nil || track?.key == current.key {
             trackNavigationDeadline = .now + .seconds(3)
         }
         if case .seek(let target) = command {
-            let reportedBaseline = current.webDurationVerified ? nil : receipt.before.track(at: receipt.sentAt).flatMap {
+            let reportedBaseline = current.webDurationVerified ? nil : receipt.before?.track(at: receipt.sentAt).flatMap {
                 $0.key == current.key && $0.pid == current.pid && !$0.estimatedPosition && $0.duration > 0 ? $0 : nil
             }
             let confirmation = SystemMedia.SeekConfirmation(before: reportedBaseline ?? current, target: target, sentAt: receipt.sentAt)
@@ -1193,13 +1325,37 @@ final class MusicModel {
         return true
     }
 
-    private func confirmSeek(_ seek: SystemMedia.SeekConfirmation, initialSnapshot: SystemMedia.Snapshot,
+    private func refreshLocalAfterToggle(_ current: Track) async {
+        // A successful AX press can precede a desktop player's menu title change.
+        // Only retry the read, never the toggle. Stop as soon as the session changes.
+        let delays = current.player == .netease ? [110, 110, 110] : [60, 100, 180, 320, 480, 600]
+        for delay in delays {
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            guard let visible = track, visible.sharesPlayer(with: current), visible.key == current.key,
+                  visible.playing == current.playing, Self.isRunningPlayer(visible) else { return }
+            let sample: (playing: Bool?, track: Track?)
+            if current.player == .netease {
+                sample = await NeteaseBridge.shared.sampleLocalPlayback(for: current, trusted: AXIsProcessTrusted())
+            } else {
+                sample = (await DesktopPlaybackMenu.shared.playing(current), nil)
+            }
+            guard !Task.isCancelled, let latest = track, latest.sharesPlayer(with: current),
+                  latest.key == current.key else { return }
+            if latest.playing != current.playing { return }
+            guard let playing = sample.playing, playing != current.playing else { continue }
+            selectLocalPlayback(latest, playing: playing, live: sample.track)
+            return
+        }
+    }
+
+    private func confirmSeek(_ seek: SystemMedia.SeekConfirmation, initialSnapshot: SystemMedia.Snapshot?,
                              using executable: URL) async -> Bool {
         confirmingPlaybackSeeks += 1
         defer { confirmingPlaybackSeeks -= 1 }
         let snapshotTime = ContinuousClock.now + .milliseconds(950)
         let deadline = snapshotTime + .milliseconds(1_350)
         if seek.before.webDurationVerified { return await confirmWebSeek(seek, until: deadline) }
+        if initialSnapshot == nil { return await confirmLocalNeteaseSeek(seek, until: deadline) }
         var checkedSnapshot = false
         while !Task.isCancelled, !ignoresCurrentWebPlayback {
             if let reported = track {
@@ -1216,8 +1372,8 @@ final class MusicModel {
                     let receivedAt = Date.now
                     if var reported = snapshot.track(at: receivedAt) {
                         let last = lastSystemSnapshot ?? initialSnapshot
-                        if snapshot.timestampEpochMicros == last.timestampEpochMicros,
-                           snapshot.elapsedTimeMicros != last.elapsedTimeMicros {
+                        if snapshot.timestampEpochMicros == last?.timestampEpochMicros,
+                           snapshot.elapsedTimeMicros != last?.elapsedTimeMicros {
                             reported.setPlaybackPosition(reported.position, at: receivedAt)
                         }
                         if seek.accepts(reported) { applySystemSnapshot(snapshot) }
@@ -1227,6 +1383,21 @@ final class MusicModel {
                 do { try await Task.sleep(until: min(now + .milliseconds(80), deadline), clock: .continuous) }
                 catch { break }
             }
+        }
+        return false
+    }
+
+    private func confirmLocalNeteaseSeek(_ seek: SystemMedia.SeekConfirmation, until deadline: ContinuousClock.Instant) async -> Bool {
+        while !Task.isCancelled, ContinuousClock.now < deadline {
+            guard let current = track, current.sharesPlayer(with: seek.before), current.key == seek.before.key else { return false }
+            if seek.alreadyAtTarget || seek.accepts(current) { return true }
+            let sample = await NeteaseBridge.shared.sampleLocalPlayback(for: current, trusted: AXIsProcessTrusted())
+            guard !Task.isCancelled, let latest = track, latest.sharesPlayer(with: current), latest.key == current.key else { return false }
+            if let live = sample.track, !live.estimatedPosition, NeteaseBridge.matchesRecording(latest, live) {
+                selectLocalPlayback(latest, playing: live.playing, live: live)
+                if let updated = track, seek.accepts(updated) { return true }
+            }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return false }
         }
         return false
     }
@@ -1308,7 +1479,8 @@ final class MusicModel {
         return true
     }
 
-    func lockLyricCandidate(_ selection: RankedLyric, for track: Track, completion: @escaping (Bool) -> Void) {
+    func lockLyricCandidate(_ selection: RankedLyric, for track: Track, results: [RankedLyric],
+                            completion: @escaping (Bool) -> Void) {
         guard previewSpectrum == nil, selection.canLock(for: track),
               !lyricRejections(for: track).contains(selection.id) else { completion(false); return }
 
@@ -1328,8 +1500,9 @@ final class MusicModel {
             }
             self.lyricLibrary.unlock(key)
             self.setLyricSourcePreference(lock.source, for: track)
+            let decisions = results.contains(where: { $0.id == selection.id }) ? results : [selection]
             self.rememberLyrics(for: track, lines: lock.lines, source: lock.source, id: lock.candidateID,
-                                translation: lock.translationSource, locked: true, replacingGroup: true)
+                                translation: lock.translationSource, locked: true, decisions: decisions, replacingGroup: true)
             if self.isCurrentLyricTrack(track) {
                 self.lyricsLoading = false
                 self.lyricSourceFeedback = nil
@@ -1412,8 +1585,8 @@ final class MusicModel {
 
     private func applyLyricSelection(_ lines: [Lyric], source: LyricSource, id: String? = nil,
                                     translationSource: LyricSource? = nil, locked: Bool = false) {
-        // Preserve the current row identity when the user pins the lyrics already on screen.
-        if id == nil || activeLyricCandidateID != id || activeLyricTranslationSource != translationSource || lyrics.isEmpty {
+        // A provider may correct words, timings or translations without changing its ID.
+        if lyrics != lines {
             lyrics = lines
         }
         lyricsProvider = (source == .netease ? "网易云" : source.title) + " "
@@ -1614,7 +1787,7 @@ final class MusicModel {
 
     private func poll() async {
         var candidates: [Track] = []
-        for player in Player.allCases where !deniedPlayers.contains(player) {
+        for player in Player.legacyReaders where !deniedPlayers.contains(player) {
             guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: player.rawValue).first else { continue }
             if player == .netease {
                 let trusted = AXIsProcessTrusted()
@@ -1875,7 +2048,22 @@ final class MusicModel {
                            translation: saved.translationSource, locked: true)
             return
         }
+        // Older library records may contain a usable timeline without a scoring report.
+        // Restore only this recording's selection. Local files and locks are handled above.
+        let cached = lyricLibrary.entries[lyricLibrary.id(for: track)].flatMap { stored -> LyricLibraryEntry? in
+            guard !preservesRejectedLock, !stored.locked, stored.edited != true,
+                  !stored.isInstrumental, let id = stored.selectionID, !rejectedIDs.contains(id),
+                  let provider = stored.source, provider != .local, provider != .automatic,
+                  source == .automatic || source == provider,
+                  Lyric.hasSyncedVocals(in: stored.lines, for: track) else { return nil }
+            return stored
+        }
+        if let cached, let provider = cached.source {
+            applyLyricSelection(cached.lines, source: provider, id: cached.selectionID,
+                                translationSource: cached.translationSource)
+        }
         guard onlineLyrics else {
+            if cached != nil { return }
             lyrics = []
             lyricsProvider = nil
             if source != .automatic || track.lyricMediaKind == .uncertain {
@@ -1886,6 +2074,8 @@ final class MusicModel {
         let sourceOrder = availableOnlineLyricSources
         let usesAutomaticSearch = source == .automatic || (source == .appleMusic && !appleMusicLyricConnection.canSearch)
         let sources = usesAutomaticSearch ? sourceOrder : [source]
+        let restored = cached != nil
+        let cachedScore = source == .automatic ? cached?.selectionScore : nil
         let verifiedArtist = lyricLibrary.verifiedLyricArtist(for: track)
         lyricsLoading = true
         lyricsTask = Task { [weak self] in
@@ -1895,15 +2085,14 @@ final class MusicModel {
                       self.currentTrackAllowsLyrics, !self.currentTrackIsInstrumental, self.lyrics.isEmpty else { return }
                 let candidate = result.candidate
                 self.applyLyricSelection(candidate.lines, source: candidate.source, id: candidate.id)
-                if !preservesRejectedLock {
-                    self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id)
-                }
             }
             guard let self, !Task.isCancelled, self.track?.key == track.key, self.track?.pid == track.pid,
                   self.currentTrackAllowsLyrics, !self.currentTrackIsInstrumental else { return }
             self.rankedLyrics = ranked
             self.lyricsLoading = false
-            if let winner = ranked.first(where: { $0.score != nil }) {
+            let winner = ranked.first(where: \.allowsAutomaticUse)
+            if let winner {
+                if let cachedScore, let score = winner.score, score.points < cachedScore { return }
                 let candidate = winner.candidate
                 self.applyLyricSelection(candidate.lines, source: candidate.source, id: candidate.id,
                                          translationSource: winner.translationSource)
@@ -1911,7 +2100,7 @@ final class MusicModel {
                     self.rememberLyrics(for: track, lines: candidate.lines, source: candidate.source, id: candidate.id,
                                         translation: winner.translationSource, decisions: ranked)
                 }
-            } else {
+            } else if !restored {
                 self.lyrics = []
                 self.lyricsProvider = nil
                 if !usesAutomaticSearch {
@@ -1959,7 +2148,7 @@ final class MusicModel {
         let canReplace = batchScope.map { $0.contains(libraryRematchGroup(for: current)) } ?? !current.locked
         guard rematch, onlineLyrics, canReplace,
               lyricLibrary.id(for: track) == entry.id,
-              let winner = ranked.first(where: { $0.score != nil }) else {
+              let winner = ranked.first(where: \.allowsAutomaticUse) else {
             if batchScope == nil, customKeywords == nil, lyricLibrary.id(for: track) == entry.id {
                 lyricLibrary.recordDecisions(ranked, for: entry)
             }
@@ -1977,8 +2166,6 @@ final class MusicModel {
             lyricsLoading = false
             lyricSourceFeedback = nil
             rankedLyrics = ranked
-            // A fresh match may have different timing even when the recording ID is unchanged.
-            activeLyricCandidateID = nil
             applyLyricSelection(candidate.lines, source: candidate.source, id: candidate.id,
                                 translationSource: winner.translationSource)
         }

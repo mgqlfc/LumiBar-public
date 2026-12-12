@@ -118,6 +118,47 @@ struct LibraryGlassDialog<Content: View>: View {
     }
 }
 
+struct CandidatePreviewScrollBoundary: NSViewRepresentable {
+    func makeNSView(context: Context) -> Attachment { Attachment() }
+
+    func updateNSView(_ view: Attachment, context: Context) {}
+
+    static func dismantleNSView(_ view: Attachment, coordinator: ()) {
+        view.removeMonitor()
+    }
+
+    final class Attachment: NSView {
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeMonitor()
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                self?.reachesPreviewEdge(event) == true ? nil : event
+            }
+        }
+
+        func removeMonitor() {
+            guard let monitor else { return }
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+
+        private func reachesPreviewEdge(_ event: NSEvent) -> Bool {
+            guard let scroll = enclosingScrollView, let document = scroll.documentView,
+                  let window = scroll.window, event.window === window, event.scrollingDeltaY != 0 else { return false }
+            let clip = scroll.contentView
+            guard clip.bounds.contains(clip.convert(event.locationInWindow, from: nil)) else { return false }
+            let visible = scroll.documentVisibleRect
+            let atMinimum = visible.minY <= document.bounds.minY + 1
+            let atMaximum = visible.maxY >= document.bounds.maxY - 1
+            let towardsMinimum = document.isFlipped ? event.scrollingDeltaY > 0 : event.scrollingDeltaY < 0
+            return towardsMinimum ? atMinimum : atMaximum
+        }
+    }
+}
+
 struct LibraryGlassSegments<Choice: Hashable>: View {
     @Binding var selection: Choice
     let choices: [Choice]

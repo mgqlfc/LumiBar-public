@@ -16,6 +16,7 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     struct Decision: Codable, Identifiable, Sendable {
         let id: String
         let source: MusicModel.LyricSource
+        let recordingTitle: String?
         let album: String
         let artist: String
         let points: Int?
@@ -27,14 +28,24 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
         init(_ match: RankedLyric) {
             id = match.id
             source = match.candidate.source
+            recordingTitle = match.candidate.recording.title
             album = match.candidate.recording.album
             artist = match.candidate.recording.artist
             points = match.score?.points
-            reasons = match.rejected ? ["已标记为匹配错误"] : (match.score?.reasons ?? ["录音或时间轴不匹配"])
+            let context = match.manualSearchTrackKey == nil ? [] : ["按手动搜索词评分"]
+            reasons = match.rejected ? ["已标记为匹配错误"] : context + (match.score?.reasons ?? ["录音或时间轴不匹配"])
             let candidate = match.candidate
             duration = candidate.recording.duration.isFinite && candidate.recording.duration > 0 ? candidate.recording.duration : nil
-            hasWordTiming = candidate.lines.contains { !$0.words.isEmpty }
+            hasWordTiming = match.score?.hasWordTiming
             hasTranslation = candidate.lines.contains { $0.translation?.isEmpty == false }
+        }
+
+        func showsWordTiming(lines: [Lyric], track: Track) -> Bool {
+            // Old files used any word fragment as a positive flag, even for line-only scores.
+            if reasons.contains("逐行时间轴") { return false }
+            if reasons.contains(where: { $0.contains("真实逐字") }) { return true }
+            if points != nil, let hasWordTiming { return hasWordTiming }
+            return LyricCandidate.hasWordTiming(in: lines, for: track)
         }
     }
 
@@ -56,7 +67,8 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     var manuallySelectedSource: Bool?
     var edited: Bool?
     var instrumental: Bool?
-    var lines: [Lyric] = []
+    var lines: [Lyric] = [] { didSet { qualifiedTiming = nil } }
+    fileprivate var qualifiedTiming: Bool?
     var decisions: [Decision] = []
     var cover: Data?
 
@@ -79,11 +91,22 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     }
 
     var hasWordTiming: Bool {
+        qualifiedTiming ?? LyricCandidate.hasWordTiming(in: lines, for: track)
+    }
+
+    // Preserve the existing tie-break when grouping copies of a recording.
+    private var hasTimedPair: Bool {
         lines.contains { line in
             Set(line.words.lazy.filter { $0.time.isFinite && $0.duration > 0 }.map(\.time)).count > 1
         }
     }
     var hasTranslation: Bool { lines.contains { $0.translation?.isEmpty == false } }
+    var selectionScore: Int? { decisions.first { $0.id == selectionID }?.points }
+    var missingSelectionReport: Bool {
+        guard !lines.isEmpty, !isInstrumental, edited != true, source != .local else { return false }
+        guard let selectionID else { return source != nil }
+        return !decisions.contains { $0.id == selectionID && $0.points != nil && !$0.reasons.isEmpty }
+    }
     var isInstrumental: Bool { instrumental == true }
 
     func retainingTimeline(from saved: Self) -> Self {
@@ -139,9 +162,9 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
         if lhs.locked != rhs.locked { return lhs.locked }
         if (lhs.manuallySelectedSource == true) != (rhs.manuallySelectedSource == true) { return lhs.manuallySelectedSource == true }
         if (lhs.duration > 0) != (rhs.duration > 0) { return lhs.duration > 0 }
-        let left = lhs.decisions.first { $0.id == lhs.selectionID }?.points
-        let right = rhs.decisions.first { $0.id == rhs.selectionID }?.points
-        if lhs.hasWordTiming != rhs.hasWordTiming { return lhs.hasWordTiming }
+        let left = lhs.selectionScore
+        let right = rhs.selectionScore
+        if lhs.hasTimedPair != rhs.hasTimedPair { return lhs.hasTimedPair }
         if lhs.hasTranslation != rhs.hasTranslation { return lhs.hasTranslation }
         if (left ?? -1) != (right ?? -1) { return (left ?? -1) > (right ?? -1) }
         if lhs.updated != rhs.updated { return lhs.updated > rhs.updated }
@@ -151,6 +174,7 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     fileprivate func displayingLyrics(from preferred: Self, alongside records: [Self]) -> Self {
         var visible = self
         visible.lines = preferred.lines
+        visible.qualifiedTiming = preferred.qualifiedTiming
         visible.source = preferred.source
         visible.translationSource = preferred.translationSource
         visible.selectionID = preferred.selectionID
@@ -166,6 +190,10 @@ struct LyricLibraryEntry: Codable, Identifiable, Sendable {
     }
 }
 
+private enum LibraryWriteFailure: Error {
+    case tooLarge, encoding, storage
+}
+
 @MainActor
 @Observable
 final class LyricLibrary {
@@ -176,6 +204,8 @@ final class LyricLibrary {
     private var records: [String: LyricLibraryEntry] = [:]
     private var memberKeys: [String: [String]] = [:]
     private var groupIDs: [String: String] = [:]
+    private typealias Identity = LyricLibraryEntry.RecordingIdentity
+    @ObservationIgnored private var bucketKeys: [Identity: Set<String>] = [:]
     @ObservationIgnored private var deletingKeys: [String: Int] = [:]
     @ObservationIgnored private let disk: LyricLibraryDisk
     @ObservationIgnored private var loadTask: Task<Void, Never>?
@@ -184,6 +214,28 @@ final class LyricLibrary {
     @ObservationIgnored private let diskWrites = DispatchGroup()
     @ObservationIgnored private var pendingErases: [PendingLyricErase] = []
     @ObservationIgnored private var pendingLocalWrites: [() -> (() -> Void)?] = []
+    private var writeFailures: [String: LibraryWriteFailure] = [:]
+    private(set) var retryingWrites = false
+
+    var writeFailureMessage: String? {
+        guard let first = writeFailures.keys.sorted().first, let failure = writeFailures[first] else { return nil }
+        let subject = writeFailures.count == 1 ? "《\(String((records[first]?.title ?? "本曲").prefix(24)))》的曲库记录"
+            : "\(writeFailures.count) 条曲库记录"
+        let reason = switch failure {
+        case .tooLarge: "单条记录超过 4 MB。"
+        case .encoding: "记录格式异常。"
+        case .storage: "请检查存储空间和写入权限。"
+        }
+        return "\(subject)未写入磁盘，退出后可能丢失。\(reason)"
+    }
+
+    func retryFailedWrites() {
+        guard !retryingWrites else { return }
+        let snapshots = writeFailures.keys.compactMap { deletingKeys[$0] == nil ? records[$0] : nil }
+        guard !snapshots.isEmpty else { return }
+        retryingWrites = true
+        persist(snapshots, retry: true)
+    }
 
     init(directory: URL? = nil) {
         disk = LyricLibraryDisk(folder: directory ?? URL.applicationSupportDirectory.appending(path: "LumiBar/LyricLibrary"))
@@ -265,6 +317,10 @@ final class LyricLibrary {
     }
 
     func recordDecisions(_ decisions: [RankedLyric], for basis: LyricLibraryEntry) {
+        // A search is not a selection. Check the live group too, in case another
+        // lookup supplied lyrics while this one was still in flight.
+        let current = entries[id(for: basis.id)] ?? basis
+        guard current.lines.isEmpty, current.selectionID == nil, !current.isInstrumental else { return }
         guard !decisions.isEmpty || records[basis.id] == nil else { return }
         var entry = records[basis.id] ?? basis
         entry.decisions = decisions.map(LyricLibraryEntry.Decision.init)
@@ -293,8 +349,7 @@ final class LyricLibrary {
         if persist {
             save(updates)
         } else {
-            for entry in updates { records[entry.id] = entry }
-            refreshGroups()
+            apply(updates)
         }
     }
 
@@ -308,9 +363,10 @@ final class LyricLibrary {
     func id(for track: Track) -> String {
         if let id = groupIDs[track.key] { return id }
         let entry = LyricLibraryEntry(track: track)
-        var matches = entries.values.filter { group in
-            group.identity == entry.identity && (group.canAbsorbUnverifiedWebRecord(entry) ||
-                (memberKeys[group.id] ?? []).allSatisfy { records[$0]?.canGroup(with: entry) == true })
+        let candidates = Set((bucketKeys[entry.identity] ?? []).compactMap { groupIDs[$0] })
+        var matches = candidates.compactMap { entries[$0] }.filter { group in
+            group.canAbsorbUnverifiedWebRecord(entry) ||
+                (memberKeys[group.id] ?? []).allSatisfy { records[$0]?.canGroup(with: entry) == true }
         }
         if entry.duration > 0 {
             let known = matches.filter { $0.duration > 0 }
@@ -326,12 +382,15 @@ final class LyricLibrary {
         let title = LyricRecording.identity(track.title)
         let album = LyricRecording.identity(track.album)
         var credits: [String: String] = [:]
-        for entry in records.values where entry.identity.title == title && entry.identity.album == album {
+        let keys = bucketKeys.filter { $0.key.title == title && $0.key.album == album }.values.joined()
+        for key in keys {
+            guard let entry = records[key] else { continue }
             let metadata = LyricRecording(id: entry.id, title: entry.title, artist: entry.artist,
                                           album: entry.album, duration: entry.duration)
             let decisions = entry.decisions.compactMap { decision -> LyricRecording? in
-                guard decision.points != nil, let duration = decision.duration else { return nil }
-                return LyricRecording(id: decision.id, title: entry.title, artist: decision.artist,
+                guard decision.points != nil, let duration = decision.duration,
+                      !decision.reasons.contains(where: { $0.hasPrefix(LyricMatchScore.conflictPrefix) }) else { return nil }
+                return LyricRecording(id: decision.id, title: decision.recordingTitle ?? entry.title, artist: decision.artist,
                                       album: decision.album, duration: duration)
             }
             for recording in [metadata] + decisions {
@@ -377,7 +436,10 @@ final class LyricLibrary {
             }
             guard succeeded else { continue }
             if loadTask != nil { erasedDuringLoad.formUnion(erase.keys) }
-            for key in erase.keys { records.removeValue(forKey: key) }
+            for key in erase.keys {
+                records.removeValue(forKey: key)
+                writeFailures.removeValue(forKey: key)
+            }
             if let pendingCover, erase.keys.contains(pendingCover.key) { self.pendingCover = nil }
             refreshGroups()
             erase.onCommit()
@@ -434,10 +496,34 @@ final class LyricLibrary {
     }
 
     private func refreshGroups() {
+        bucketKeys.removeAll(keepingCapacity: true)
+        for entry in records.values { bucketKeys[entry.identity, default: []].insert(entry.id) }
+        rebuild(bucketKeys.keys, replacingAll: true)
+    }
+
+    private func apply(_ updates: [LyricLibraryEntry]) {
+        guard !updates.isEmpty else { return }
+        var changed = Set<Identity>()
+        var moved = false
+        for entry in updates {
+            let identity = entry.identity
+            if let old = records.updateValue(entry, forKey: entry.id), old.identity != identity {
+                // A stable player ID acquired different metadata. Reindex both sides safely.
+                moved = true
+            }
+            bucketKeys[identity, default: []].insert(entry.id)
+            changed.insert(identity)
+        }
+        if moved { refreshGroups() }
+        else { rebuild(changed, replacingAll: false) }
+    }
+
+    private func rebuild(_ identities: some Sequence<Identity>, replacingAll: Bool) {
         var entries: [String: LyricLibraryEntry] = [:]
         var memberKeys: [String: [String]] = [:]
         var groupIDs: [String: String] = [:]
-        for bucket in Dictionary(grouping: records.values, by: \.identity).values {
+        for identity in identities {
+            let bucket = (bucketKeys[identity] ?? []).compactMap { records[$0] }
             var groups: [[LyricLibraryEntry]] = []
             for entry in bucket.sorted(by: LyricLibraryEntry.preferredMetadata) {
                 // A sparse event must not link otherwise incompatible recordings.
@@ -456,9 +542,21 @@ final class LyricLibrary {
                 for entry in group { groupIDs[entry.id] = metadata.id }
             }
         }
-        self.entries = entries
-        self.memberKeys = memberKeys
-        self.groupIDs = groupIDs
+        if replacingAll {
+            self.entries = entries
+            self.memberKeys = memberKeys
+            self.groupIDs = groupIDs
+            return
+        }
+        // A new member can change the representative or split a sparse group.
+        let obsolete = Set(groupIDs.keys.compactMap { self.groupIDs[$0] }).subtracting(entries.keys)
+        for id in obsolete {
+            self.entries[id] = nil
+            self.memberKeys[id] = nil
+        }
+        self.entries.merge(entries) { _, new in new }
+        self.memberKeys.merge(memberKeys) { _, new in new }
+        self.groupIDs.merge(groupIDs) { _, new in new }
     }
 
     private func save(_ entry: LyricLibraryEntry) { save([entry]) }
@@ -467,15 +565,35 @@ final class LyricLibrary {
         let now = Date.now
         let snapshots = updates.filter { deletingKeys[$0.id] == nil }.map { update in
             var entry = update
+            if entry.qualifiedTiming == nil { entry.qualifiedTiming = entry.hasWordTiming }
             entry.written = now
-            records[entry.id] = entry
             if pendingCover?.key == entry.id { pendingCover = nil }
             return entry
         }
         guard !snapshots.isEmpty else { return }
-        refreshGroups()
-        enqueueWrite { [disk] in
-            for snapshot in snapshots { await disk.save(snapshot) }
+        apply(snapshots)
+        persist(snapshots)
+    }
+
+    private func persist(_ snapshots: [LyricLibraryEntry], retry: Bool = false) {
+        // Keep batch writes independent, and use the same completion drain on quit.
+        writeLocalLyrics { [disk] in
+            var failures: [String: LibraryWriteFailure] = [:]
+            for snapshot in snapshots {
+                do { try await disk.save(snapshot) }
+                catch { failures[snapshot.id] = error as? LibraryWriteFailure ?? .storage }
+            }
+            return failures
+        } completion: { [weak self] result in
+            guard let self else { return }
+            if retry { retryingWrites = false }
+            guard case .success(let failures) = result else { return }
+            for snapshot in snapshots {
+                guard let current = records[snapshot.id], current.written == snapshot.written else { continue }
+                if writeFailures[snapshot.id] != failures[snapshot.id] {
+                    writeFailures[snapshot.id] = failures[snapshot.id]
+                }
+            }
         }
     }
 
@@ -571,10 +689,15 @@ private actor LyricLibraryDisk {
     func readAll() -> [LyricLibraryEntry] {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey],
                                                                   options: .skipsHiddenFiles)) ?? []
-        return files.filter { $0.pathExtension == "json" }.compactMap(read)
+        return files.filter { $0.pathExtension == "json" }.compactMap { file in
+            guard var entry = read(file) else { return nil }
+            // Classify legacy records once on the disk actor, not on each sidebar redraw.
+            if entry.qualifiedTiming == nil { entry.qualifiedTiming = entry.hasWordTiming }
+            return entry
+        }
     }
 
-    func save(_ entry: LyricLibraryEntry) {
+    func save(_ entry: LyricLibraryEntry) throws {
         if let cutoff = erasedAt[entry.id], (entry.written ?? entry.updated) <= cutoff { return }
         let path = folder.appending(path: lyricCacheKey(entry.id) + ".json")
         var merged = entry
@@ -582,13 +705,12 @@ private actor LyricLibraryDisk {
             if (previous.written ?? previous.updated) > (entry.written ?? entry.updated) { return }
             merged = entry.retainingTimeline(from: previous)
         }
-        guard let data = try? JSONEncoder().encode(merged), data.count <= Self.byteLimit else { return }
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try data.write(to: path, options: .atomic)
-        } catch {
-            NSLog("LumiBar could not save the lyric library record: %@", error.localizedDescription)
-        }
+        let data: Data
+        do { data = try JSONEncoder().encode(merged) }
+        catch { throw LibraryWriteFailure.encoding }
+        guard data.count <= Self.byteLimit else { throw LibraryWriteFailure.tooLarge }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: path, options: .atomic)
     }
 
     func erase(keys: [String], localFiles: [URL], at date: Date) throws {

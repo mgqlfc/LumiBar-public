@@ -178,6 +178,7 @@ struct SettingsView: View {
     @Bindable var music: MusicModel
     var openLyricLibrary: () -> Void = {}
     @ViewState private var page: Page = .general
+    @ViewState private var lyricPlacement = LyricScreenLayout.current
     @ViewState private var lyricsSubpage: LyricsPage = .display
     @ViewState private var addingFavoriteCity = false
     @ViewState private var proxyDraft = ""
@@ -266,6 +267,9 @@ struct SettingsView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            lyricPlacement = LyricScreenLayout.current
+        }
         .onChange(of: appearsActive, initial: true) { _, active in
             guard active else { return }
             let previouslyGranted = webControlAccess
@@ -401,6 +405,12 @@ struct SettingsView: View {
         }
     }
 
+    private var notchless: Bool { lyricPlacement?.notchless == true }
+
+    private var lyricVisibilityTitle: String {
+        notchless ? "在屏幕顶部显示 Lumi 歌词" : "在摄像头下显示 Lumi 歌词"
+    }
+
     private var settingsSearchResults: [SearchResult] {
         let words = settingsQuery.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !words.isEmpty else { return [] }
@@ -442,7 +452,8 @@ struct SettingsView: View {
             ("music.strength", "封面着色强度", "染色 浓度"),
             ("music.saturation", "封面着色饱和度", "染色 饱和度"),
             ("music.spectrum", "实时频谱", "频谱 音频权限"),
-            ("music.response", "频谱响应", "灵敏度 柱条"),
+            ("music.response", "胶囊频谱响应", "灵敏度 柱条 菜单栏"),
+            ("music.expandedResponse", "展开频谱响应", "灵敏度 柱条 Lumi 歌词"),
             ("music.connection", "播放器连接", "网易云 检查系统播放 自动化 权限"),
             ("music.calibration", "播放时间校准", "进度 延迟 音画同步 播放偏差"),
             ("music.sources", "歌词来源", "歌词源 排序 优先级 恢复默认顺序"),
@@ -453,7 +464,7 @@ struct SettingsView: View {
         }
         index += entries(.lyrics, .display, [
             ("lyrics.library", "歌词管理", "歌词库 管理窗口"),
-            ("lyrics.visible", "在摄像头下显示 Lumi 歌词", "显示 隐藏 刘海"),
+            ("lyrics.visible", lyricVisibilityTitle, "显示 隐藏 刘海"),
             ("lyrics.pause", NotchLyricsOptions.hideWhenPausedLabel, "暂停 播放停止 5秒"),
             ("lyrics.fullScreen", NotchLyricsOptions.hideInFullScreenLabel, "全屏"),
             ("lyrics.webMusic", NotchLyricsOptions.webMusicOnlyLabel, "浏览器 网页视频 网站 哔哩哔哩 B站 YouTube Apple Music 播放来源"),
@@ -502,6 +513,9 @@ struct SettingsView: View {
             ("about.links", "特别鸣谢", "LyriMuse")
         ])
 
+        if notchless {
+            index.removeAll { $0.id == "lyrics.camera" }
+        }
         let query = words.joined(separator: " ")
         let ranked: [(SearchResult, Int)] = index.compactMap { entry in
             let text = "\(entry.title) \(entry.aliases) \(entry.page.rawValue)"
@@ -659,31 +673,36 @@ struct SettingsView: View {
             let weatherGlow = showsWeather && weather.capsuleGlow && weather.tintScale > 0
             let musicGlow = showsMusic && music.capsuleGlow && appearance.coverTint
             capsulePreview(moving: weatherGlow || musicGlow) { time in
+                let musicTime = musicGlow ? time : nil
+                let weatherTime = weatherGlow ? time : nil
                 HStack(spacing: MenuBarCapsuleShape.entryGap) {
                     if showsMusic {
                         if page == .general {
-                            Button { selectPage(.music) } label: { musicCapsuleSample(at: time) }
+                            Button { selectPage(.music) } label: { musicCapsuleSample(at: musicTime) }
                                 .buttonStyle(.plain).accessibilityLabel("打开音乐与播放设置")
                         } else {
-                            musicCapsuleSample(at: time)
+                            musicCapsuleSample(at: musicTime)
                         }
                     }
                     if showsWeather {
                         if page == .general {
                             Button { selectPage(.weather) } label: {
-                                weatherCapsuleSample(lite: weather.liteCapsule || music.showMusic, at: time)
+                                weatherCapsuleSample(lite: weather.liteCapsule || music.showMusic, at: weatherTime)
                             }
                             .buttonStyle(.plain).accessibilityLabel("打开天气与气象设置")
                         } else {
                             weatherCapsuleSample(lite: weatherPreviewMode == .current
                                 ? weather.liteCapsule || (music.showMusic && music.track != nil)
-                                : weatherPreviewMode == .lite, at: time)
+                                : weatherPreviewMode == .lite, at: weatherTime)
                         }
                     }
                 }
             }
         case .lyrics:
-            CompactLyricSettingsPreview(music: music, appearance: appearance, maxSize: Self.lyricsPreviewMaxSize)
+            if let lyricPlacement {
+                CompactLyricSettingsPreview(music: music, appearance: appearance, maxSize: Self.lyricsPreviewMaxSize,
+                                            placement: lyricPlacement)
+            }
         case .about:
             EmptyView()
         }
@@ -698,7 +717,7 @@ struct SettingsView: View {
     }
 
     private func musicCapsuleSample(at time: TimeInterval?) -> some View {
-        let levels: [Double] = music.spectrumEnabled ? [0.22, 0.62, 0.38, 0.84, 0.54] : Array(repeating: 0, count: 5)
+        let levels: [Double] = music.spectrumEnabled ? [0.22, 0.62, 0.38, 0.84, 0.54, 0.27] : []
         let bands = MusicView.entryBands(from: levels, response: music.capsuleSpectrumResponse)
         return MusicView(model: music, appearance: appearance,
                          surface: .entry(height: MenuBarCapsuleShape.entryHeight, bands: bands,
@@ -890,7 +909,7 @@ struct SettingsView: View {
             Button { weather.select(city) } label: {
                 HStack(spacing: 7) {
                     Text(city.name).fontWeight(selected ? .semibold : .regular).lineLimit(1)
-                    if let region = city.region {
+                    if let region = city.displayRegion {
                         Text(region).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     if selected { Image(systemName: "checkmark").font(.caption).foregroundStyle(Color.accentColor) }
@@ -936,10 +955,15 @@ struct SettingsView: View {
             settingsSection("音乐频谱") {
                 SettingsSwitch("实时频谱（系统音频权限）", isOn: $music.spectrumEnabled)
                     .modifier(settingAnchor("music.spectrum"))
-                lyricSettingSlider("频谱响应", value: $music.capsuleSpectrumResponse,
-                                   range: MusicModel.capsuleSpectrumResponseRange, step: 0.1, unit: "×")
-                    .modifier(settingAnchor("music.response"))
-                Text("调高后，较轻的声音也能带动频谱柱条。")
+                HStack(alignment: .top, spacing: 21) {
+                    lyricSettingSlider("胶囊频谱响应", value: $music.capsuleSpectrumResponse,
+                                       range: MusicModel.spectrumResponseRange, step: 0.1, unit: "×")
+                        .modifier(settingAnchor("music.response"))
+                    lyricSettingSlider("展开频谱响应", value: $music.expandedSpectrumResponse,
+                                       range: MusicModel.spectrumResponseRange, step: 0.1, unit: "×")
+                        .modifier(settingAnchor("music.expandedResponse"))
+                }
+                Text("两个滑块分别调整菜单栏音乐胶囊和展开歌词的频谱灵敏度。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                 if let error = music.audioError {
                     InlineNoticeBanner(kind: .error, message: error,
@@ -1038,7 +1062,7 @@ struct SettingsView: View {
             switch lyricsSubpage {
             case .display:
                 settingsSection("显示与隐藏") {
-                    SettingsSwitch("在摄像头下显示 Lumi 歌词", isOn: $music.notchLyrics.enabled)
+                    SettingsSwitch(lyricVisibilityTitle, isOn: $music.notchLyrics.enabled)
                         .modifier(settingAnchor("lyrics.visible"))
                     SettingsSwitch(NotchLyricsOptions.hideWhenPausedLabel, isOn: $music.notchLyrics.hidesWhenPaused)
                         .modifier(settingAnchor("lyrics.pause"))
@@ -1083,10 +1107,12 @@ struct SettingsView: View {
                         lyricSettingSlider("收起宽度", value: $music.notchLyrics.width,
                                            range: NotchLyricsOptions.compactWidthRange, step: 1)
                             .modifier(settingAnchor("lyrics.compactWidth"))
-                        lyricSettingSlider("收起基础高度", value: $music.notchLyrics.compactHeight,
-                                           range: NotchLyricsOptions.compactHeightRange, step: 1)
+                        lyricSettingSlider("收起基础高度",
+                                           value: notchless ? $music.notchLyrics.notchlessHeight : $music.notchLyrics.compactHeight,
+                                           range: notchless ? NotchLyricsOptions.notchlessHeightRange : NotchLyricsOptions.compactHeightRange,
+                                           step: 1)
                             .modifier(settingAnchor("lyrics.compactHeight"))
-                            .help("摄像头与歌词区域的距离保持默认时，面板的最小高度。")
+                            .help(notchless ? "贴顶双行歌词的最小高度。" : "摄像头与歌词区域的距离保持默认时，面板的最小高度。")
                     }
                     HStack(spacing: 20) {
                         lyricSettingSlider("展开宽度", value: $music.notchLyrics.expandedWidth,
@@ -1096,7 +1122,9 @@ struct SettingsView: View {
                                            range: NotchLyricsOptions.expandedHeightRange, step: 1)
                             .modifier(settingAnchor("lyrics.expandedHeight"))
                     }
-                    Text("面板会为摄像头和两行歌词留足空间。展开宽度至少与收起相同，分段会随实际宽度重算。")
+                    Text(notchless
+                         ? "两行歌词从屏幕顶边开始显示。展开宽度至少与收起相同，分段会随实际宽度重算。"
+                         : "面板会为摄像头和两行歌词留足空间。展开宽度至少与收起相同，分段会随实际宽度重算。")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
                     SettingsSwitch("顶部圆角（收起与展开）", isOn: $music.notchLyrics.roundsTopCorners)
                         .modifier(settingAnchor("lyrics.rounds"))
@@ -1132,12 +1160,14 @@ struct SettingsView: View {
                     lyricSettingSlider("收起首行放大", value: $music.notchLyrics.firstLineExtraSize,
                                        range: NotchLyricsOptions.firstLineExtraSizeRange, step: 0.5)
                         .modifier(settingAnchor("lyrics.firstLine"))
-                    VStack(alignment: .leading, spacing: 5) {
-                        lyricSettingSlider("摄像头与歌词区域的距离", value: cameraOffset,
-                                           range: cameraOffsetRange, step: 1, signed: true)
-                            .modifier(settingAnchor("lyrics.camera"))
-                        Text("以默认距离为 0 pt。调小距离时，收起面板的底部也会随之上移。")
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    if !notchless {
+                        VStack(alignment: .leading, spacing: 5) {
+                            lyricSettingSlider("摄像头与歌词区域的距离", value: cameraOffset,
+                                               range: cameraOffsetRange, step: 1, signed: true)
+                                .modifier(settingAnchor("lyrics.camera"))
+                            Text("以默认距离为 0 pt。调小距离时，收起面板的底部也会随之上移。")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                     }
                     HStack(spacing: 20) {
                         lyricSettingSlider("收起上下留白", value: $music.notchLyrics.verticalPadding, range: 1...12, step: 1)

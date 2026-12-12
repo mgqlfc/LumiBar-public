@@ -69,8 +69,12 @@ final class Spectrum {
     @ObservationIgnored private var running = false
     private(set) var hasActiveInput = false
     @ObservationIgnored private var analyzer: Analyzer?
+    @ObservationIgnored private var lastFrame = Array(repeating: 0.0, count: 24)
 
-    var levels: [Double] { analyzer?.levels ?? Array(repeating: 0, count: 8) }
+    var levels: [Double] {
+        if let frame = analyzer?.levels { lastFrame = frame }
+        return lastFrame
+    }
 
     func refreshInputAvailability() {
         if !hasActiveInput, analyzer?.hasProducedFrame == true { hasActiveInput = true }
@@ -142,72 +146,110 @@ final class Spectrum {
         device = kAudioObjectUnknown
         tap = kAudioObjectUnknown
         analyzer = nil
+        lastFrame = Array(repeating: 0, count: lastFrame.count)
     }
 }
 
-// The Core Audio callback owns the FFT buffers. The view reads the packed levels atomically.
+// The audio callback owns all FFT buffers and publishes complete frames without taking a lock.
 private final class Analyzer: @unchecked Sendable {
-    private static let count = 2048
+    private static let count = 4096
+    private static let step = 1024
+    private static let bandCount = 24
     private let setup: FFTSetup
     private let window: [Float]
     private let bands: [Range<Int>]
-    private let packed = Atomic<UInt64>(0)
+    private let generation = Atomic<UInt64>(0)
+    private let low = Atomic<UInt64>(0)
+    private let mid = Atomic<UInt64>(0)
+    private let high = Atomic<UInt64>(0)
     private let producedFrame = Atomic<Bool>(false)
+    private var input = [Float](repeating: 0, count: count)
     private var real = [Float](repeating: 0, count: count)
     private var imaginary = [Float](repeating: 0, count: count)
     private var cursor = 0
+    private var untilFrame = count
+    private var publishedGeneration: UInt64 = 0
     private var publishedFirstFrame = false
 
     init?(sampleRate: Double) {
-        guard sampleRate > 0, let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2)) else { return nil }
+        guard sampleRate.isFinite, sampleRate > 90, let setup = vDSP_create_fftsetup(12, FFTRadix(kFFTRadix2)) else { return nil }
         self.setup = setup
         window = (0..<Self.count).map { Float(0.5 - 0.5 * cos(2 * .pi * Double($0) / Double(Self.count - 1))) }
-        bands = (0..<8).map { band in
-            let low = 45 * pow(16000.0 / 45, Double(band) / 8)
-            let high = 45 * pow(16000.0 / 45, Double(band + 1) / 8)
-            let start = min(Self.count / 2 - 1, max(1, Int(ceil(low * Double(Self.count) / sampleRate))))
-            let end = min(Self.count / 2, max(start + 1, Int(ceil(high * Double(Self.count) / sampleRate))))
-            return start..<end
+        let topBin = Self.count / 2
+        let upperFrequency = min(16_000, sampleRate / 2)
+        let binScale = Double(Self.count) / sampleRate
+        var edge = min(topBin - Self.bandCount, max(1, Int(ceil(45 * binScale))))
+        var ranges: [Range<Int>] = []
+        for band in 0..<Self.bandCount {
+            let frequency = 45 * pow(upperFrequency / 45, Double(band + 1) / Double(Self.bandCount))
+            let end = min(topBin - (Self.bandCount - band - 1), max(edge + 1, Int(ceil(frequency * binScale))))
+            ranges.append(edge..<end)
+            edge = end
         }
+        bands = ranges
     }
 
     deinit { vDSP_destroy_fftsetup(setup) }
 
     var hasProducedFrame: Bool { producedFrame.load(ordering: .acquiring) }
 
-    var levels: [Double] {
-        let snapshot = packed.load(ordering: .relaxed)
-        return (0..<8).map { Double((snapshot >> ($0 * 8)) & 255) / 255 }
+    var levels: [Double]? {
+        for _ in 0..<3 {
+            let version = generation.load(ordering: .sequentiallyConsistent)
+            guard version.isMultiple(of: 2) else { continue }
+            let words = [low.load(ordering: .sequentiallyConsistent),
+                         mid.load(ordering: .sequentiallyConsistent),
+                         high.load(ordering: .sequentiallyConsistent)]
+            if generation.load(ordering: .sequentiallyConsistent) == version {
+                return words.flatMap { word in (0..<8).map { Double((word >> ($0 * 8)) & 255) / 255 } }
+            }
+        }
+        return nil
     }
 
     func add(_ samples: UnsafeBufferPointer<Float>) {
         for sample in samples {
-            real[cursor] = sample.isFinite ? sample * window[cursor] : 0
-            imaginary[cursor] = 0
-            cursor += 1
-            if cursor == Self.count {
+            input[cursor] = sample.isFinite ? sample : 0
+            cursor = (cursor + 1) & (Self.count - 1)
+            untilFrame -= 1
+            if untilFrame == 0 {
                 analyze()
-                cursor = 0
+                untilFrame = Self.step
             }
         }
     }
 
     private func analyze() {
+        for index in 0..<Self.count {
+            real[index] = input[(cursor + index) & (Self.count - 1)] * window[index]
+            imaginary[index] = 0
+        }
         real.withUnsafeMutableBufferPointer { real in
             imaginary.withUnsafeMutableBufferPointer { imaginary in
                 var values = DSPSplitComplex(realp: real.baseAddress!, imagp: imaginary.baseAddress!)
-                vDSP_fft_zip(setup, &values, 1, 11, FFTDirection(FFT_FORWARD))
+                vDSP_fft_zip(setup, &values, 1, 12, FFTDirection(FFT_FORWARD))
             }
         }
-        var frame: UInt64 = 0
+        var frame = (low: UInt64(0), mid: UInt64(0), high: UInt64(0))
         for (index, band) in bands.enumerated() {
             var power: Float = 0
             for bin in band { power = max(power, real[bin] * real[bin] + imaginary[bin] * imaginary[bin]) }
             let decibels = 20 * log10(sqrt(power) / Float(Self.count) + 1e-9)
             let level = max(0, min(1, (decibels + 75) / 65))
-            frame |= UInt64(level * 255) << (index * 8)
+            let bits = UInt64(level * 255) << ((index % 8) * 8)
+            switch index {
+            case 0..<8: frame.low |= bits
+            case 8..<16: frame.mid |= bits
+            default: frame.high |= bits
+            }
         }
-        packed.store(frame, ordering: .relaxed)
+        publishedGeneration &+= 1
+        generation.store(publishedGeneration, ordering: .sequentiallyConsistent)
+        low.store(frame.low, ordering: .sequentiallyConsistent)
+        mid.store(frame.mid, ordering: .sequentiallyConsistent)
+        high.store(frame.high, ordering: .sequentiallyConsistent)
+        publishedGeneration &+= 1
+        generation.store(publishedGeneration, ordering: .sequentiallyConsistent)
         if !publishedFirstFrame {
             producedFrame.store(true, ordering: .releasing)
             publishedFirstFrame = true

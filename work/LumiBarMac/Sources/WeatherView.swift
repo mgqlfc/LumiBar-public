@@ -124,7 +124,8 @@ final class WeatherFlyoutLayout {
     var phase: Phase = .quick
     var returnStage: FlyoutReturnStage?
     var detailSize = CGSize.zero
-    var showingDataCenter = false
+    var dataCenterAnchor: DataCenterAnchor?
+    var showingDataCenter: Bool { dataCenterAnchor != nil }
     var isDismissing = false
     var hasMeasuredForecast = false
     @ObservationIgnored private var plotPointers: [WeakPlotPointer] = []
@@ -166,33 +167,32 @@ struct WeatherView: View {
     @ViewState private var searching = false
     @ViewState private var showSources = false
     @ViewState private var cityScrollEdges = CityScrollEdges()
-    @ViewState private var localShowingDataCenter = false
+    @ViewState private var localDataCenterAnchor: DataCenterAnchor?
     @ViewState private var topHeaderHeight: CGFloat = 0
     @ViewState private var mainScrollHeight: CGFloat = 0
     @ViewState private var mainCanScroll = false
     @ViewState private var bottomBarHeight: CGFloat = 0
     @ViewState private var lastReportedHeight: CGFloat = 0
-    @ViewState private var dataCenterInitialAnchor: DataCenterAnchor = .trend
+    private var dataCenterAnchor: DataCenterAnchor? {
+        if let flyout { return flyout.dataCenterAnchor }
+        return localDataCenterAnchor
+    }
 
     private var showingDataCenter: Bool {
-        flyout?.showingDataCenter ?? localShowingDataCenter
+        dataCenterAnchor != nil
     }
 
-    private func openDataCenter(at anchor: DataCenterAnchor = .trend) {
-        dataCenterInitialAnchor = anchor
-        setShowingDataCenter(true)
-    }
-
-    private func setShowingDataCenter(_ open: Bool) {
+    private func setDataCenterAnchor(_ anchor: DataCenterAnchor?) {
         let animation: Animation? = reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88)
-        if open {
+        if anchor != nil {
             searching = false
             showSources = false
             alertWindowChanged(nil)
         }
         withAnimation(animation) {
-            if let flyout { flyout.showingDataCenter = open }
-            else { localShowingDataCenter = open }
+            // Publish the destination and open the page in the same update.
+            if let flyout { flyout.dataCenterAnchor = anchor }
+            else { localDataCenterAnchor = anchor }
         }
     }
 
@@ -245,8 +245,16 @@ struct WeatherView: View {
         }
         .frame(width: width, height: height, alignment: .top)
         .onChange(of: flyout?.isDismissing == true) { _, dismissing in
-            if dismissing { showSources = false }
+            if dismissing { resetDetailOverlays() }
         }
+        .onChange(of: flyout?.returnStage) { _, stage in
+            if stage == .movingGlass { resetDetailOverlays() }
+        }
+    }
+
+    private func resetDetailOverlays() {
+        searching = false
+        showSources = false
     }
 
     private var topInset: CGFloat { flyout == nil ? FlyoutChrome.inset : 0 }
@@ -262,7 +270,8 @@ struct WeatherView: View {
     }
 
     private var detailBody: some View {
-        let inDataCenter = showingDataCenter && (model.weather != nil || holdsForecastSize)
+        let entryAnchor = needsCity ? nil : dataCenterAnchor
+        let inDataCenter = entryAnchor != nil
         let showsBottomBar = !inDataCenter && (model.weather != nil || holdsForecastSize) &&
             WeatherDetailItem.readings.contains(where: model.showsDetail)
 
@@ -272,7 +281,8 @@ struct WeatherView: View {
                 header(inDataCenter: inDataCenter)
                 if searching || (model.city == nil && !needsCity) {
                     WeatherCitySearch(model: model, autofocus: flyout == nil ||
-                        (flyout?.phase == .details && flyout?.returnStage == nil)) { city in
+                        (flyout?.phase == .details && flyout?.returnStage == nil),
+                        resultsHeightLimit: min(200, max(54, (flyout?.detailSize.height ?? 560) * 0.36))) { city in
                         model.saveAndSelect(city)
                         searching = false
                     }
@@ -290,11 +300,18 @@ struct WeatherView: View {
             // slides horizontally between Weather Detail (with bottom bar) and full-height Data Center,
             // automatically closes any open native alert NSPopover, and isolates hidden AX controls.
             ZStack {
-                if inDataCenter, let weather = model.weather {
-                    WeatherDataCenterView(model: model, weather: weather, appearance: appearance,
-                                          flyout: flyout, now: now,
-                                          initialAnchor: dataCenterInitialAnchor)
-                        .transition(reduceMotion ? .identity : .move(edge: .trailing).combined(with: .opacity))
+                if let entryAnchor {
+                    Group {
+                        if let weather = model.weather {
+                            WeatherDataCenterView(model: model, weather: weather, appearance: appearance,
+                                                  flyout: flyout, now: now,
+                                                  initialAnchor: entryAnchor,
+                                                  followsClock: referenceDate == nil)
+                        } else {
+                            dataCenterUnavailable
+                        }
+                    }
+                    .transition(reduceMotion ? .identity : .move(edge: .trailing).combined(with: .opacity))
                 } else {
                     standardDetailBody(showsBottomBar: showsBottomBar)
                         .transition(reduceMotion || holdsForecastSize ? .identity : .move(edge: .leading).combined(with: .opacity))
@@ -308,11 +325,7 @@ struct WeatherView: View {
                 // Single stationary button: stays pinned at exact (trailing: 22, bottom: 19)
                 // and morphs smoothly in-place between Entry and Translucent Floating Return while pages slide!
                 WeatherDataCenterToggleButton(isReturn: inDataCenter, appearance: appearance) {
-                    if inDataCenter {
-                        setShowingDataCenter(false)
-                    } else {
-                        openDataCenter(at: .trend)
-                    }
+                    setDataCenterAnchor(inDataCenter ? nil : .trend)
                 }
                 .padding(.trailing, 22)
                 .padding(.bottom, WeatherDataCenterToggleButton.bottomInset)
@@ -331,11 +344,28 @@ struct WeatherView: View {
             }
         }
         .onChange(of: needsCity) { _, empty in
-            if empty, showingDataCenter { setShowingDataCenter(false) }
+            if empty, showingDataCenter { setDataCenterAnchor(nil) }
         }
         .onChange(of: showingDataCenter) { _, open in
             if open { alertWindowChanged(nil) }
         }
+    }
+
+    private var dataCenterUnavailable: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("气象详情").font(.headline)
+            if model.loading {
+                Label("正在获取当前城市的气象数据…", systemImage: "clock")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                InlineNoticeBanner(kind: .warning, message: model.error ?? "暂无当前城市的气象数据。",
+                                   actionTitle: "重试", action: model.refresh)
+            }
+            Spacer(minLength: WeatherDataCenterToggleButton.scrollClearance)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, 22)
+        .padding(.top, 10)
     }
 
     private func standardDetailBody(showsBottomBar: Bool) -> some View {
@@ -539,7 +569,8 @@ struct WeatherView: View {
     private func weatherAlerts(_ weather: Weather, at date: Date) -> some View {
         let groups = weather.currentAlertGroups(at: date)
         if !groups.isEmpty {
-            WeatherAlertBadges(groups: groups, allowsPopover: flyout?.isDismissing != true && flyout?.returnStage == nil,
+            let ordered = groups.filter { $0.event != "海上大风" } + groups.filter { $0.event == "海上大风" }
+            WeatherAlertBadges(groups: ordered, allowsPopover: flyout?.isDismissing != true && flyout?.returnStage == nil,
                                windowChanged: alertWindowChanged)
         }
     }
@@ -928,13 +959,10 @@ struct WeatherView: View {
     private func aqiStateDot(_ value: Double?) -> (fill: Color, light: Color)? {
         guard let value, value.isFinite, value >= 0 else { return nil }
         let dark = colorScheme == .dark
-        guard let rank = [50.0, 100, 150, 200, 300].firstIndex(where: { value <= $0 }) else {
+        if value > 300 {
             return (.black, dark ? .white.opacity(0.64) : .black.opacity(0.18))
         }
-        let colors: [UInt32] = dark
-            ? [0x82D1A7, 0xE4C76E, 0xF4A067, 0xF58E95, 0xCE9AEB]
-            : [0x257956, 0x8C6B19, 0xB65016, 0xAE3C4A, 0x7C438B]
-        return (Color.rgb(colors[rank]), .clear)
+        return (AirQualityStyle(value, dark: dark).tint, .clear)
     }
 
     private func airCategory(_ weather: Weather) -> String? {
@@ -996,18 +1024,18 @@ struct WeatherView: View {
                     area.addLine(to: CGPoint(x: end.x, y: size.height))
                     area.addLine(to: CGPoint(x: points[0].x, y: size.height))
                     area.closeSubpath()
-                    context.fill(area, with: .linearGradient(Gradient(colors: [temperatureColor(1).opacity(0.18), .clear]),
+                    let warm = WeatherTemperaturePalette.color(at: 1)
+                    context.fill(area, with: .linearGradient(Gradient(colors: [warm.opacity(0.18), warm.opacity(0)]),
                                                              startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
-                    context.stroke(curve, with: .linearGradient(Gradient(colors: [temperatureColor(1), temperatureColor(0.5),
-                                                                                 temperatureColor(0)]),
-                                                                 startPoint: CGPoint(x: 0, y: 23), endPoint: CGPoint(x: 0, y: 48)),
+                    context.stroke(curve, with: .linearGradient(WeatherTemperaturePalette.gradient,
+                                                                 startPoint: CGPoint(x: 0, y: 48), endPoint: CGPoint(x: 0, y: 23)),
                                    style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                 }
                 for (index, pair) in zip(points, entries).enumerated() {
                     let (point, hour) = pair
                     let isCurrent = representsNow && index == 0
                     let dot = Path(ellipseIn: CGRect(x: point.x - 2.5, y: point.y - 2.5, width: 5, height: 5))
-                    let pointColor = temperatureColor((hour.temperature - low) / span)
+                    let pointColor = WeatherTemperaturePalette.color(at: (hour.temperature - low) / span)
                     let center = isCurrent ? pointColor : Color(white: colorScheme == .dark ? 0.22 : 0.96)
                     context.fill(dot, with: .color(center))
                     context.stroke(dot, with: .color(pointColor), lineWidth: 1.25)
@@ -1066,7 +1094,7 @@ struct WeatherView: View {
                 Text("\(items.count) 日天气预报").font(.system(size: 16, weight: .medium))
                 Spacer()
                 if weather.days.count > 5 && model.showsDetail(.dataCenter) {
-                    Button { openDataCenter(at: .tenDay) } label: {
+                    Button { setDataCenterAnchor(.tenDay) } label: {
                         HStack(spacing: 2) {
                             Text("十日详报")
                             Image(systemName: "chevron.right")
@@ -1074,9 +1102,10 @@ struct WeatherView: View {
                         }
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GlassPillButtonStyle())
                     .help("在气象数据中心查看未来 10 天逐日详报与天文历法")
                 }
             }
@@ -1099,8 +1128,7 @@ struct WeatherView: View {
                             let low = (day.min - minTemp) / span
                             let high = (day.max - minTemp) / span
                             Capsule().fill(Color.secondary.opacity(0.12)).overlay(alignment: .leading) {
-                                Capsule().fill(.linearGradient(colors: [temperatureColor(low), temperatureColor((low + high) / 2),
-                                                                        temperatureColor(high)],
+                                Capsule().fill(.linearGradient(WeatherTemperaturePalette.gradient(from: low, to: high),
                                                               startPoint: .leading, endPoint: .trailing))
                                     .frame(width: max(2, proxy.size.width * max(0, high - low)))
                                     .offset(x: proxy.size.width * low)
@@ -1117,16 +1145,6 @@ struct WeatherView: View {
         appearance.styledText(degrees(celsius), size: 14).monospacedDigit()
             .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             .frame(width: width, alignment: .trailing)
-    }
-
-    private func temperatureColor(_ t: Double) -> Color {
-        let x = min(1, max(0, t))
-        let cool = (71.0, 153.0, 255.0), center = (164.0, 151.0, 218.0), warm = (255.0, 165.0, 79.0)
-        let a = x < 0.5 ? cool : center
-        let b = x < 0.5 ? center : warm
-        let f = x < 0.5 ? x * 2 : (x - 0.5) * 2
-        return Color(red: (a.0 + (b.0 - a.0) * f) / 255, green: (a.1 + (b.1 - a.1) * f) / 255,
-                     blue: (a.2 + (b.2 - a.2) * f) / 255)
     }
 
     private func conditions(_ weather: Weather) -> some View {
@@ -1342,49 +1360,40 @@ private let weatherAlertDetailSize = CGSize(width: 300, height: 220)
 private struct WeatherAlertBadges: View {
     private enum Selection: Hashable {
         case event(String)
-        case all
+        case overflow(visibleCount: Int)
+    }
+
+    private struct BadgeBounds: PreferenceKey {
+        static var defaultValue: [Selection: Anchor<CGRect>] { [:] }
+
+        static func reduce(value: inout [Selection: Anchor<CGRect>], nextValue: () -> [Selection: Anchor<CGRect>]) {
+            value.merge(nextValue(), uniquingKeysWith: { first, _ in first })
+        }
     }
 
     let groups: [Weather.AlertGroup]
     let allowsPopover: Bool
     let windowChanged: (NSWindow?) -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @ViewState private var selection: Selection?
-    private let visibleCount = 2
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(groups.prefix(visibleCount)) { group in
-                Button { select(.event(group.id)) } label: {
-                    let shape = RoundedRectangle(cornerRadius: 8)
-                    let tone: Color = switch group.level {
-                    case "red": .red
-                    case "orange": .orange
-                    case "blue": .blue
-                    default: .yellow
-                    }
-                    HStack(spacing: 4) {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(tone)
-                        Text(group.event).lineLimit(1)
-                    }
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 6).padding(.vertical, 4)
-                    .background(tone.opacity(0.10), in: shape)
-                    .contentShape(shape)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(group.event)
-            }
-            if groups.count > visibleCount {
-                Button("+\(groups.count - visibleCount)") { select(.all) }
-                    .buttonStyle(.plain).font(.caption2)
-                    .accessibilityLabel("查看所有天气预警")
+        ViewThatFits(in: .horizontal) {
+            ForEach(Array((0...groups.count).reversed()), id: \.self) { count in
+                badgeRow(visibleCount: count)
             }
         }
-        .background {
-            WeatherAlertPopover(isPresented: allowsPopover && selection != nil, content: alertDetails,
-                                dismiss: { selection = nil }, windowChanged: windowChanged)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+        .backgroundPreferenceValue(BadgeBounds.self) { bounds in
+            GeometryReader { proxy in
+                let target = allowsPopover ? selection.flatMap { bounds[$0] }.map { proxy[$0] } : nil
+                WeatherAlertPopover(target: target, content: alertDetails,
+                                    dismiss: { selection = nil }, windowChanged: windowChanged)
+                    .onChange(of: Set(bounds.keys)) { _, keys in
+                        if let selection, !keys.contains(selection) { self.selection = nil }
+                    }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .onChange(of: groups.map(\.id)) {
             if case let .event(id) = selection, !groups.contains(where: { $0.id == id }) {
@@ -1396,6 +1405,78 @@ private struct WeatherAlertBadges: View {
         }
     }
 
+    private func badgeRow(visibleCount: Int) -> some View {
+        HStack(spacing: 4) {
+            ForEach(groups.prefix(visibleCount)) { group in
+                let item = Selection.event(group.id)
+                Button { select(item) } label: {
+                    badgeLabel(group.event, level: group.level, showsIcon: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(group.event)
+                .anchorPreference(key: BadgeBounds.self, value: .bounds) { [item: $0] }
+            }
+            let hidden = groups.dropFirst(visibleCount)
+            if let highest = hidden.max(by: { $0.severityRank < $1.severityRank }) {
+                let hiddenCount = groups.count - visibleCount
+                let item = Selection.overflow(visibleCount: visibleCount)
+                Button { select(item) } label: {
+                    badgeLabel(visibleCount == 0 ? "预警" : "+\(hiddenCount)",
+                               level: highest.level, showsIcon: visibleCount == 0)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看折叠的天气预警")
+                .help("查看折叠的 \(hiddenCount) 类天气预警")
+                .anchorPreference(key: BadgeBounds.self, value: .bounds) { [item: $0] }
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func badgeLabel(_ title: String, level: String, showsIcon: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8)
+        let palette = colors(for: level)
+        return HStack(spacing: 4) {
+            if showsIcon {
+                if let mark = palette.iconMark {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(mark, palette.icon)
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(palette.icon)
+                }
+            }
+            Text(title).foregroundStyle(showsIcon ? palette.text : palette.count).lineLimit(1)
+        }
+        .font(.system(size: 10, weight: .semibold))
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(palette.fill, in: shape)
+        .contentShape(shape)
+    }
+
+    private func colors(for level: String) -> (iconMark: Color?, icon: Color, text: Color, count: Color, fill: Color) {
+        if colorScheme == .dark {
+            let tone: Color = switch level {
+            case "red": .red
+            case "orange": .orange
+            case "blue": .blue
+            default: .yellow
+            }
+            return (nil, tone, .primary, tone, tone.opacity(0.10))
+        }
+
+        let (mark, signal, textInk, countInk, fillAlpha): (Color, UInt32, UInt32, UInt32, Double) = switch level {
+        case "red": (.white, 0xD92D20, 0x321918, 0xB42318, 0.11)
+        case "orange": (.white, 0xE06208, 0x342114, 0xA64602, 0.12)
+        case "blue": (.white, 0x1565C0, 0x122638, 0x1456A0, 0.11)
+        default: (.rgb(0x3B2D00), 0xF5C400, 0x332E08, 0x785900, 0.17)
+        }
+        let icon = Color.rgb(signal)
+        return (mark, icon, .rgb(textInk), .rgb(countInk), icon.opacity(fillAlpha))
+    }
+
     private func select(_ next: Selection) {
         selection = selection == next ? nil : next
     }
@@ -1403,7 +1484,7 @@ private struct WeatherAlertBadges: View {
     private var alertDetails: some View {
         let notices: [Weather.Alert] = switch selection {
         case let .event(id): groups.first(where: { $0.id == id })?.notices ?? []
-        case .all: groups.flatMap(\.notices)
+        case let .overflow(visibleCount): groups.dropFirst(visibleCount).flatMap(\.notices)
         case nil: []
         }
         return ScrollView {
@@ -1427,10 +1508,10 @@ private struct WeatherAlertBadges: View {
     }
 }
 
-// The badges and the content share one native popover. Its outside-click rule
-// includes the entire badge row so a click can switch the displayed warning.
+// Position the popover at the selected badge. The row still participates in
+// outside-click handling so another badge can take over on a single click.
 private struct WeatherAlertPopover<Content: View>: NSViewRepresentable {
-    let isPresented: Bool
+    let target: CGRect?
     let content: Content
     let dismiss: () -> Void
     let windowChanged: (NSWindow?) -> Void
@@ -1444,68 +1525,123 @@ private struct WeatherAlertPopover<Content: View>: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.onDismiss = dismiss
         coordinator.onWindowChange = windowChanged
-        coordinator.popover.animates = !reduceMotion
-        if isPresented, anchor.window != nil {
-            coordinator.present(AnyView(content.environment(\.colorScheme, scheme)), from: anchor)
-        } else {
-            coordinator.close()
-        }
+        let request = target.map { ($0, AnyView(content.environment(\.colorScheme, scheme))) }
+        coordinator.update(request, anchor: anchor, animates: !reduceMotion)
     }
 
     static func dismantleNSView(_ anchor: NSView, coordinator: Coordinator) {
-        coordinator.close()
+        coordinator.invalidate()
     }
 
     private final class Anchor: NSView {
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 
-    @MainActor final class Coordinator {
+    @MainActor final class Coordinator: NSObject, NSPopoverDelegate {
         var onDismiss: () -> Void = {}
         var onWindowChange: (NSWindow?) -> Void = { _ in }
-        let popover = NSPopover()
+        private let popover = NSPopover()
+        private weak var anchor: NSView?
+        private var request: (target: CGRect, content: AnyView)?
         private var host: NSHostingController<AnyView>?
         private var monitor: Any?
+        private var isClosing = false
 
-        func present(_ content: AnyView, from anchor: NSView) {
-            popover.appearance = anchor.effectiveAppearance
-            if let host, popover.isShown {
-                host.rootView = content
+        override init() {
+            super.init()
+            popover.delegate = self
+            popover.behavior = .applicationDefined
+        }
+
+        func update(_ request: (target: CGRect, content: AnyView)?, anchor: NSView, animates: Bool) {
+            self.anchor = anchor
+            self.request = request
+            popover.animates = animates
+            synchronizePresentation()
+        }
+
+        func invalidate() {
+            request = nil
+            anchor = nil
+            synchronizePresentation()
+            removeMonitor()
+            onWindowChange(nil)
+        }
+
+        private func synchronizePresentation() {
+            // AppKit can still report a closing popover as shown. Keep the latest
+            // request and wait until its native window has actually closed.
+            guard !isClosing else { return }
+            guard let request, let anchor, anchor.window?.isVisible == true,
+                  !anchor.bounds.isEmpty, !request.target.isEmpty else {
+                if popover.isShown {
+                    isClosing = true
+                    // Release the hit target before the next rapid badge click.
+                    let animateOpening = popover.animates
+                    popover.animates = false
+                    popover.close()
+                    popover.animates = animateOpening
+                }
                 return
             }
-            let hosting = NSHostingController(rootView: content)
+
+            let target = CGRect(x: request.target.minX, y: anchor.bounds.height - request.target.maxY,
+                                width: request.target.width, height: request.target.height)
+            popover.appearance = anchor.effectiveAppearance
+            if let host, popover.isShown {
+                host.rootView = request.content
+                popover.positioningRect = target
+                return
+            }
+
+            let hosting = NSHostingController(rootView: request.content)
             host = hosting
             popover.contentViewController = hosting
             popover.contentSize = weatherAlertDetailSize
-            popover.behavior = .applicationDefined
-            popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+            popover.show(relativeTo: target, of: anchor, preferredEdge: .minY)
+            guard popover.isShown else { return }
             onWindowChange(hosting.view.window)
-            if monitor == nil {
-                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self, weak anchor] event in
-                    guard let self, let anchor else { return event }
-                    let insidePopover = event.window != nil && event.window === self.host?.view.window
-                    let insideParent = event.window != nil && event.window === anchor.window
-                    if event.type == .keyDown {
-                        if event.keyCode == 53, insidePopover || insideParent {
-                            self.onDismiss()
-                            return nil
-                        }
-                    } else if !insidePopover && !(insideParent && anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil))) {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self, weak anchor] event in
+                guard let self, let anchor else { return event }
+                let insidePopover = event.window != nil && event.window === self.host?.view.window
+                let insideParent = event.window != nil && event.window === anchor.window
+                if event.type == .keyDown {
+                    if event.keyCode == 53, insidePopover || insideParent {
                         self.onDismiss()
+                        return nil
                     }
-                    return event
+                } else if !insidePopover && !(insideParent && anchor.bounds.contains(anchor.convert(event.locationInWindow, from: nil))) {
+                    self.onDismiss()
                 }
+                return event
             }
         }
 
-        func close() {
+        func popoverDidShow(_ notification: Notification) {
+            if !isClosing { onWindowChange(host?.view.window) }
+        }
+
+        func popoverWillClose(_ notification: Notification) {
+            removeMonitor()
+            if !isClosing {
+                isClosing = true
+                request = nil
+                onDismiss()
+            }
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            isClosing = false
+            host = nil
+            onWindowChange(nil)
+            Task { @MainActor [weak self] in self?.synchronizePresentation() }
+        }
+
+        private func removeMonitor() {
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
             }
-            guard popover.isShown else { return }
-            onWindowChange(nil)
-            popover.close()
         }
     }
 }
@@ -1514,6 +1650,7 @@ struct WeatherCitySearch: View {
     let model: WeatherModel
     var canSelect: (City) -> Bool = { _ in true }
     var autofocus = true
+    var resultsHeightLimit: CGFloat = 200
     let select: (City) -> Void
     @ViewState private var term = ""
     @ViewState private var remoteResults: [City] = []
@@ -1562,22 +1699,16 @@ struct WeatherCitySearch: View {
                     }
                 Button("搜索", action: runSearch).disabled(query.isEmpty)
             }
-            ForEach((localResults + remoteResults).uniqued()) { city in
-                let selectable = canSelect(city)
-                Button {
-                    resetSearch()
-                    term = ""
-                    select(city)
-                } label: {
-                    HStack {
-                        Text(city.name).fontWeight(.medium)
-                        if let region = city.region { Text(region).foregroundStyle(.secondary).lineLimit(1) }
-                        Spacer()
-                        Image(systemName: selectable ? "arrow.up.left" : "checkmark").foregroundStyle(.secondary)
-                    }.padding(.vertical, 5).contentShape(Rectangle())
+            let cities = (localResults + remoteResults).uniqued()
+            if !cities.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    resultRows(cities)
+                    ScrollView {
+                        resultRows(cities)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .buttonStyle(.plain)
-                .disabled(!selectable)
+                .frame(maxHeight: resultsHeightLimit, alignment: .topLeading)
             }
             if let searchStatus { Text(searchStatus).font(.caption).foregroundStyle(.secondary) }
         }
@@ -1590,6 +1721,28 @@ struct WeatherCitySearch: View {
             if submittedQuery != value { resetSearch() }
         }
         .onDisappear { resetSearch() }
+    }
+
+    private func resultRows(_ cities: [City]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(cities) { city in
+                let selectable = canSelect(city)
+                Button {
+                    resetSearch()
+                    term = ""
+                    select(city)
+                } label: {
+                    HStack {
+                        Text(city.name).fontWeight(.medium).lineLimit(1)
+                        if let region = city.displayRegion { Text(region).foregroundStyle(.secondary).lineLimit(1) }
+                        Spacer()
+                        Image(systemName: selectable ? "arrow.up.left" : "checkmark").foregroundStyle(.secondary)
+                    }.padding(.vertical, 5).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!selectable)
+            }
+        }
     }
 
     private func runSearch() {

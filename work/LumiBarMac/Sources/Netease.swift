@@ -49,6 +49,7 @@ actor NeteaseBridge {
 
     private struct PlayerView {
         let progress: Progress?
+        let positionSlider: AXUIElement?
         let controls: [AXUIElement]
         let track: CatalogTrack?
     }
@@ -81,7 +82,58 @@ actor NeteaseBridge {
     private var accessibilityActivated = false
     private var queueCache: (url: URL, date: Date, tracks: [CatalogTrack])?
 
-    func read(pid: pid_t, trusted: Bool, menuBarPID: pid_t? = nil) -> Track? {
+    func sampleLocalPlayback(for current: Track, trusted: Bool) -> (playing: Bool?, track: Track?) {
+        let live = trusted ? read(pid: current.pid, trusted: true, localPlayerOnly: true) : nil
+        if let live { return (live.playing, live) }
+        if trusted, let playing = controlState(in: controls(application(current.pid))) {
+            return (playing, nil)
+        }
+        let output = AudioPlayback.applicationObjects(pid: current.pid, bundleID: Player.netease.rawValue)
+        let beforeEnd = current.duration <= 0 || current.position(at: .now) < current.duration
+        return (beforeEnd && AudioPlayback.hasOutput(output) ? true : nil, nil)
+    }
+
+    func sendLocal(_ command: SystemMedia.Command, to current: Track, trusted: Bool) -> Bool {
+        guard trusted, current.player == .netease, current.pid > 0, !Task.isCancelled else { return false }
+        let app = application(current.pid)
+        let items = controls(app)
+        if case .seek(let seconds) = command {
+            guard seconds.isFinite, current.duration.isFinite, current.duration > 0,
+                  (0...current.duration).contains(seconds),
+                  let view = playerView(app, catalog: readHistory().map(\.track) + queueTracks()),
+                  let song = view.track, let slider = view.positionSlider, let progress = view.progress,
+                  Self.matchesRecording(current, makeTrack(song, progress: progress, history: [],
+                                                            now: .now, pid: current.pid, playing: current.playing)),
+                  seconds <= progress.duration, !Task.isCancelled else { return false }
+            var settable = DarwinBoolean(false)
+            guard AXUIElementIsAttributeSettable(slider, kAXValueAttribute as CFString, &settable) == .success,
+                  settable.boolValue else { return false }
+            return AXUIElementSetAttributeValue(slider, kAXValueAttribute as CFString, NSNumber(value: seconds)) == .success
+        }
+        let names: [String]
+        switch command {
+        case .playPause:
+            let desired = !current.playing
+            if let playing = controlState(in: items), playing == desired { return true }
+            names = desired ? Self.playNames : Self.pauseNames
+        case .next: names = Self.nextNames
+        case .previous: names = Self.previousNames
+        case .seek: return false
+        }
+        guard let item = item(named: names, in: items), enabled(item), !Task.isCancelled else { return false }
+        return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+    }
+
+    nonisolated static func matchesRecording(_ first: Track, _ second: Track) -> Bool {
+        if let firstID = first.catalogID, let secondID = second.catalogID { return firstID == secondID }
+        let normalize = LyricRecording.identity
+        return normalize(first.title) == normalize(second.title)
+            && (first.duration <= 0 || abs(first.duration - second.duration) < 2)
+            && (first.artist.isEmpty || second.artist.isEmpty || normalize(first.artist) == normalize(second.artist))
+            && (first.album.isEmpty || second.album.isEmpty || normalize(first.album) == normalize(second.album))
+    }
+
+    func read(pid: pid_t, trusted: Bool, menuBarPID: pid_t? = nil, localPlayerOnly: Bool = false) -> Track? {
         let now = Date.now
         let app = application(pid)
         if trusted && !accessibilityActivated {
@@ -98,15 +150,20 @@ actor NeteaseBridge {
         let items = trusted ? controls(app) : []
         let view = trusted ? playerView(app, catalog: catalog) : nil
         let available = items + (view?.controls ?? [])
-        let pause = item(named: Self.pauseNames, in: available)
-        let play = item(named: Self.playNames, in: available)
-        let state = pause.flatMap { enabled($0) ? true : nil } ?? play.map { _ in false }
+        let state = controlState(in: available)
         let playback = AudioPlayback.applicationObjects(pid: pid, bundleID: Player.netease.rawValue)
         let hasAudio = AudioPlayback.hasOutput(playback)
         let progress = view?.progress
         let inferred = playStateFromProgress(progress, previous: lastTrack, pid: pid)
-        let playing = state ?? inferred ?? hasAudio
+        let playing = state ?? (localPlayerOnly && hasAudio ? true : inferred ?? hasAudio)
         lastProgress = progress
+
+        if localPlayerOnly {
+            guard let song = view?.track else { return nil }
+            let track = makeTrack(song, progress: progress, history: history, now: now, pid: pid, playing: playing)
+            lastTrack = track
+            return track
+        }
 
         if systemMenu?.0 != menuBarPID {
             systemMenu = menuBarPID.map { pid in
@@ -304,6 +361,12 @@ actor NeteaseBridge {
         }
     }
 
+    private func controlState(in items: [AXUIElement]) -> Bool? {
+        if let pause = item(named: Self.pauseNames, in: items), enabled(pause) { return true }
+        if let play = item(named: Self.playNames, in: items), enabled(play) { return false }
+        return nil
+    }
+
     private func playerView(_ app: AXUIElement, catalog: [CatalogTrack]) -> PlayerView? {
         if let cachedBar {
             let current = scan(cachedBar, catalog: catalog)
@@ -361,7 +424,8 @@ actor NeteaseBridge {
 
     private func scan(_ root: AXUIElement, catalog: [CatalogTrack]) -> PlayerView {
         var progress: Progress?
-        var slider: Progress?
+        var sliders: [(progress: Progress, node: AXUIElement)] = []
+        var positionSlider: AXUIElement?
         var labels: [String] = []
         var clocks: [Double] = []
         var buttons: [AXUIElement] = []
@@ -374,7 +438,7 @@ actor NeteaseBridge {
                 let maximum = (attribute(node, kAXMaxValueAttribute) as? NSNumber)?.doubleValue
                 if let position, let maximum, maximum.isFinite, (15...86400).contains(maximum),
                    position.isFinite, (0...maximum).contains(position) {
-                    slider = .init(position: position, duration: maximum)
+                    sliders.append((.init(position: position, duration: maximum), node))
                 }
                 continue
             }
@@ -397,13 +461,21 @@ actor NeteaseBridge {
         if progress == nil, clocks.count == 2, clocks[1] > 0, clocks[0] <= clocks[1] {
             progress = .init(position: clocks[0], duration: clocks[1])
         }
-        if let old = progress, let slider, abs(old.duration - slider.duration) < 2 { progress = slider }
+        let slider = sliders.last
+        if let old = progress, let slider, abs(old.duration - slider.progress.duration) < 2 {
+            progress = slider.progress
+            if sliders.count == 1, abs(old.position - slider.progress.position) < 2 {
+                positionSlider = slider.node
+            }
+        }
         let candidate = Self.matchTrack(labels: labels, duration: progress?.duration, catalog: catalog)
         if progress == nil, let slider, let candidate,
-           abs(slider.duration - Double(candidate.duration) / 1000) < 2 {
-            progress = slider
+           abs(slider.progress.duration - Double(candidate.duration) / 1000) < 2 {
+            progress = slider.progress
+            let seekLabels = ["播放进度", "播放进度条", "歌曲进度", "Playback progress", "Seek"]
+            positionSlider = item(named: seekLabels, in: [slider.node])
         }
-        return .init(progress: progress, controls: buttons, track: candidate)
+        return .init(progress: progress, positionSlider: positionSlider, controls: buttons, track: candidate)
     }
 
     private static func normalizedText(_ value: String) -> String {

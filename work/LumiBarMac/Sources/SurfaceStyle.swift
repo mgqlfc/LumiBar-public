@@ -44,13 +44,14 @@ private struct NativeOverlayScrollIndicator: NSViewRepresentable {
 
 struct FlyoutChrome: ViewModifier {
     nonisolated static let inset: CGFloat = 16
+    nonisolated static let cornerRadius: CGFloat = 12
     let appearance: AppearanceModel
     var hasShadow = true
     var topInset = FlyoutChrome.inset
     @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 12)
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius)
         let surface = content
             .background(shape.fill(appearance.tint(scheme)))
             .clipShape(shape)
@@ -496,15 +497,18 @@ struct WeatherCapsuleLightRasterizer {
         self.secondary = secondary
     }
 
-    func draw(in rect: CGRect, time: TimeInterval?, context: CGContext) {
-        let light = WeatherCapsuleLightGeometry(size: rect.size, time: time)
-        func point(_ center: UnitPoint) -> CGPoint {
-            CGPoint(x: rect.minX + rect.width * center.x, y: rect.maxY - rect.height * center.y)
-        }
+    func drawBase(in rect: CGRect, context: CGContext) {
         context.setFillColor(background)
         context.fill(rect)
         context.drawLinearGradient(linear, start: CGPoint(x: rect.minX, y: rect.maxY),
                                    end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+    }
+
+    func drawGlow(in rect: CGRect, time: TimeInterval?, context: CGContext) {
+        let light = WeatherCapsuleLightGeometry(size: rect.size, time: time)
+        func point(_ center: UnitPoint) -> CGPoint {
+            CGPoint(x: rect.minX + rect.width * center.x, y: rect.maxY - rect.height * center.y)
+        }
         let focus = point(light.primary)
         context.drawRadialGradient(primary, startCenter: focus, startRadius: 0, endCenter: focus,
                                    endRadius: light.primaryRadius, options: [])

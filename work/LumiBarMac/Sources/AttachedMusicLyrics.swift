@@ -242,6 +242,8 @@ struct LyricTypography: Equatable {
 }
 
 struct AttachedLyricRow: View {
+    static let releaseDuration = 0.36
+
     let line: Lyric
     let track: Track
     let offset: Double
@@ -249,6 +251,7 @@ struct AttachedLyricRow: View {
     let width: CGFloat
     let style: AttachedLyricsStyle
     let active: Bool
+    let releaseStart: Double?
     let frozen: Bool
     @ViewState private var originalLayout = AttachedLyricLayoutCache()
     @ViewState private var translationLayout = AttachedLyricLayoutCache()
@@ -261,22 +264,28 @@ struct AttachedLyricRow: View {
                                                             width: width, balances: style.options.splitLongLines,
                                                             chineseFont: style.translationChineseFont)
         }
-        let tracksWords = active && style.options.karaoke && original.hasWordTiming
+        let showsHighlight = active || releaseStart != nil
+        let tracksWords = showsHighlight && style.options.karaoke && original.hasWordTiming
+        let samplesPosition = tracksWords || releaseStart != nil
 
-        VStack(alignment: .leading, spacing: 4) {
-            if tracksWords {
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !track.playing || frozen)) { _ in
-                    let position = track.lyricPosition(offset: calibration + offset, frozen: frozen)
-                    VStack(alignment: .leading, spacing: 4) {
-                        row(original, color: style.sung, unsung: style.unsung, focus: position)
-                        if let translated {
-                            row(translated, color: style.translationInk(sungFraction: original.sungFraction(at: position)))
-                        }
-                    }
-                }
+        // Keep the Canvas and its layout alive when the singing row changes.
+        return TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !samplesPosition || !track.playing || frozen)) { _ in
+            let playhead = samplesPosition ? track.lyricPosition(offset: calibration + offset, frozen: frozen) : nil
+            let position = tracksWords ? releaseStart ?? playhead : nil
+            let highlight = if let releaseStart, let playhead {
+                Self.releasedHighlight(elapsed: playhead - releaseStart)
             } else {
-                row(original, color: style.original, fullLineHighlight: active)
-                if let translated { row(translated, color: style.translationInk(sungFraction: active ? 1 : 0)) }
+                active ? 1.0 : 0
+            }
+            let sungInk = tracksWords ? releasing(style.sung, fraction: highlight) : style.original
+            let remainingInk = tracksWords ? releasing(style.unsung, fraction: highlight) : nil
+            let translationProgress = (position.map { original.sungFraction(at: $0) } ?? 1) * highlight
+            VStack(alignment: .leading, spacing: 4) {
+                row(original, color: sungInk, unsung: remainingInk, focus: position,
+                    fullLineHighlight: showsHighlight && !tracksWords, highlightOpacity: highlight)
+                if let translated {
+                    row(translated, color: style.translationInk(sungFraction: translationProgress))
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -284,19 +293,31 @@ struct AttachedLyricRow: View {
         .accessibilityLabel([line.text, style.options.showTranslation ? line.translation : nil].compactMap { $0 }.joined(separator: "\n"))
     }
 
+    static func releasedHighlight(elapsed: Double) -> Double {
+        let progress = min(1, max(0, elapsed / releaseDuration))
+        return 1 - progress * progress * (3 - 2 * progress)
+    }
+
+    private func releasing(_ ink: NSColor, fraction: Double) -> NSColor {
+        guard releaseStart != nil else { return ink }
+        return style.original.blended(withFraction: fraction, of: ink) ?? style.original
+    }
+
     private func row(_ drawing: AttachedLyricDrawing, color: NSColor, unsung: NSColor? = nil,
-                     focus: Double? = nil, fullLineHighlight: Bool = false) -> some View {
+                     focus: Double? = nil, fullLineHighlight: Bool = false,
+                     highlightOpacity: Double = 1) -> some View {
         Canvas { context, size in
             context.withCGContext { cg in
                 drawing.draw(in: cg, height: size.height, color: color, unsung: unsung, position: focus,
-                             shadow: style.shadow)
+                             shadow: style.shadow, highlightOpacity: highlightOpacity)
             }
         }
         .frame(height: drawing.height)
         .overlay {
-            if style.hdr, fullLineHighlight || focus.map({ drawing.sungFraction(at: $0) > 0 }) == true {
+            if style.hdr, highlightOpacity > 0, fullLineHighlight || focus.map({ drawing.sungFraction(at: $0) > 0 }) == true {
                 ExpandedHDRLyricInk(drawing: drawing, size: CGSize(width: width, height: drawing.height),
                                     color: style.sung, position: focus)
+                    .opacity(highlightOpacity)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -433,7 +454,8 @@ struct AttachedLyricDrawing {
         height = max(1, fragments.reduce(0) { $0 + $1.height })
     }
 
-    func draw(in context: CGContext, height: CGFloat, color: NSColor, unsung: NSColor?, position: Double?, shadow: Double) {
+    func draw(in context: CGContext, height: CGFloat, color: NSColor, unsung: NSColor?, position: Double?,
+              shadow: Double, highlightOpacity: Double = 1) {
         context.saveGState()
         context.translateBy(x: 0, y: height)
         context.scaleBy(x: 1, y: -1)
@@ -452,8 +474,9 @@ struct AttachedLyricDrawing {
             context.textPosition = origin
             CTLineDraw(fragment.line, context)
             context.restoreGState()
-            if let position {
-                paintSung(fragment, baseline: origin, bottom: y, in: context, ink: color.cgColor, at: position)
+            if let position, highlightOpacity > 0 {
+                let highlight = color.withAlphaComponent(color.alphaComponent * highlightOpacity)
+                paintSung(fragment, baseline: origin, bottom: y, in: context, ink: highlight.cgColor, at: position)
             }
         }
         context.restoreGState()

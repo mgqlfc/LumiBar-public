@@ -11,6 +11,98 @@ enum DataCenterAnchor: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+// Move the native scroll view at the cadence of the screen hosting this panel.
+@MainActor private final class WeatherDirectoryScroll: NSObject {
+    private var markers: [DataCenterAnchor: NSView] = [:]
+    private var link: CADisplayLink?
+    private var step: ((CADisplayLink) -> Void)?
+    let duration: TimeInterval = 0.38
+    var isRunning: Bool { link != nil }
+
+    func register(_ marker: NSView, at anchor: DataCenterAnchor) {
+        markers[anchor] = marker
+    }
+
+    func unregister(_ marker: NSView, at anchor: DataCenterAnchor) {
+        if markers[anchor] === marker { markers[anchor] = nil }
+    }
+
+    func move(to anchor: DataCenterAnchor) -> Bool {
+        stop()
+        guard let marker = markers[anchor], let scroll = marker.enclosingScrollView,
+              let screen = scroll.window?.screen else { return false }
+        let clip = scroll.contentView
+        let origin = clip.bounds.origin
+        let start = CACurrentMediaTime()
+        step = { [weak self, weak marker, weak scroll] link in
+            guard let self, let marker, let scroll, scroll.window?.isVisible == true else {
+                self?.stop()
+                return
+            }
+            let clip = scroll.contentView
+            let rect = clip.convert(marker.bounds, from: marker)
+            let lowerEdge = (anchor == .tenDay) == clip.isFlipped
+            let rawY = lowerEdge ? rect.maxY - clip.bounds.height : rect.minY
+            let target = clip.constrainBoundsRect(NSRect(origin: NSPoint(x: origin.x, y: rawY),
+                                                         size: clip.bounds.size)).origin
+            let time = min(1, max(0, (link.targetTimestamp - start) / self.duration))
+            let progress = time * time * (3 - 2 * time)
+            let y = origin.y + (target.y - origin.y) * progress
+            if y != clip.bounds.minY {
+                clip.scroll(to: NSPoint(x: origin.x, y: y))
+                scroll.reflectScrolledClipView(clip)
+            }
+            if time == 1 { self.stop() }
+        }
+        let link = screen.displayLink(target: self, selector: #selector(advance(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        self.link = link
+        link.add(to: .main, forMode: .common)
+        return true
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        step = nil
+    }
+
+    @objc private func advance(_ link: CADisplayLink) {
+        if self.link === link { step?(link) }
+    }
+}
+
+private struct WeatherDirectoryScrollMarker: NSViewRepresentable {
+    let driver: WeatherDirectoryScroll
+    let anchor: DataCenterAnchor
+
+    func makeCoordinator() -> WeatherDirectoryScroll { driver }
+
+    func makeNSView(context: Context) -> Marker {
+        let marker = Marker(anchor: anchor)
+        context.coordinator.register(marker, at: anchor)
+        return marker
+    }
+
+    func updateNSView(_ view: Marker, context: Context) {}
+
+    static func dismantleNSView(_ view: Marker, coordinator: WeatherDirectoryScroll) {
+        coordinator.unregister(view, at: view.anchor)
+    }
+
+    final class Marker: NSView {
+        let anchor: DataCenterAnchor
+
+        init(anchor: DataCenterAnchor) {
+            self.anchor = anchor
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
 private struct TrendLinkedReading: Identifiable, Equatable {
     let id: String
     let title: String
@@ -219,7 +311,7 @@ struct WeatherDataCenterToggleButton: View {
             .opacity(isReturn && !hovering && !reduceTransparency ? 0.55 : 1.0)
             .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DataCenterPressStyle(drawsPressedState: reduceTransparency))
         .onHover { next in
             withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
                 hovering = next
@@ -232,16 +324,32 @@ struct WeatherDataCenterToggleButton: View {
     }
 }
 
+private struct DataCenterPressStyle: ButtonStyle {
+    let drawsPressedState: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.overlay {
+            if drawsPressedState && configuration.isPressed {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(.primary.opacity(0.09))
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 // MARK: - Unified Matte Segmented Control (Zero Nested Glass)
 
 private struct DataCenterSegments<Choice: Hashable>: View {
     @Binding var selection: Choice
     let choices: [Choice]
     var fullWidth = false
+    var unavailable: Set<Choice> = []
     let title: (Choice) -> String
     @Namespace private var motion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var dark: Bool { colorScheme == .dark }
     private var accent: Color { Color.accentColor }
@@ -250,15 +358,16 @@ private struct DataCenterSegments<Choice: Hashable>: View {
         HStack(spacing: 2) {
             ForEach(choices, id: \.self) { value in
                 let selected = selection == value
+                let enabled = !unavailable.contains(value)
                 Button { selection = value } label: {
                     Text(title(value))
-                        .font(.system(size: fullWidth ? 11 : 10.5, weight: selected ? .semibold : .medium))
+                        .font(.system(size: fullWidth ? 11 : 10.5, weight: selected ? .medium : .regular))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .padding(.horizontal, fullWidth ? 4 : 8)
                         .frame(maxWidth: fullWidth ? .infinity : nil)
                         .frame(height: fullWidth ? 24 : 21)
-                        .foregroundStyle(selected ? (dark ? Color.white : accent) : .primary.opacity(0.76))
+                        .foregroundStyle(selected ? WeatherReadability.selectedInk(tint: accent, dark: dark) : .primary.opacity(enabled ? 0.76 : 0.42))
                         .background {
                             if selected {
                                 Capsule()
@@ -283,11 +392,14 @@ private struct DataCenterSegments<Choice: Hashable>: View {
                         }
                         .contentShape(Capsule())
                 }
+                .disabled(!enabled)
                 .buttonStyle(.plain)
             }
         }
         .padding(2.5)
-        .background(Color.primary.opacity(dark ? 0.06 : 0.048), in: Capsule())
+        .background(fullWidth
+                    ? WeatherReadability.sectionCard(dark: dark, opaque: reduceTransparency)
+                    : WeatherReadability.matte(dark: dark, opaque: reduceTransparency), in: Capsule())
         .overlay {
             Capsule()
                 .strokeBorder(Color.primary.opacity(dark ? 0.095 : 0.08), lineWidth: 0.5)
@@ -299,11 +411,20 @@ private struct DataCenterSegments<Choice: Hashable>: View {
 
 // MARK: - Unified Section Container (Title ALWAYS Outside, Single Flat Card)
 
+private struct WeatherPeriodCardBounds: PreferenceKey {
+    static var defaultValue: [Anchor<CGRect>] { [] }
+
+    static func reduce(value: inout [Anchor<CGRect>], nextValue: () -> [Anchor<CGRect>]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 private struct DataCenterSection<Trailing: View, Content: View>: View {
     let title: String
     let trailing: Trailing
     @ViewBuilder let content: Content
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -317,8 +438,8 @@ private struct DataCenterSection<Trailing: View, Content: View>: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .center, spacing: 8) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(WeatherReadability.readingInk(dark: dark))
                     .accessibilityAddTraits(.isHeader)
                     .lineLimit(1)
                     .fixedSize()
@@ -330,7 +451,14 @@ private struct DataCenterSection<Trailing: View, Content: View>: View {
             content
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(dark ? 0.052 : 0.044), in: RoundedRectangle(cornerRadius: 12))
+                .backgroundPreferenceValue(WeatherPeriodCardBounds.self) { cards in
+                    if cards.isEmpty {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(WeatherReadability.sectionCard(dark: dark, opaque: reduceTransparency))
+                    } else {
+                        periodCardSurface(cards)
+                    }
+                }
                 .overlay {
                     RoundedRectangle(cornerRadius: 12)
                         .strokeBorder(Color.primary.opacity(dark ? 0.095 : 0.085), lineWidth: 0.5)
@@ -338,6 +466,38 @@ private struct DataCenterSection<Trailing: View, Content: View>: View {
                 }
         }
     }
+
+    private func periodCardSurface(_ anchors: [Anchor<CGRect>]) -> some View {
+        GeometryReader { proxy in
+            Canvas { context, size in
+                var surface = Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 12)
+                let cards = anchors.map { proxy[$0] }
+                // Give each inset its own fill against the weather glass, without stacking opacity.
+                for card in cards {
+                    surface.addPath(Path(roundedRect: card, cornerRadius: 8))
+                }
+                context.fill(surface, with: .color(WeatherReadability.sectionCard(dark: dark, opaque: reduceTransparency)),
+                             style: FillStyle(eoFill: true))
+
+                for card in cards {
+                    let inset = Path(roundedRect: card, cornerRadius: 8)
+                    if reduceTransparency {
+                        context.fill(inset, with: .color(Color.rgb(dark ? 0x303038 : 0xF4F2F7)))
+                    } else {
+                        let tint = Color.rgb(dark ? 0x25252A : 0xFFFFFF)
+                        context.fill(inset, with: .linearGradient(
+                            Gradient(colors: [tint.opacity(dark ? 0.51 : 0.46), tint.opacity(dark ? 0.40 : 0.37)]),
+                            startPoint: CGPoint(x: card.midX, y: card.minY),
+                            endPoint: CGPoint(x: card.midX, y: card.maxY)
+                        ))
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
 }
 
 private extension DataCenterSection where Trailing == EmptyView {
@@ -399,6 +559,7 @@ struct WeatherDataCenterView: View {
     let flyout: WeatherFlyoutLayout?
     let now: Date
     var initialAnchor: DataCenterAnchor = .trend
+    var followsClock = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -414,7 +575,9 @@ struct WeatherDataCenterView: View {
     }
 
     @ViewState private var activeAnchor: DataCenterAnchor = .trend
-    @ViewState private var anchorMinY: [DataCenterAnchor: CGFloat] = [:]
+    @ViewState private var directoryScroll = WeatherDirectoryScroll()
+    @ViewState private var passedAnchors: Set<DataCenterAnchor> = []
+    @ViewState private var tenDayTopFadeHeight = Self.topFadeHeight
     @ViewState private var sectionBottoms: [DataCenterAnchor: CGFloat] = [:]
     @ViewState private var scrollEdges = ScrollEdges()
     @ViewState private var contentHeight: CGFloat = 0
@@ -428,11 +591,18 @@ struct WeatherDataCenterView: View {
     @ViewState private var indexFilter: IndexFilter = .all
     @ViewState private var expandedIndexType: String? = nil
 
-    private static let topFadeHeight: CGFloat = 9
+    nonisolated private static let topFadeHeight: CGFloat = 9
     private static let headingScrollInset = topFadeHeight + 4
+    nonisolated private static let directoryThreshold: CGFloat = 56
+    private static let scrollEndID = "weather-data-center-end"
 
     private var dark: Bool { colorScheme == .dark }
+    private var animatesAstronomyHalo: Bool {
+        appearance.animation && !reduceMotion && (flyout?.showingDataCenter ?? true) && flyout?.isDismissing != true
+    }
     private var accent: Color { Color.accentColor }
+    private var selectedInk: Color { WeatherReadability.selectedInk(tint: accent, dark: dark) }
+    private var readingInk: Color { WeatherReadability.readingInk(dark: dark) }
     private var hairline: Color { Color.primary.opacity(dark ? 0.095 : 0.085) }
     private var cityTimeZone: TimeZone { weather.resolvedTimeZone(cityTimeZone: model.city?.timezone) }
     private var upcomingAir: [Weather.AirQualityPoint] {
@@ -440,18 +610,25 @@ struct WeatherDataCenterView: View {
     }
     private var bottomScrollPadding: CGFloat {
         let lastAnchor: DataCenterAnchor = weather.days.isEmpty ? .indices : .tenDay
+        let clearance = lastAnchor == .tenDay
+            ? WeatherDataCenterToggleButton.fixedHeight + WeatherDataCenterToggleButton.bottomInset
+            : WeatherDataCenterToggleButton.scrollClearance
         return Self.bottomScrollPadding(contentHeight: contentHeight, viewportHeight: viewportHeight,
-                                        lastCardBottom: sectionBottoms[lastAnchor] ?? 0)
+                                        lastCardBottom: sectionBottoms[lastAnchor] ?? 0, clearance: clearance)
+    }
+
+    private var visibleTopFadeHeight: CGFloat {
+        activeAnchor == .tenDay && !scrollEdges.fadesBottom ? tenDayTopFadeHeight : Self.topFadeHeight
     }
 
     private static func bottomScrollPadding(contentHeight: CGFloat, viewportHeight: CGFloat,
-                                            lastCardBottom: CGFloat) -> CGFloat {
+                                            lastCardBottom: CGFloat, clearance: CGFloat) -> CGFloat {
         guard viewportHeight > 0, lastCardBottom > 0 else { return 0 }
         // At the natural scroll limit, any space already below the last card is usable clearance.
         let existingClearance = max(viewportHeight, contentHeight) - lastCardBottom
         let buttonTopInset = WeatherDataCenterToggleButton.fixedHeight + WeatherDataCenterToggleButton.bottomInset
         guard existingClearance < buttonTopInset else { return 0 }
-        return max(0, lastCardBottom + WeatherDataCenterToggleButton.scrollClearance - contentHeight)
+        return max(0, lastCardBottom + clearance - contentHeight)
     }
 
     var body: some View {
@@ -466,30 +643,49 @@ struct WeatherDataCenterView: View {
                     .padding(.bottom, 8)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 1) {
-                        if let extError = model.extendedError {
-                            InlineNoticeBanner(kind: .warning, message: extError,
-                                               actionTitle: model.loadingExtended ? nil : "重试",
-                                               action: { model.loadExtendedIfNeeded(force: true) })
-                                .padding(.top, 12)
-                        }
+                    VStack(spacing: 0) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            if let extError = model.extendedError {
+                                InlineNoticeBanner(kind: .warning, message: extError,
+                                                   actionTitle: model.loadingExtended ? nil : "重试",
+                                                   action: { model.loadExtendedIfNeeded(force: true) })
+                                    .padding(.top, 12)
+                            }
 
-                        // Chronological Order: 24h -> 3d -> 10d
-                        anchoredSection(hourlyTrendSection, at: .trend)
-                        anchoredSection(lifeIndicesSection, at: .indices)
-                        anchoredSection(tenDayDetailSection, at: .tenDay)
+                            // Chronological Order: 24h -> 3d -> 10d
+                            anchoredSection(hourlyTrendSection, at: .trend)
+                            anchoredSection(lifeIndicesSection, at: .indices)
+                            if !weather.days.isEmpty { anchoredSection(tenDayDetailSection, at: .tenDay) }
+                        }
+                        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: hourlyMetric)
+                        .padding(.horizontal, 22)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .coordinateSpace(name: "dcContent")
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                        Color.clear
+                            .frame(height: max(1, bottomPadding))
+                            .background { WeatherDirectoryScrollMarker(driver: directoryScroll, anchor: .tenDay) }
+                            .accessibilityHidden(true)
+                            .id(Self.scrollEndID)
                     }
-                    .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: hourlyMetric)
-                    .padding(.horizontal, 22)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .coordinateSpace(name: "dcContent")
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
-                    .padding(.bottom, bottomPadding)
                 }
                 .coordinateSpace(name: "dcScroll")
                 .scrollIndicators(.never, axes: .vertical)
                 .scrollBounceBehavior(.basedOnSize, axes: .vertical)
                 .scrollDisabled(!canScroll)
+                .onChange(of: bottomPadding) {
+                    if !directoryScroll.isRunning, activeAnchor == .tenDay,
+                       scrollEdges.isNearBottom || Date.now < anchorLockUntil {
+                        scrollToDirectoryAnchor(.tenDay, proxy: proxy)
+                    }
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .tracking || phase == .interacting, directoryScroll.isRunning {
+                        directoryScroll.stop()
+                        anchorLockUntil = .distantPast
+                        syncActiveAnchorFromScroll()
+                    }
+                }
                 .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { viewportHeight = $0 }
                 .onScrollGeometryChange(for: ScrollEdges.self) { geometry in
                     let insets = geometry.contentInsets
@@ -508,7 +704,7 @@ struct WeatherDataCenterView: View {
                     VStack(spacing: 0) {
                         LinearGradient(colors: [.white.opacity(scrollEdges.fadesTop ? 0 : 1), .white],
                                        startPoint: .top, endPoint: .bottom)
-                            .frame(height: Self.topFadeHeight)
+                            .frame(height: visibleTopFadeHeight)
                         Rectangle().fill(.white)
                         LinearGradient(colors: [.white, .white.opacity(scrollEdges.fadesBottom ? 0 : 1)],
                                        startPoint: .top, endPoint: .bottom)
@@ -519,21 +715,22 @@ struct WeatherDataCenterView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
-                if initialAnchor != .trend {
+                if initialAnchor != .trend, initialAnchor != .tenDay || !weather.days.isEmpty {
                     activeAnchor = initialAnchor
                     anchorLockUntil = Date.now.addingTimeInterval(0.5)
                     DispatchQueue.main.async {
                         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
-                            proxy.scrollTo(initialAnchor, anchor: .top)
+                            scrollToDirectoryAnchor(initialAnchor, proxy: proxy)
                         }
                     }
                 }
             }
             .onChange(of: initialAnchor) { _, next in
+                guard next != .tenDay || !weather.days.isEmpty else { return }
                 activeAnchor = next
                 anchorLockUntil = Date.now.addingTimeInterval(0.5)
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
-                    proxy.scrollTo(next, anchor: .top)
+                    scrollToDirectoryAnchor(next, proxy: proxy)
                 }
             }
         }
@@ -545,11 +742,24 @@ struct WeatherDataCenterView: View {
             if !loading { model.loadExtendedIfNeeded() }
         }
         .onChange(of: model.city?.id) {
+            directoryScroll.stop()
             selectedDayIndex = 0
             selectedIndexDateIndex = 0
             expandedIndexType = nil
             hoveredHourIndex = nil
             hoveredAirHourIndex = nil
+        }
+        .onChange(of: flyout?.isDismissing) { _, dismissing in
+            if dismissing == true { directoryScroll.stop() }
+        }
+        .onDisappear { directoryScroll.stop() }
+        .onChange(of: weather.days.isEmpty) { _, empty in
+            if empty {
+                passedAnchors.remove(.tenDay)
+                tenDayTopFadeHeight = Self.topFadeHeight
+                sectionBottoms[.tenDay] = nil
+                if activeAnchor == .tenDay { activeAnchor = .indices }
+            }
         }
     }
 
@@ -557,11 +767,28 @@ struct WeatherDataCenterView: View {
         VStack(alignment: .leading, spacing: 0) {
             Color.clear
                 .frame(height: Self.headingScrollInset)
+                .background {
+                    if anchor != .tenDay { WeatherDirectoryScrollMarker(driver: directoryScroll, anchor: anchor) }
+                }
                 .accessibilityHidden(true)
                 .id(anchor)
             section
-                .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named("dcScroll")).minY }) { y in
-                    updateAnchorMinY(anchor, minY: y)
+                .onGeometryChange(for: Bool.self, of: {
+                    $0.frame(in: .named("dcScroll")).minY <= Self.directoryThreshold
+                }) { passed in
+                    // Record only boundary crossings, so animated scrolling doesn't
+                    // invalidate all the charts and cards on each position sample.
+                    if passed { passedAnchors.insert(anchor) }
+                    else { passedAnchors.remove(anchor) }
+                    syncActiveAnchorFromScroll()
+                }
+                .onGeometryChange(for: CGFloat.self, of: { proxy in
+                    guard anchor == .tenDay else { return Self.topFadeHeight }
+                    let heading = proxy.frame(in: .named("dcScroll")).minY
+                    // At the stop, fade only the preceding content above the heading.
+                    return heading >= 0 ? min(Self.topFadeHeight, max(0, heading - 3)).rounded(.down) : Self.topFadeHeight
+                }) { height in
+                    if anchor == .tenDay { tenDayTopFadeHeight = height }
                 }
                 .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named("dcContent")).maxY }) { y in
                     sectionBottoms[anchor] = y
@@ -569,25 +796,28 @@ struct WeatherDataCenterView: View {
         }
     }
 
-    private func updateAnchorMinY(_ section: DataCenterAnchor, minY: CGFloat) {
-        anchorMinY[section] = minY
-        syncActiveAnchorFromScroll()
-    }
-
     private func syncActiveAnchorFromScroll() {
         guard Date.now >= anchorLockUntil else { return }
         let next: DataCenterAnchor
         if scrollEdges.isNearBottom {
-            next = .tenDay
+            next = weather.days.isEmpty ? .indices : .tenDay
         } else {
-            let threshold: CGFloat = 56
-            let passed = DataCenterAnchor.allCases.filter { (anchorMinY[$0] ?? .infinity) <= threshold }
-            next = passed.last ?? .trend
+            next = DataCenterAnchor.allCases.last {
+                ($0 != .tenDay || !weather.days.isEmpty) && passedAnchors.contains($0)
+            } ?? .trend
         }
         if activeAnchor != next {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                 activeAnchor = next
             }
+        }
+    }
+
+    private func scrollToDirectoryAnchor(_ anchor: DataCenterAnchor, proxy: ScrollViewProxy) {
+        if anchor == .tenDay {
+            proxy.scrollTo(Self.scrollEndID, anchor: .bottom)
+        } else {
+            proxy.scrollTo(anchor, anchor: .top)
         }
     }
 
@@ -598,12 +828,16 @@ struct WeatherDataCenterView: View {
             get: { activeAnchor },
             set: { next in
                 activeAnchor = next
-                anchorLockUntil = Date.now.addingTimeInterval(0.4)
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                    proxy.scrollTo(next, anchor: .top)
+                let animate = !reduceMotion && appearance.animation
+                anchorLockUntil = Date.now.addingTimeInterval(animate ? directoryScroll.duration + 0.08 : 0.1)
+                if animate, directoryScroll.move(to: next) { return }
+                directoryScroll.stop()
+                withAnimation(animate ? .easeInOut(duration: 0.30) : nil) {
+                    scrollToDirectoryAnchor(next, proxy: proxy)
                 }
             }
-        ), choices: DataCenterAnchor.allCases, fullWidth: true) { $0.rawValue }
+        ), choices: DataCenterAnchor.allCases, fullWidth: true,
+            unavailable: weather.days.isEmpty ? [.tenDay] : []) { $0.rawValue }
     }
 
     // MARK: - Section 1 (24h): 气象趋势 · 未来 24 小时 (7 Physical-Logic Tabs, Integrated Air Quality)
@@ -611,15 +845,12 @@ struct WeatherDataCenterView: View {
     private var hourlyTrendSection: some View {
         let entries = weather.dataCenterHours(at: now, cityTimeZone: model.city?.timezone)
         let liveAqi = weather.airQuality?.aqi ?? weather.aqi
-        let liveAqiColor = aqiSemanticColor(liveAqi, dark: dark)
+        let liveAir = AirQualityStyle(liveAqi, dark: dark)
         let hourlyAir = upcomingAir
         let hoveredAirPoint = hoveredAirHourIndex.flatMap { hourlyAir.indices.contains($0) ? hourlyAir[$0] : nil }
-        let activeAirColor: Color = if let hoveredAqi = hoveredAirPoint?.aqi {
-            aqiSemanticColor(hoveredAqi, dark: dark)
-        } else {
-            liveAqiColor
-        }
-        let metricColor = hourlyMetric == .air ? activeAirColor : hourlyMetric.tint(dark: dark)
+        let activeAir = AirQualityStyle(hoveredAirPoint?.aqi ?? liveAqi, dark: dark)
+        let metricColor = hourlyMetric == .air ? activeAir.tint : hourlyMetric.tint(dark: dark)
+        let metricInk = hourlyMetric == .air ? activeAir.ink : metricColor
         let linkedReadings = Self.buildTrendLinkedReadings(
             metric: hourlyMetric, weather: weather, model: model, now: now,
             hoveredHourIndex: hoveredHourIndex, hoveredAirHourIndex: hoveredAirHourIndex
@@ -634,7 +865,7 @@ struct WeatherDataCenterView: View {
                     .frame(width: 5, height: 5)
                 Text(trendContext.headerLabel)
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(trendContext.isObservation ? Color.primary.opacity(0.84) : metricColor)
+                    .foregroundStyle(trendContext.isObservation ? Color.primary.opacity(0.84) : metricInk)
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
@@ -648,7 +879,9 @@ struct WeatherDataCenterView: View {
                 HStack(spacing: 3) {
                     ForEach(HourlyMetric.allCases) { metric in
                         let selected = hourlyMetric == metric
-                        let tint = metric == .air ? liveAqiColor : metric.tint(dark: dark)
+                        let tint = metric == .air ? liveAir.tint : metric.tint(dark: dark)
+                        let tabInk = (metric == .air ? liveAir.limeInk : nil)
+                            ?? WeatherReadability.selectedInk(tint: metric.tint(dark: dark), dark: dark)
                         Button {
                             withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86)) {
                                 hourlyMetric = metric
@@ -659,7 +892,7 @@ struct WeatherDataCenterView: View {
                             HStack(spacing: 3.5) {
                                 if metric == .air, liveAqi != nil {
                                     Circle()
-                                        .fill(liveAqiColor)
+                                        .fill(liveAir.tint)
                                         .frame(width: 5, height: 5)
                                 }
                                 Text(metric.rawValue)
@@ -678,14 +911,14 @@ struct WeatherDataCenterView: View {
                                     Capsule().fill(Color.secondary.opacity(0.08))
                                 }
                             }
-                            .foregroundStyle(selected ? (dark ? Color.white : tint) : .primary.opacity(0.80))
+                            .foregroundStyle(selected ? tabInk : .primary.opacity(0.80))
                             .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
                     }
                 }
 
-                metricLegendRow(liveAqiColor: liveAqiColor)
+                metricLegendRow(liveAqiColor: liveAir.tint)
 
                 if hourlyMetric == .air {
                     airChartArea(entries: entries)
@@ -698,10 +931,11 @@ struct WeatherDataCenterView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 5) {
                         semanticTag(trendContext.badge,
-                                    color: trendContext.isObservation ? accent : metricColor)
+                                    color: trendContext.isObservation ? accent : metricColor,
+                                    ink: trendContext.isObservation ? accent : metricInk)
                         Text(trendContext.stripCaption)
                             .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(readingInk)
                             .monospacedDigit()
                             .lineLimit(1)
                         Spacer(minLength: 0)
@@ -881,7 +1115,7 @@ struct WeatherDataCenterView: View {
             }
             Text(label)
                 .font(.system(size: 10))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(readingInk)
         }
     }
 
@@ -897,6 +1131,8 @@ struct WeatherDataCenterView: View {
 
         let primaryValues: [Double?] = entries.map { primaryMetricValue($0.hour, metric: metric) }
         let secondaryValues: [Double?] = entries.map { secondaryMetricValue($0.hour, metric: metric) }
+        let drawsColumns = metric == .precipitation || metric == .uv
+        let dates = entries.map(\.date)
         let finitePrimary = primaryValues.compactMap { $0 }.filter(\.isFinite)
         let finiteSecondary = secondaryValues.compactMap { $0 }.filter(\.isFinite)
 
@@ -948,7 +1184,7 @@ struct WeatherDataCenterView: View {
         return Canvas { context, size in
             let plotW = max(1, size.width - left - right)
             let plotH = bottom - top
-            let labelColor = Color.secondary
+            let labelColor = readingInk
 
             for tick in 0...2 {
                 let fraction = Double(tick) / 2
@@ -977,7 +1213,7 @@ struct WeatherDataCenterView: View {
                     default:
                         ""
                     }
-                    context.draw(Text(rightLabel).font(.system(size: 8.5)).monospacedDigit().foregroundStyle(secondaryColor.opacity(0.85)),
+                    context.draw(Text(rightLabel).font(.system(size: 8.5)).monospacedDigit().foregroundStyle(labelColor),
                                  at: CGPoint(x: left + plotW + 4, y: y), anchor: .leading)
                 }
             }
@@ -988,9 +1224,11 @@ struct WeatherDataCenterView: View {
                 return
             }
 
-            let step = entries.count > 1 ? plotW / CGFloat(entries.count - 1) : plotW
+            let barW = Self.hourColumnWidth(plotWidth: plotW, count: entries.count)
+            let edge = drawsColumns ? barW / 2 : 0
+            let step = entries.count > 1 ? (plotW - 2 * edge) / CGFloat(entries.count - 1) : plotW
             let xAt: (Int) -> CGFloat = { idx in
-                entries.count > 1 ? left + CGFloat(idx) * step : left + plotW / 2
+                entries.count > 1 ? left + edge + CGFloat(idx) * step : left + plotW / 2
             }
             let yAt: (Double) -> CGFloat = { value in
                 let f = min(1, max(0, (value - range.lo) / max(0.0001, range.hi - range.lo)))
@@ -1013,14 +1251,13 @@ struct WeatherDataCenterView: View {
                              at: CGPoint(x: xAt(idx), y: bottom + 12), anchor: anchor)
             }
 
-            guard !finitePrimary.isEmpty || !finiteSecondary.isEmpty else {
-                context.draw(Text("当前数据源未提供该指标").font(.system(size: 10)).foregroundStyle(labelColor),
+            guard max(finitePrimary.count, finiteSecondary.count) >= 2 else {
+                context.draw(Text("当前数据源未提供足够的逐时数据").font(.system(size: 10)).foregroundStyle(labelColor),
                              at: CGPoint(x: left + plotW / 2, y: (top + bottom) / 2))
                 return
             }
 
-            if metric == .precipitation || metric == .uv {
-                let barW = min(13, max(4, (plotW / CGFloat(max(1, entries.count))) * 0.56))
+            if drawsColumns {
                 for idx in entries.indices {
                     guard let val = primaryValues[idx], val.isFinite else { continue }
                     let h = val > 0 ? max(3, bottom - yAt(val)) : 0
@@ -1035,44 +1272,37 @@ struct WeatherDataCenterView: View {
                                  with: .color(fill.opacity(hoveredHourIndex == idx ? 1 : 0.78)))
                 }
                 // Secondary dashed curve: precip probability (%) or cloud cover (%)
-                let secPts = entries.indices.compactMap { idx -> CGPoint? in
-                    guard let v = secondaryValues[idx], v.isFinite else { return nil }
-                    return CGPoint(x: xAt(idx), y: ySecAt(v))
-                }
-                if secPts.count > 1 {
-                    context.stroke(monotonicCurve(secPts), with: .color(secondaryColor.opacity(0.85)),
+                for segment in Self.hourSegments(secondaryValues, dates: dates, x: xAt, y: ySecAt) where segment.count > 1 {
+                    context.stroke(monotonicCurve(segment), with: .color(secondaryColor.opacity(0.85)),
                                    style: StrokeStyle(lineWidth: 1.35, lineCap: .round, dash: [3, 3]))
                 }
             } else {
-                let pts = entries.indices.compactMap { idx -> CGPoint? in
-                    guard let val = primaryValues[idx], val.isFinite else { return nil }
-                    return CGPoint(x: xAt(idx), y: yAt(val))
-                }
-                if pts.count > 1, let first = pts.first, let last = pts.last {
-                    let curve = monotonicCurve(pts)
-                    var area = curve
-                    area.addLine(to: CGPoint(x: last.x, y: bottom))
-                    area.addLine(to: CGPoint(x: first.x, y: bottom))
-                    area.closeSubpath()
-                    context.fill(area, with: .linearGradient(Gradient(colors: [primaryColor.opacity(0.24), .clear]),
-                                                             startPoint: CGPoint(x: 0, y: top), endPoint: CGPoint(x: 0, y: bottom)))
-                    context.stroke(curve, with: .color(primaryColor), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                let segments = Self.hourSegments(primaryValues, dates: dates, x: xAt, y: yAt)
+                for (index, segment) in segments.enumerated() {
+                    guard let first = segment.first, let last = segment.last else { continue }
+                    if segment.count > 1 {
+                        let curve = monotonicCurve(segment)
+                        var area = curve
+                        area.addLine(to: CGPoint(x: last.x, y: bottom))
+                        area.addLine(to: CGPoint(x: first.x, y: bottom))
+                        area.closeSubpath()
+                        context.fill(area, with: .linearGradient(Gradient(colors: [primaryColor.opacity(0.24), .clear]),
+                                                                 startPoint: CGPoint(x: 0, y: top), endPoint: CGPoint(x: 0, y: bottom)))
+                        context.stroke(curve, with: .color(primaryColor), style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                    }
+                    if index == 0 || segment.count == 1 {
+                        let dot = Path(ellipseIn: CGRect(x: first.x - 3, y: first.y - 3, width: 6, height: 6))
+                        context.fill(dot, with: .color(primaryColor))
+                    }
                 }
 
                 if metric == .temperature || metric == .wind || metric == .humidity {
-                    let secPts = entries.indices.compactMap { idx -> CGPoint? in
-                        guard let v = secondaryValues[idx], v.isFinite else { return nil }
-                        return CGPoint(x: xAt(idx), y: metric == .humidity ? ySecAt(v) : yAt(v))
-                    }
-                    if secPts.count > 1 {
-                        context.stroke(monotonicCurve(secPts), with: .color(secondaryColor.opacity(0.84)),
+                    let secondaryY = metric == .humidity ? ySecAt : yAt
+                    for segment in Self.hourSegments(secondaryValues, dates: dates, x: xAt, y: secondaryY)
+                        where segment.count > 1 {
+                        context.stroke(monotonicCurve(segment), with: .color(secondaryColor.opacity(0.84)),
                                        style: StrokeStyle(lineWidth: 1.35, lineCap: .round, dash: [3, 3]))
                     }
-                }
-
-                if let first = pts.first {
-                    let dot = Path(ellipseIn: CGRect(x: first.x - 3, y: first.y - 3, width: 6, height: 6))
-                    context.fill(dot, with: .color(primaryColor))
                 }
             }
 
@@ -1098,7 +1328,8 @@ struct WeatherDataCenterView: View {
                 let next = point.flatMap { pos -> Int? in
                     guard (top - 6...bottom + 14).contains(pos.y) else { return nil }
                     let plotW = max(1, width - left - right)
-                    let frac = min(1, max(0, (pos.x - left) / plotW))
+                    let edge = drawsColumns ? Self.hourColumnWidth(plotWidth: plotW, count: entries.count) / 2 : 0
+                    let frac = min(1, max(0, (pos.x - left - edge) / max(1, plotW - 2 * edge)))
                     return Int((frac * CGFloat(entries.count - 1)).rounded())
                 }
                 if hoveredHourIndex != next { hoveredHourIndex = next }
@@ -1161,7 +1392,7 @@ struct WeatherDataCenterView: View {
         let aqiDisplay = air?.aqiDisplay ?? aqi.map { decimal($0, digits: 0) } ?? "—"
         let standard = air?.standard ?? weather.aqiStandard ?? "AQI"
         let category = air?.category ?? (aqi != nil ? weather.aqiCaption : "暂无数据")
-        let aqiColor = aqiSemanticColor(aqi, dark: dark)
+        let style = AirQualityStyle(aqi, dark: dark)
         let pollutants: [Weather.Pollutant] = {
             if let list = air?.pollutants, !list.isEmpty { return list }
             var fallback: [Weather.Pollutant] = []
@@ -1174,20 +1405,20 @@ struct WeatherDataCenterView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                semanticTag("实况监测", color: aqiColor)
-                Text("当前空气质量与 6 项污染物")
+                semanticTag("实况监测", color: style.tint, ink: style.ink)
+                Text(pollutants.isEmpty ? "当前空气质量" : "当前空气质量与 \(pollutants.count) 项污染物")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 4)
                 if let primary = primaryPollutant?.name, !primary.isEmpty {
                     Text("首要 \(formattedPollutantName(primary))")
                         .font(.system(size: 10))
-                        .foregroundStyle(aqiColor)
+                        .foregroundStyle(style.ink)
                 }
             }
 
             HStack(alignment: .center, spacing: 12) {
-                aqiGaugeRing(aqi: aqi, display: aqiDisplay, category: category, standard: standard, color: aqiColor)
+                aqiGaugeRing(aqi: aqi, display: aqiDisplay, category: category, standard: standard, style: style)
                     .frame(width: 100, height: 86)
 
                 Rectangle().fill(hairline).frame(width: 0.5, height: 70)
@@ -1195,7 +1426,7 @@ struct WeatherDataCenterView: View {
                 if !pollutants.isEmpty {
                     let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 3)
                     LazyVGrid(columns: columns, spacing: 9) {
-                        ForEach(pollutants.prefix(6)) { item in
+                        ForEach(pollutants) { item in
                             pollutantColumn(item)
                         }
                     }
@@ -1219,6 +1450,7 @@ struct WeatherDataCenterView: View {
         let matchedVis: [Double?] = points.map { pt in
             Self.matchingVisibility(forAirTime: pt.time, entries: entries, cityTimeZone: cityTimeZone)
         }
+        let dates = points.map { WeatherAPI.date($0.time, in: cityTimeZone) }
         let finiteVis = matchedVis.compactMap { $0 }.filter(\.isFinite)
         let visMax = max(10, ceil((finiteVis.max() ?? 10) / 5) * 5)
         let visColor = HourlyMetric.air.secondaryTint(dark: dark)
@@ -1240,7 +1472,7 @@ struct WeatherDataCenterView: View {
         return Canvas { context, size in
             let plotW = max(1, size.width - left - right)
             let plotH = bottom - top
-            let labelColor = Color.secondary
+            let labelColor = readingInk
 
             for tick in 0...2 {
                 let frac = Double(tick) / 2
@@ -1260,42 +1492,39 @@ struct WeatherDataCenterView: View {
 
             guard !points.isEmpty else { return }
             let step = plotW / CGFloat(points.count)
-            let barW = max(4, step - 3.5)
+            let barW = min(14, step, max(4, step - 3.5))
+            let ticks = Self.airAxisTicks(pointCount: points.count, plotWidth: plotW)
+            let xAt: (Int) -> CGFloat = { left + (CGFloat($0) + 0.5) * step }
 
             var markedNextDay = false
             for (idx, pt) in points.enumerated() {
-                let cx = left + (CGFloat(idx) + 0.5) * step
+                let cx = xAt(idx)
                 if let val = pt.aqi, val.isFinite, val >= 0 {
                     let h = max(3, min(1, val / peakAqi) * plotH)
                     let rect = CGRect(x: cx - barW / 2, y: bottom - h, width: barW, height: h)
-                    let col = aqiSemanticColor(val, dark: dark)
+                    let col = AirQualityStyle(val, dark: dark).tint
                     context.fill(Path(roundedRect: rect, cornerRadius: min(2.5, barW / 2)),
                                  with: .color(col.opacity(hoveredAirHourIndex == idx ? 1 : 0.78)))
                 }
-                if idx == 0 || idx == points.count - 1 || idx % 6 == 0 {
+                if ticks.contains(idx) {
                     let anchor: UnitPoint = idx == 0 ? .leading : (idx == points.count - 1 ? .trailing : .center)
                     let label = axisTickLabel(clock: pt.time, date: WeatherAPI.date(pt.time, in: cityTimeZone),
                                               markedNextDay: &markedNextDay)
-                    context.draw(Text(label).font(.system(size: 8.5)).foregroundStyle(labelColor),
+                    context.draw(Text(label).font(.system(size: 8.5)).monospacedDigit().foregroundStyle(labelColor),
                                  at: CGPoint(x: cx, y: bottom + 12), anchor: anchor)
                 }
             }
 
             // Visibility dashed curve on right axis
-            let visPts = matchedVis.enumerated().compactMap { idx, val -> CGPoint? in
-                guard let val, val.isFinite else { return nil }
-                let cx = left + (CGFloat(idx) + 0.5) * step
-                let y = bottom - min(1, max(0, val / visMax)) * plotH
-                return CGPoint(x: cx, y: y)
-            }
-            if visPts.count > 1 {
-                context.stroke(monotonicCurve(visPts), with: .color(visColor.opacity(0.9)),
+            let visibilityY: (Double) -> CGFloat = { bottom - min(1, max(0, $0 / visMax)) * plotH }
+            for segment in Self.hourSegments(matchedVis, dates: dates, x: xAt, y: visibilityY) where segment.count > 1 {
+                context.stroke(monotonicCurve(segment), with: .color(visColor.opacity(0.9)),
                                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [3, 3]))
             }
 
             if let hovered = hoveredAirHourIndex, points.indices.contains(hovered) {
                 let cx = left + (CGFloat(hovered) + 0.5) * step
-                let hoverColor = points[hovered].aqi.map { aqiSemanticColor($0, dark: dark) } ?? visColor
+                let hoverColor = points[hovered].aqi.map { AirQualityStyle($0, dark: dark).tint } ?? visColor
                 var line = Path()
                 line.move(to: CGPoint(x: cx, y: top))
                 line.addLine(to: CGPoint(x: cx, y: bottom))
@@ -1350,7 +1579,7 @@ struct WeatherDataCenterView: View {
         return Canvas { context, size in
             let plotW = max(1, size.width - left - right)
             let plotH = bottom - top
-            let labelColor = Color.secondary
+            let labelColor = readingInk
 
             for tick in 0...2 {
                 let frac = Double(tick) / 2
@@ -1364,7 +1593,7 @@ struct WeatherDataCenterView: View {
                              at: CGPoint(x: left - 5, y: y), anchor: .trailing)
             }
 
-            guard !entries.isEmpty, !finite.isEmpty else {
+            guard finite.count >= 2 else {
                 context.draw(Text("暂无逐时空气与能见度趋势").font(.system(size: 10)).foregroundStyle(labelColor),
                              at: CGPoint(x: left + plotW / 2, y: (top + bottom) / 2))
                 return
@@ -1385,12 +1614,10 @@ struct WeatherDataCenterView: View {
                              at: CGPoint(x: xAt(idx), y: bottom + 11), anchor: anchor)
             }
 
-            let pts = entries.indices.compactMap { idx -> CGPoint? in
-                guard let v = visValues[idx], v.isFinite else { return nil }
-                return CGPoint(x: xAt(idx), y: yAt(v))
-            }
-            if pts.count > 1, let first = pts.first, let last = pts.last {
-                let curve = monotonicCurve(pts)
+            let dates = entries.map(\.date)
+            for segment in Self.hourSegments(visValues, dates: dates, x: xAt, y: yAt) where segment.count > 1 {
+                guard let first = segment.first, let last = segment.last else { continue }
+                let curve = monotonicCurve(segment)
                 var area = curve
                 area.addLine(to: CGPoint(x: last.x, y: bottom))
                 area.addLine(to: CGPoint(x: first.x, y: bottom))
@@ -1443,7 +1670,7 @@ struct WeatherDataCenterView: View {
         })?.hour.visibilityKm
     }
 
-    private func aqiGaugeRing(aqi: Double?, display: String, category: String, standard: String, color: Color) -> some View {
+    private func aqiGaugeRing(aqi: Double?, display: String, category: String, standard: String, style: AirQualityStyle) -> some View {
         let fraction = aqi.map { min(1, max(0.05, $0 / 300)) } ?? 0
         return ZStack {
             Canvas { context, size in
@@ -1461,7 +1688,7 @@ struct WeatherDataCenterView: View {
                 if fraction > 0 {
                     var fill = Path()
                     fill.addArc(center: center, radius: radius, startAngle: startAngle, endAngle: activeEnd, clockwise: false)
-                    context.stroke(fill, with: .color(color),
+                    context.stroke(fill, with: .color(style.tint),
                                    style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
                 }
             }
@@ -1473,8 +1700,9 @@ struct WeatherDataCenterView: View {
                     .minimumScaleFactor(0.75)
                 Text(category)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(color)
+                    .foregroundStyle(style.ink)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                 Text(standard)
                     .font(.system(size: 8.5))
                     .foregroundStyle(.secondary)
@@ -1555,7 +1783,7 @@ struct WeatherDataCenterView: View {
                 Text(dayItems.isEmpty ? "\(lbl.weekday) \(lbl.date)" : "\(lbl.weekday) \(lbl.date) · \(dayItems.count) 类")
                     .font(.system(size: 10.5))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(readingInk)
             }
         } content: {
             if dayItems.isEmpty && matchedAirDay == nil {
@@ -1600,7 +1828,7 @@ struct WeatherDataCenterView: View {
                                         Text(lbl.date)
                                             .font(.system(size: 9.5))
                                             .monospacedDigit()
-                                            .opacity(selected ? 0.88 : 0.68)
+                                            .opacity(selected ? 1 : 0.82)
                                     }
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 23)
@@ -1614,7 +1842,7 @@ struct WeatherDataCenterView: View {
                                                 .fill(Color.secondary.opacity(0.085))
                                         }
                                     }
-                                    .foregroundStyle(selected ? (dark ? Color.white : accent) : .primary.opacity(0.84))
+                                    .foregroundStyle(selected ? selectedInk : .primary.opacity(0.84))
                                     .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -1623,24 +1851,24 @@ struct WeatherDataCenterView: View {
                     }
 
                     if let airDay = matchedAirDay {
-                        let col = aqiSemanticColor(airDay.aqi, dark: dark)
+                        let style = AirQualityStyle(airDay.aqi, dark: dark)
                         let display = airDay.aqiDisplay ?? airDay.aqi.map { decimal($0, digits: 0) } ?? "—"
                         HStack(spacing: 7) {
                             Image(systemName: "leaf.fill")
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(col)
+                                .foregroundStyle(style.tint)
                             Text("空气质量预报")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.secondary)
                             HStack(spacing: 4) {
-                                Circle().fill(col).frame(width: 6, height: 6)
+                                Circle().fill(style.tint).frame(width: 6, height: 6)
                                 Text(display)
                                     .font(.system(size: 12, weight: .semibold))
                                     .monospacedDigit()
                                 if let cat = airDay.category, !cat.isEmpty {
                                     Text(cat)
                                         .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(col)
+                                        .foregroundStyle(style.ink)
                                 }
                             }
                             Spacer(minLength: 4)
@@ -1688,7 +1916,7 @@ struct WeatherDataCenterView: View {
                                                 Capsule().fill(Color.secondary.opacity(0.09))
                                             }
                                         }
-                                        .foregroundStyle(selected ? (dark ? Color.white : accent) : .primary.opacity(0.80))
+                                        .foregroundStyle(selected ? selectedInk : .primary.opacity(0.80))
                                         .contentShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -1749,7 +1977,7 @@ struct WeatherDataCenterView: View {
             }
             Text(item.text)
                 .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(readingInk)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineSpacing(1.5)
         }
@@ -1768,7 +1996,7 @@ struct WeatherDataCenterView: View {
                     .frame(width: 14)
                 Text(shortIndexName(item))
                     .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? (dark ? Color.white : accent) : .primary)
+                    .foregroundStyle(selected ? selectedInk : .primary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 semanticTag(item.category, color: tone)
@@ -1801,10 +2029,11 @@ struct WeatherDataCenterView: View {
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("收起说明")
             }
             Text(item.text)
                 .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(readingInk)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineSpacing(1.5)
             if item.type == "7" {
@@ -1836,7 +2065,7 @@ struct WeatherDataCenterView: View {
                 Text("\(selectedLabel.weekday) \(selectedLabel.date) · 第 \(safeIdx + 1)/\(days.count) 天")
                     .font(.system(size: 10.5))
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(readingInk)
             } content: {
                 VStack(alignment: .leading, spacing: 11) {
                     // 5+5 capsule date selector grid (all 10 days visible at a glance)
@@ -1848,15 +2077,12 @@ struct WeatherDataCenterView: View {
                     Rectangle().fill(hairline).frame(height: 0.5)
 
                     if day.daytime != nil || day.nighttime != nil {
-                        HStack(alignment: .top, spacing: 12) {
+                        HStack(alignment: .top, spacing: 20) {
                             if let daytime = day.daytime {
                                 periodHalf(title: "白天", symbol: "sun.max.fill", period: daytime, isDay: true, fallbackCode: day.code)
                             }
-                            if day.daytime != nil && day.nighttime != nil {
-                                Rectangle().fill(hairline).frame(width: 0.5)
-                            }
                             if let nighttime = day.nighttime {
-                                periodHalf(title: "夜间", symbol: "moon.fill", period: nighttime, isDay: false, fallbackCode: day.code)
+                                periodHalf(title: "夜间", symbol: "moon.stars.fill", period: nighttime, isDay: false, fallbackCode: day.code)
                             }
                         }
                         .fixedSize(horizontal: false, vertical: true)
@@ -1867,10 +2093,9 @@ struct WeatherDataCenterView: View {
                     }
 
                     if let astro = day.astro {
-                        HStack(alignment: .top, spacing: 12) {
-                            sunHalf(astro: astro, isToday: isSameCityDay(day.date, as: now))
-                            Rectangle().fill(hairline).frame(width: 0.5)
-                            moonHalf(astro: astro)
+                        HStack(alignment: .top, spacing: 20) {
+                            sunHalf(astro: astro, day: day.date)
+                            moonHalf(astro: astro, day: day.date)
                         }
                         .fixedSize(horizontal: false, vertical: true)
                     }
@@ -1908,17 +2133,14 @@ struct WeatherDataCenterView: View {
                 .font(.system(size: 12))
                 .monospacedDigit()
                 .contentTransition(.numericText())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(readingInk)
             GeometryReader { geo in
                 Capsule()
                     .fill(Color.secondary.opacity(0.14))
                     .overlay(alignment: .leading) {
                         Capsule()
-                            .fill(.linearGradient(colors: [
-                                temperatureColor(lowFrac),
-                                temperatureColor((lowFrac + highFrac) / 2),
-                                temperatureColor(highFrac)
-                            ], startPoint: .leading, endPoint: .trailing))
+                            .fill(.linearGradient(WeatherTemperaturePalette.gradient(from: lowFrac, to: highFrac),
+                                                  startPoint: .leading, endPoint: .trailing))
                             .frame(width: max(6, geo.size.width * max(0.04, highFrac - lowFrac)))
                             .offset(x: geo.size.width * lowFrac)
                     }
@@ -2023,7 +2245,7 @@ struct WeatherDataCenterView: View {
                         Text(lbl.weekday)
                         Text(lbl.date)
                             .monospacedDigit()
-                            .opacity(selected ? 0.86 : 0.68)
+                            .opacity(selected ? 1 : 0.82)
                     }
                     .font(.system(size: 10, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
@@ -2041,7 +2263,7 @@ struct WeatherDataCenterView: View {
                                 .fill(Color.secondary.opacity(0.085))
                         }
                     }
-                    .foregroundStyle(selected ? (dark ? Color.white : accent) : .primary.opacity(0.84))
+                    .foregroundStyle(selected ? selectedInk : .primary.opacity(0.84))
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -2049,220 +2271,151 @@ struct WeatherDataCenterView: View {
         }
     }
 
-    private func sunHalf(astro: Weather.Day.Astro, isToday: Bool) -> some View {
-        let sunriseDate = astro.sunrise.flatMap(WeatherAPI.date)
-        let sunsetDate = astro.sunset.flatMap(WeatherAPI.date)
-        let daylightText: String? = {
-            guard let rise = sunriseDate, let set = sunsetDate, set > rise else { return nil }
-            let mins = Int(set.timeIntervalSince(rise) / 60)
-            return "日照 \(mins / 60)时\(mins % 60)分"
-        }()
-        let progress: Double? = {
-            guard isToday, let rise = sunriseDate, let set = sunsetDate, set > rise else { return nil }
-            let p = now.timeIntervalSince(rise) / set.timeIntervalSince(rise)
-            return (0...1).contains(p) ? p : nil
-        }()
+    @ViewBuilder
+    private func sunHalf(astro: Weather.Day.Astro, day: String) -> some View {
+        let sunrise = astro.sunrise.flatMap { WeatherAPI.date($0, in: cityTimeZone) }
+        let sunset = astro.sunset.flatMap { WeatherAPI.date($0, in: cityTimeZone) }
 
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Label("日出日落", systemImage: "sun.horizon.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.rgb(dark ? 0xFFC078 : 0xB8620B))
-                Spacer(minLength: 2)
-                if let daylightText {
-                    Text(daylightText)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                }
+        if followsClock, isSameCityDay(day, as: now) {
+            TimelineView(.everyMinute) { tick in
+                daylightCard(astro: astro, sunrise: sunrise, sunset: sunset,
+                             time: isSameCityDay(day, as: tick.date) ? tick.date : nil)
             }
-
-            Canvas { context, size in
-                let horizonY = size.height * 0.74
-                let padX: CGFloat = 10
-                let spanW = size.width - 2 * padX
-                let peakLift = size.height * 0.56
-
-                var horizon = Path()
-                horizon.move(to: CGPoint(x: 2, y: horizonY))
-                horizon.addLine(to: CGPoint(x: size.width - 2, y: horizonY))
-                context.stroke(horizon, with: .color(.secondary.opacity(0.22)),
-                               style: StrokeStyle(lineWidth: 1, dash: [2, 3]))
-
-                var arc = Path()
-                let samples = 36
-                for i in 0...samples {
-                    let t = Double(i) / Double(samples)
-                    let x = padX + t * spanW
-                    let y = horizonY - sin(t * .pi) * peakLift
-                    if i == 0 { arc.move(to: CGPoint(x: x, y: y)) }
-                    else { arc.addLine(to: CGPoint(x: x, y: y)) }
-                }
-                context.stroke(arc,
-                               with: .linearGradient(Gradient(colors: [Color.rgb(0x6AA8FF).opacity(0.5),
-                                                                       Color.rgb(0xFFB347),
-                                                                       Color.rgb(0xFFA04F),
-                                                                       Color.rgb(0x6AA8FF).opacity(0.5)]),
-                                                     startPoint: CGPoint(x: padX, y: horizonY),
-                                                     endPoint: CGPoint(x: padX + spanW, y: horizonY)),
-                               style: StrokeStyle(lineWidth: 2, lineCap: .round))
-
-                if let progress {
-                    let x = padX + progress * spanW
-                    let y = horizonY - sin(progress * .pi) * peakLift
-                    let halo = Path(ellipseIn: CGRect(x: x - 7, y: y - 7, width: 14, height: 14))
-                    context.fill(halo, with: .color(Color.rgb(0xFFB347).opacity(0.28)))
-                    let dot = Path(ellipseIn: CGRect(x: x - 3.5, y: y - 3.5, width: 7, height: 7))
-                    context.fill(dot, with: .color(Color.rgb(0xFFB347)))
-                    context.stroke(dot, with: .color(.white.opacity(0.9)), lineWidth: 1)
-                }
-            }
-            .frame(height: 48)
-
-            HStack {
-                HStack(spacing: 3) {
-                    Text("日出").foregroundStyle(.secondary)
-                    Text(shortClock(astro.sunrise)).fontWeight(.medium)
-                }
-                Spacer(minLength: 4)
-                HStack(spacing: 3) {
-                    Text("日落").foregroundStyle(.secondary)
-                    Text(shortClock(astro.sunset)).fontWeight(.medium)
-                }
-            }
-            .font(.system(size: 10.5))
-            .monospacedDigit()
+        } else {
+            daylightCard(astro: astro, sunrise: sunrise, sunset: sunset,
+                         time: isSameCityDay(day, as: now) ? now : nil)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func moonHalf(astro: Weather.Day.Astro) -> some View {
-        let phase = moonPhaseFraction(astro.moonPhase)
-        let illuminationText: String = {
-            guard let phase else { return "—" }
-            let pct = Int(((1 - abs(phase.value - 0.5) * 2) * 100).rounded())
-            return phase.estimated ? "约 \(pct)%" : "\(pct)%"
+    private func daylightCard(astro: Weather.Day.Astro, sunrise: Date?, sunset: Date?, time: Date?) -> some View {
+        let duration: String? = {
+            guard let sunrise, let sunset, sunset > sunrise else { return nil }
+            let minutes = Int(sunset.timeIntervalSince(sunrise) / 60)
+            return "\(minutes / 60) 时 \(minutes % 60) 分"
         }()
+        let sun = WeatherAstronomyArtwork.sunPosition(at: time, sunrise: sunrise, sunset: sunset)
 
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Label("月相历法", systemImage: "moon.stars.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.rgb(dark ? 0x9AC0FF : 0x3564B8))
-                Spacer(minLength: 2)
-                Text(astro.moonPhaseLabel ?? "—")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("日出日落", systemImage: "sun.horizon.fill")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.rgb(dark ? 0xFFC078 : 0x9F5320))
 
-            HStack(spacing: 10) {
-                moonPhaseDisc(phase: phase?.value)
-                    .frame(width: 44, height: 44)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("月出").foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(shortClock(astro.moonrise)).fontWeight(.medium)
-                    }
-                    HStack {
-                        Text("月落").foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(shortClock(astro.moonset)).fontWeight(.medium)
-                    }
-                    HStack {
-                        Text("照明度").foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        Text(illuminationText).fontWeight(.medium)
-                    }
+            VStack(spacing: 4) {
+                Canvas { context, size in
+                    WeatherAstronomyArtwork.drawDaylight(in: context, size: size, sun: sun, dark: dark)
+                }
+                .frame(height: 55)
+                HStack(spacing: 4) {
+                    Text("日照").foregroundStyle(readingInk)
+                    Text(duration ?? "—").fontWeight(.medium)
                 }
                 .font(.system(size: 10.5))
                 .monospacedDigit()
             }
-            .padding(.top, 2)
+            .frame(height: 77)
+
+            astronomyTimes("日出", astro.sunrise, "日落", astro.sunset)
+                .padding(.horizontal, 10)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func moonPhaseDisc(phase: Double?) -> some View {
-        Canvas { context, size in
-            let r = min(size.width, size.height) * 0.44
-            let cx = size.width / 2
-            let cy = size.height / 2
-            let circle = Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
-            guard let phase else {
-                context.stroke(circle, with: .color(.secondary.opacity(0.32)),
-                               style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                return
-            }
+    private func moonHalf(astro: Weather.Day.Astro, day: String) -> some View {
+        let localNoon = Weather.forecastDate(day, calendar: cityCalendar).flatMap {
+            cityCalendar.date(bySettingHour: 12, minute: 0, second: 0, of: $0)
+        }
+        let phase = WeatherAstronomyArtwork.moonPhase(astro.moonPhase, at: localNoon)
+        let illumination: String = {
+            guard let phase else { return "—" }
+            let percent = Int((WeatherAstronomyArtwork.lunarIllumination(phase.cycle) * 100).rounded())
+            return phase.estimated ? "约 \(percent)%" : "\(percent)%"
+        }()
 
-            let darkFill = dark ? Color.white.opacity(0.10) : Color.black.opacity(0.09)
-            let litFill = dark ? Color.rgb(0xECEFF6) : Color.rgb(0x5A6B88)
-            context.fill(circle, with: .color(darkFill))
-            context.stroke(circle, with: .color(.secondary.opacity(0.28)), lineWidth: 0.75)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("月相历法", systemImage: "moonphase.first.quarter")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.rgb(dark ? 0xA9BCFF : 0x4B59A0))
 
-            let k = cos(phase * 2 * .pi)
-            let waxing = phase <= 0.5
-            var lit = Path()
-            let steps = 40
-            for i in 0...steps {
-                let angle = -Double.pi / 2 + Double(i) / Double(steps) * Double.pi
-                let x = cx + (waxing ? 1 : -1) * r * cos(angle)
-                let y = cy + r * sin(angle)
-                if i == 0 { lit.move(to: CGPoint(x: x, y: y)) }
-                else { lit.addLine(to: CGPoint(x: x, y: y)) }
+            HStack(spacing: 8) {
+                Group {
+                    if let phase {
+                        WeatherMoonPhaseArtwork(cycle: phase.cycle, dark: dark)
+                            .animation(reduceMotion || !appearance.animation ? nil : .easeInOut(duration: 0.27), value: phase.cycle)
+                    } else {
+                        Canvas { context, size in
+                            WeatherAstronomyArtwork.drawMoonWithLight(in: context, size: size, phase: nil, dark: dark)
+                        }
+                    }
+                }
+                .frame(width: 91, height: 91)
+                .frame(width: 73, height: 73)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(astro.moonPhaseLabel ?? "—")
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("照明度").font(.system(size: 10)).foregroundStyle(readingInk)
+                        Text(illumination).font(.system(size: 11, weight: .medium)).monospacedDigit()
+                    }
+                }
             }
-            for i in stride(from: steps, through: 0, by: -1) {
-                let angle = -Double.pi / 2 + Double(i) / Double(steps) * Double.pi
-                let x = cx + (waxing ? 1 : -1) * r * k * cos(angle)
-                let y = cy + r * sin(angle)
-                lit.addLine(to: CGPoint(x: x, y: y))
-            }
-            lit.closeSubpath()
-            context.fill(lit, with: .color(litFill))
+            .frame(height: 77)
+
+            astronomyTimes("月出", astro.moonrise, "月落", astro.moonset)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func astronomyTimes(_ left: String, _ first: String?, _ right: String, _ second: String?) -> some View {
+        HStack {
+            astronomyTime(left, time: first, alignment: .leading)
+            Spacer(minLength: 4)
+            astronomyTime(right, time: second, alignment: .trailing)
+        }
+    }
+
+    private func astronomyTime(_ label: String, time: String?, alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
+            Text(label).font(.system(size: 10)).foregroundStyle(readingInk)
+            Text(shortClock(time)).font(.system(size: 11, weight: .medium)).monospacedDigit()
         }
     }
 
     private func periodHalf(title: String, symbol: String, period: Weather.Day.Period, isDay: Bool, fallbackCode: Int) -> some View {
-        let tint = isDay ? Color.rgb(dark ? 0xFFC078 : 0xB8620B) : Color.rgb(dark ? 0x93BCFF : 0x2F5FC2)
+        let tint = isDay ? Color.rgb(dark ? 0xFFC078 : 0x9F5320) : Color.rgb(dark ? 0xA9BCFF : 0x4B59A0)
         let code = Weather.forecastPeriodCode(period.conditionCode) ?? fallbackCode
         let condition = period.text ?? Weather.appearance(code, day: isDay).name
         let tempText: String = {
-            if let lo = period.min, let hi = period.max { return "\(degrees(lo))~\(degrees(hi))" }
+            if let lo = period.min, let hi = period.max { return "\(degrees(lo))～\(degrees(hi))" }
             if let hi = period.max { return degrees(hi) }
             if let lo = period.min { return degrees(lo) }
             return "—"
         }()
-        let precipText: String = {
-            var parts: [String] = []
-            if let mm = period.precipitationMm { parts.append("\(decimal(mm, digits: 1)) mm") }
-            if let prob = period.precipitationProbability { parts.append("\(decimal(prob, digits: 0))%") }
-            if let mm = period.precipitationMm, mm > 0, let kind = precipitationKindLabel(period.precipitationType) {
-                parts.append(kind)
-            }
-            return parts.isEmpty ? "—" : parts.joined(separator: " · ")
-        }()
-        let windText: String = {
-            var parts: [String] = []
-            if let dir = period.windDirection, dir.isFinite, dir >= 0 { parts.append(Self.compassDirection(dir)) }
-            if model.windUnit == .beaufort {
-                if let scale = period.windScale { parts.append("\(scale) 级") }
-                else if let speed = period.windKmh { parts.append(formattedWindSpeed(speed)) }
-            } else {
-                if let speed = period.windKmh { parts.append(formattedWindSpeed(speed)) }
-                else if let scale = period.windScale { parts.append("\(scale) 级") }
-            }
-            if let gust = period.windGustMaxKmh { parts.append("阵 \(formattedWindSpeed(gust))") }
-            return parts.isEmpty ? "—" : parts.joined(separator: " ")
-        }()
+        let amount = period.precipitationMm.map { "\(decimal($0, digits: 1)) mm" }
+        let precipitationKind = (period.precipitationMm ?? 0) > 0 ? precipitationKindLabel(period.precipitationType) : nil
+        let precipitation = [precipitationKind, amount].compactMap { $0 }.joined(separator: " · ")
+        let probability = period.precipitationProbability.map { "概率 \(decimal($0, digits: 0))%" }
+        let direction = period.windDirection.flatMap { $0.isFinite && $0 >= 0 ? Self.compassDirection($0) : nil }
+        let scale = period.windScale.map { "\($0) 级" }
+        let speed = period.windKmh.map(formattedWindSpeed)
+        let wind = [direction, model.windUnit == .beaufort ? (scale ?? speed) : (speed ?? scale)]
+            .compactMap { $0 }.joined(separator: " ")
+        let gust = period.windGustMaxKmh.map { "阵风 \(formattedWindSpeed($0))" }
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
             Label(title, systemImage: symbol)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(tint)
 
             HStack(alignment: .center, spacing: 5) {
                 WeatherIcon(code: code, day: isDay, size: 18, centersArtwork: true)
+                    .background {
+                        WeatherAstronomyHalo(colors: WeatherLight.colors(code: code, day: isDay, saturation: 0.90),
+                                             radius: 14, strength: dark ? 0.31 : 0.24,
+                                             phaseOffset: isDay ? 0.9 : 3.2, allowsMotion: animatesAstronomyHalo)
+                    }
                 WeatherPeriodCondition(text: condition, animates: appearance.animation && !reduceMotion)
                 Text(tempText)
                     .font(.system(size: 13, weight: .medium))
@@ -2272,36 +2425,54 @@ struct WeatherDataCenterView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
 
-            VStack(alignment: .leading, spacing: 3.5) {
-                HStack(spacing: 6) {
-                    HStack(spacing: 3) {
-                        Text("湿度").foregroundStyle(.secondary)
-                        Text(period.humidity.map { "\(decimal($0, digits: 0))%" } ?? "—").fontWeight(.medium)
-                    }
-                    Spacer(minLength: 4)
-                    HStack(spacing: 3) {
-                        Text("云量").foregroundStyle(.secondary)
-                        Text(period.cloudCover.map { "\(decimal($0, digits: 0))%" } ?? "—").fontWeight(.medium)
-                    }
-                }
-                HStack(spacing: 4) {
-                    Text("风力").foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(windText).fontWeight(.medium)
-                }
-                HStack(spacing: 4) {
-                    Text("降水").foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Text(precipText).fontWeight(.medium)
-                }
+            HStack(spacing: 6) {
+                periodReading("湿度", period.humidity)
+                Spacer(minLength: 4)
+                periodReading("云量", period.cloudCover)
             }
-            .font(.system(size: 10))
-            .monospacedDigit()
-            .contentTransition(.numericText())
             .lineLimit(1)
-            .minimumScaleFactor(0.82)
+            .minimumScaleFactor(0.85)
+
+            periodMetricCard("风力", icon: "wind", main: wind, detail: gust)
+            periodMetricCard("降水", icon: "drop", main: precipitation, detail: probability)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func periodReading(_ label: String, _ value: Double?) -> some View {
+        HStack(spacing: 3) {
+            Text(label).foregroundStyle(readingInk)
+            Text(value.map { "\(decimal($0, digits: 0))%" } ?? "—").fontWeight(.medium)
+        }
+        .font(.system(size: 10.5))
+        .monospacedDigit()
+        .contentTransition(.numericText())
+    }
+
+    private func periodMetricCard(_ label: String, icon: String, main: String, detail: String?) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).frame(width: 13)
+                Text(label)
+            }
+            .foregroundStyle(readingInk)
+            .fixedSize(horizontal: true, vertical: false)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(main.isEmpty ? "—" : main).fontWeight(.medium)
+                if let detail {
+                    Text(detail).foregroundStyle(readingInk)
+                }
+            }
+            .monospacedDigit()
+            .contentTransition(.numericText())
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.system(size: 10.5))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+        .anchorPreference(key: WeatherPeriodCardBounds.self, value: .bounds) { [$0] }
     }
 
     // MARK: - Dynamic Trend-Linked Readings Builder (Displayed Inside 24h Card)
@@ -2519,18 +2690,18 @@ struct WeatherDataCenterView: View {
                 .padding(.horizontal, 8)
                 .frame(height: 22)
                 .background(selected ? tint.opacity(dark ? 0.28 : 0.18) : Color.secondary.opacity(0.09), in: Capsule())
-                .foregroundStyle(selected ? (dark ? Color.white : tint) : .primary.opacity(0.80))
+                .foregroundStyle(selected ? WeatherReadability.selectedInk(tint: tint, dark: dark) : .primary.opacity(0.80))
         }
         .buttonStyle(.plain)
     }
 
-    private func semanticTag(_ text: String, color: Color) -> some View {
+    private func semanticTag(_ text: String, color: Color, ink: Color? = nil) -> some View {
         Text(text)
             .font(.system(size: 9.5, weight: .medium))
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
             .background(color.opacity(dark ? 0.18 : 0.12), in: Capsule())
-            .foregroundStyle(color)
+            .foregroundStyle(ink ?? color)
             .lineLimit(1)
     }
 
@@ -2625,6 +2796,37 @@ struct WeatherDataCenterView: View {
         return clock
     }
 
+    static func hourColumnWidth(plotWidth: CGFloat, count: Int) -> CGFloat {
+        min(plotWidth, 13, max(4, plotWidth / CGFloat(max(1, count)) * 0.56))
+    }
+
+    static func airAxisTicks(pointCount: Int, plotWidth: CGFloat) -> Set<Int> {
+        guard pointCount > 1 else { return pointCount == 1 ? [0] : [] }
+        let count = min(pointCount, max(2, Int(plotWidth / 64)))
+        return Set((0..<count).map { Int((Double($0 * (pointCount - 1)) / Double(count - 1)).rounded()) })
+    }
+
+    static func hourSegments(_ values: [Double?], dates: [Date?],
+                             x: (Int) -> CGFloat, y: (Double) -> CGFloat) -> [[CGPoint]] {
+        var segments: [[CGPoint]] = []
+        var run: [CGPoint] = []
+        for (index, value) in values.enumerated() {
+            let crossesGap: Bool
+            if index > 0, let previous = dates[index - 1], let next = dates[index] {
+                crossesGap = next.timeIntervalSince(previous) > 90 * 60
+            } else {
+                crossesGap = false
+            }
+            if crossesGap || value?.isFinite != true {
+                if !run.isEmpty { segments.append(run) }
+                run.removeAll(keepingCapacity: true)
+            }
+            if let value, value.isFinite { run.append(CGPoint(x: x(index), y: y(value))) }
+        }
+        if !run.isEmpty { segments.append(run) }
+        return segments
+    }
+
     private func monotonicCurve(_ points: [CGPoint]) -> Path {
         var curve = Path()
         guard let first = points.first else { return curve }
@@ -2646,16 +2848,6 @@ struct WeatherDataCenterView: View {
                            control2: CGPoint(x: end.x - third, y: end.y - tangents[index + 1] / 3))
         }
         return curve
-    }
-
-    private func temperatureColor(_ t: Double) -> Color {
-        let x = min(1, max(0, t))
-        let cool = (71.0, 153.0, 255.0), center = (164.0, 151.0, 218.0), warm = (255.0, 165.0, 79.0)
-        let a = x < 0.5 ? cool : center
-        let b = x < 0.5 ? center : warm
-        let f = x < 0.5 ? x * 2 : (x - 0.5) * 2
-        return Color(red: (a.0 + (b.0 - a.0) * f) / 255, green: (a.1 + (b.1 - a.1) * f) / 255,
-                     blue: (a.2 + (b.2 - a.2) * f) / 255)
     }
 
     private func degrees(_ celsius: Double) -> String { model.temperature(celsius) }
@@ -2748,15 +2940,6 @@ struct WeatherDataCenterView: View {
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
 
-    private func aqiSemanticColor(_ value: Double?, dark: Bool) -> Color {
-        guard let value, value.isFinite, value >= 0 else { return .secondary }
-        let rank = [50.0, 100, 150, 200, 300].firstIndex { value <= $0 } ?? 5
-        let colors: [UInt32] = dark
-            ? [0x82D1A7, 0xE4C76E, 0xF4A067, 0xF58E95, 0xCE9AEB, 0xD46A8E]
-            : [0x257956, 0x8C6B19, 0xB65016, 0xAE3C4A, 0x7C438B, 0x1C1C1E]
-        return Color.rgb(colors[rank])
-    }
-
     private func uvTierColor(_ value: Double, dark: Bool) -> Color {
         let rank = [3.0, 6, 8, 11].firstIndex { value < $0 } ?? 4
         let colors: [UInt32] = dark
@@ -2795,26 +2978,6 @@ struct WeatherDataCenterView: View {
         case "so2": 50
         case "co": 4
         default: 100
-        }
-    }
-
-    private func moonPhaseFraction(_ slug: String?) -> (value: Double, estimated: Bool)? {
-        guard let raw = slug?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
-            return nil
-        }
-        if let numeric = Double(raw), (0...1).contains(numeric) {
-            return (numeric, false)
-        }
-        switch raw {
-        case "new-moon", "new": return (0.0, true)
-        case "waxing-crescent": return (0.14, true)
-        case "first-quarter": return (0.25, true)
-        case "waxing-gibbous": return (0.37, true)
-        case "full-moon", "full": return (0.50, true)
-        case "waning-gibbous": return (0.64, true)
-        case "last-quarter", "third-quarter": return (0.75, true)
-        case "waning-crescent": return (0.88, true)
-        default: return nil
         }
     }
 

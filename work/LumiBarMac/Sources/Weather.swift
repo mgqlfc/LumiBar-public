@@ -11,6 +11,19 @@ struct City: Codable, Hashable, Identifiable {
     var timezone: String? = nil
     var id: String { String(format: "%.4f,%.4f", latitude, longitude) }
     var coordinates: CLLocationCoordinate2D { .init(latitude: latitude, longitude: longitude) }
+
+    /// Some providers include the locality in the address. Keep the raw value for search.
+    var displayRegion: String? {
+        guard let region else { return nil }
+        var parts = region.replacingOccurrences(of: " · ", with: ",")
+            .components(separatedBy: CharacterSet(charactersIn: ",，"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if parts.first == name.trimmingCharacters(in: .whitespacesAndNewlines) {
+            parts.removeFirst()
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 }
 
 enum WeatherWindUnit: String, CaseIterable {
@@ -283,6 +296,28 @@ struct Weather: Codable, Sendable {
         let startsAt: String?
         let endsAt: String?
         let cancelled: Bool?
+
+        static func severityRank(_ level: String) -> Int {
+            switch level {
+            case "red": 4
+            case "orange": 3
+            case "yellow": 2
+            case "blue": 1
+            default: 0
+            }
+        }
+
+        fileprivate var stationScopeRank: Int {
+            // The proxy provides a publisher name, without an administrative level.
+            for text in [source, headline] {
+                guard let office = text.range(of: "气象台") ?? text.range(of: "气象局") else { continue }
+                let region = text[..<office.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if ["省", "自治区", "特别行政区"].contains(where: region.hasSuffix) { return 1 }
+                if ["市", "州", "盟", "地区"].contains(where: region.hasSuffix) { return 2 }
+                if ["区", "县", "旗"].contains(where: region.hasSuffix) { return 3 }
+            }
+            return 0
+        }
     }
 
     struct AlertGroup: Identifiable {
@@ -290,6 +325,7 @@ struct Weather: Codable, Sendable {
         let level: String
         let notices: [Alert]
         var id: String { event }
+        var severityRank: Int { Alert.severityRank(level) }
     }
 
     struct Rain: Codable, Sendable {
@@ -546,12 +582,15 @@ struct Weather: Codable, Sendable {
 
     /// Timestamp-safe merge: never merges across different data sources and never regresses
     /// live weather to an older observation while preserving extended modules within the same source.
-    func mergingExtended(from incoming: Weather) -> Weather {
+    // The observation timestamp can stay the same across alert revisions. In that
+    // case only a fresh response may replace the live snapshot (including cancellations).
+    func mergingExtended(from incoming: Weather, preferIncomingOnTie: Bool) -> Weather {
         guard source == incoming.source else { return incoming }
         let selfDate = WeatherAPI.date(updated) ?? .distantPast
         let incomingDate = WeatherAPI.date(incoming.updated) ?? .distantPast
-        let primary = incomingDate >= selfDate ? incoming : self
-        let secondary = incomingDate >= selfDate ? self : incoming
+        let useIncoming = incomingDate > selfDate || (incomingDate == selfDate && preferIncomingOnTie)
+        let primary = useIncoming ? incoming : self
+        let secondary = useIncoming ? self : incoming
 
         let mergedAirForecast: AirQualityForecast? = {
             let pHourly = primary.airQualityForecast?.hourly
@@ -775,7 +814,6 @@ struct Weather: Codable, Sendable {
     }
 
     func currentAlertGroups(at now: Date = .now) -> [AlertGroup] {
-        let ranks = ["red": 4, "orange": 3, "yellow": 2, "blue": 1]
         let revisions = (alerts ?? []).compactMap { alert -> (alert: Alert, issued: Date)? in
             let issued = alert.issuedAt.flatMap(WeatherAPI.date) ?? .distantPast
             return issued <= now ? (alert, issued) : nil
@@ -795,7 +833,7 @@ struct Weather: Codable, Sendable {
                     alert.cancelled != true && begins <= now && ends > now
             }
             .sorted {
-                let lhs = ranks[$0.alert.level, default: 0], rhs = ranks[$1.alert.level, default: 0]
+                let lhs = Alert.severityRank($0.alert.level), rhs = Alert.severityRank($1.alert.level)
                 if lhs != rhs { return lhs > rhs }
                 if $0.issued != $1.issued { return $0.issued > $1.issued }
                 return $0.alert.id < $1.alert.id
@@ -806,7 +844,14 @@ struct Weather: Codable, Sendable {
         return current.compactMap { alert in
             let event = alert.event.trimmingCharacters(in: .whitespacesAndNewlines)
             guard seen.insert(event).inserted, let notices = noticesByEvent[event] else { return nil }
-            return AlertGroup(event: event, level: alert.level, notices: notices)
+            let localFirst = notices.sorted { lhs, rhs in
+                let leftSeverity = Alert.severityRank(lhs.level)
+                let rightSeverity = Alert.severityRank(rhs.level)
+                if leftSeverity != rightSeverity { return leftSeverity > rightSeverity }
+                // Equal scopes retain the existing newest-first order.
+                return lhs.stationScopeRank > rhs.stationScopeRank
+            }
+            return AlertGroup(event: event, level: alert.level, notices: localFirst)
         }
     }
 

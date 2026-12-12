@@ -39,20 +39,39 @@ enum SystemMedia {
             guard let content = contentItemIdentifier?.text else { return .unverified }
             if content.hasPrefix("spotify:track:") { return .musicSite }
             if content.hasPrefix("spotify:episode:") { return .videoSite }
-            guard let url = URL(string: content), url.scheme?.lowercased() == "https",
-                  url.user == nil, url.password == nil, let host = url.host?.lowercased() else { return .unverified }
+            guard let url = URLComponents(string: content), url.scheme?.lowercased() == "https",
+                  url.user == nil, url.password == nil, (url.port == nil || url.port == 443),
+                  let host = url.host?.lowercased() else { return .unverified }
+            let path = url.path.lowercased().split(separator: "/").map(String.init)
             switch host {
+            case "music.apple.com" where path.contains("music-video"): return .videoSite
             case "music.apple.com", "music.youtube.com": return .musicSite
-            case "open.spotify.com" where url.pathComponents.contains("track"): return .musicSite
-            case "open.spotify.com" where url.pathComponents.contains("episode"): return .videoSite
+            case "open.spotify.com" where path.contains("episode") || path.contains("show"): return .videoSite
+            case "open.spotify.com" where path.contains("track"): return .musicSite
+            case "y.qq.com" where path.contains("songdetail") || path.contains("song") || path.contains("player"):
+                return .musicSite
+            case "music.163.com" where path.first == "song" || url.fragment?.hasPrefix("/song?") == true:
+                return .musicSite
+            case "www.kugou.com", "kugou.com": return path.first == "song" ? .musicSite : .unverified
+            case "www.kuwo.cn", "kuwo.cn": return path.first == "play_detail" ? .musicSite : .unverified
+            case "music.migu.cn" where path.contains("song"): return .musicSite
+            case "www.deezer.com", "deezer.com":
+                return path.contains("episode") ? .videoSite : path.contains("track") ? .musicSite : .unverified
+            case "listen.tidal.com", "tidal.com": return path.contains("track") ? .musicSite : .unverified
+            case "play.qobuz.com", "www.qobuz.com": return path.contains("track") ? .musicSite : .unverified
+            case "music.amazon.com", "music.amazon.co.uk", "music.amazon.co.jp", "music.amazon.de",
+                 "music.amazon.fr", "music.amazon.ca", "music.amazon.it", "music.amazon.es",
+                 "music.amazon.com.au", "music.amazon.com.br", "music.amazon.com.mx":
+                return path.first == "tracks" ? .musicSite : path.first == "podcasts" ? .videoSite : .unverified
             case "youtu.be", "b23.tv", "bilibili.com", "youtube.com": return .videoSite
             default:
                 return host.hasSuffix(".bilibili.com") || host.hasSuffix(".youtube.com") ? .videoSite : .unverified
             }
         }
 
-        private func lyricMediaKind(for player: Player) -> LyricMediaKind {
+        private func lyricMediaKind(for player: Player, origin: BrowserLyricOrigin?) -> LyricMediaKind {
             if isAdvertisement?.flag == true { return .playbackOnly }
+            if origin == .videoSite { return .playbackOnly }
             switch mediaType?.text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             case "video", "movie", "podcast", "mrmediaremotemediatypevideo", "mrmediaremotemediatypepodcast",
                  "kmrmediaremotenowplayinginfotypevideo":
@@ -62,24 +81,8 @@ enum SystemMedia {
             default:
                 break
             }
-            if let content = contentItemIdentifier?.text {
-                if content.hasPrefix("spotify:episode:") { return .playbackOnly }
-                if content.hasPrefix("spotify:track:") { return .music }
-                if let url = URL(string: content), url.scheme?.lowercased() == "https" {
-                    let path = url.pathComponents
-                    switch url.host?.lowercased() {
-                    case "music.apple.com" where path.contains("song") || (path.contains("album") && url.query != nil),
-                         "open.spotify.com" where path.contains("track"),
-                         "music.youtube.com" where url.path == "/watch":
-                        return .music
-                    case "open.spotify.com" where path.contains("episode"):
-                        return .playbackOnly
-                    default:
-                        break
-                    }
-                }
-            }
-            return Player.allCases.contains(player) || isMusicApp?.flag == true ? .music : .uncertain
+            if contentItemIdentifier?.text?.hasPrefix("spotify:episode:") == true { return .playbackOnly }
+            return origin == .musicSite || player.isKnownDesktopMusic || isMusicApp?.flag == true ? .music : .uncertain
         }
 
         func matches(_ track: Track) -> Bool {
@@ -91,7 +94,7 @@ enum SystemMedia {
                 && (artist?.isEmpty != false || track.artist.isEmpty || artist == track.artist)
                 && (album?.isEmpty != false || track.album.isEmpty || album == track.album)
                 && (durationSeconds == 0 || track.duration <= 0 || abs(durationSeconds - track.duration) < 1
-                    || AppleMusicWebPlayback.reads(track))
+                    || track.webDurationVerified)
         }
 
         private func matchesSession(_ track: Track) -> Bool {
@@ -100,7 +103,8 @@ enum SystemMedia {
         }
 
         func matches(_ track: Track, allowingTrackChanges: Bool) -> Bool {
-            matches(track) || (allowingTrackChanges && track.pid > 0
+            if track.player.isBrowser { return matchesRecording(track) }
+            return matches(track) || (allowingTrackChanges && track.pid > 0
                 && processIdentifier == track.pid && matchesSession(track))
         }
 
@@ -119,7 +123,7 @@ enum SystemMedia {
 
         func acceptsVerifiedWebCommand(for track: Track) -> Bool {
             guard let origin = browserLyricOrigin(for: track.player) else { return true }
-            guard track.browserLyricOrigin == .musicSite, lyricMediaKind(for: track.player) != .playbackOnly else {
+            guard track.browserLyricOrigin == .musicSite, lyricMediaKind(for: track.player, origin: origin) != .playbackOnly else {
                 return false
             }
             return origin == .musicSite || (origin == .unverified && matchesRecording(track))
@@ -129,8 +133,8 @@ enum SystemMedia {
             guard let id = bundleIdentifier, !id.isEmpty, let title, !title.isEmpty else { return nil }
             let app = processIdentifier.flatMap(NSRunningApplication.init(processIdentifier:))
                 ?? NSRunningApplication.runningApplications(withBundleIdentifier: id).first
-            let player = Player.allCases.first { $0.rawValue == id }
-                ?? Player(rawValue: id, name: app?.localizedName ?? id)
+            let player = Player.systemPlayer(identifier: id, localizedName: app?.localizedName)
+            let origin = browserLyricOrigin(for: player)
             let reportedRate = max(0, min(16, playbackRate ?? 1))
             let isPlaying = playing ?? (reportedRate > 0)
             let rate = isPlaying ? (reportedRate > 0 ? reportedRate : 1) : 0
@@ -140,8 +144,8 @@ enum SystemMedia {
                          duration: durationSeconds, position: max(0, elapsed), playing: isPlaying,
                          artworkURL: nil, pid: processIdentifier ?? app?.processIdentifier ?? 0,
                          observedAt: min(date, reportedAt ?? date), estimatedPosition: elapsedTimeMicros == nil,
-                         systemSession: true, playbackRate: rate, lyricMediaKind: lyricMediaKind(for: player),
-                         browserLyricOrigin: browserLyricOrigin(for: player))
+                         systemSession: true, playbackRate: rate, lyricMediaKind: lyricMediaKind(for: player, origin: origin),
+                         browserLyricOrigin: origin)
         }
 
         @MainActor func calibrating(_ current: Track, at date: Date) -> Track? {
@@ -177,7 +181,8 @@ enum SystemMedia {
     }
 
     struct CommandReceipt {
-        let before: Snapshot
+        // An app-scoped command has no matching system snapshot while another player owns that slot.
+        let before: Snapshot?
         let sentAt: Date
     }
 
@@ -258,9 +263,28 @@ enum SystemMedia {
                 observation = await snapshot(using: executable, timeout: 0.65)
             }
         }
+        guard !Task.isCancelled else { return nil }
         guard let observation, observation.matches(track, allowingTrackChanges: allowingTrackChanges),
-              !onlyVerifiedWebMusic || observation.acceptsVerifiedWebCommand(for: track),
-              !Task.isCancelled else { return nil }
+              !onlyVerifiedWebMusic || observation.acceptsVerifiedWebCommand(for: track) else {
+            let sentAt = Date.now
+            let canTargetPlayer = await MainActor.run {
+                guard track.pid > 0, track.player.isKnownDesktopMusic, track.isVerifiedMusic,
+                      let app = NSRunningApplication(processIdentifier: track.pid),
+                      app.bundleIdentifier == track.player.rawValue, !app.isTerminated else { return false }
+                if let observation, observation.bundleIdentifier != nil {
+                    guard let other = observation.track(at: .now) else { return false }
+                    return track.keepsSelection(over: other)
+                }
+                return track.systemSession
+            }
+            guard canTargetPlayer, !Task.isCancelled else { return nil }
+            if track.player == .netease {
+                guard await NeteaseBridge.shared.sendLocal(command, to: track, trusted: AXIsProcessTrusted()) else { return nil }
+            } else {
+                guard await DesktopPlaybackMenu.shared.send(command, to: track) else { return nil }
+            }
+            return CommandReceipt(before: nil, sentAt: sentAt)
+        }
         let sentAt = Date.now
         guard await invoke(executable, arguments) != nil else { return nil }
         return CommandReceipt(before: observation, sentAt: sentAt)

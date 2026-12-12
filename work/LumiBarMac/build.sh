@@ -45,6 +45,7 @@ if [[ -d "$assets/Weather" ]]; then
   cp "$assets/Weather/"*.png "$assets/Weather/LICENSE.txt" "$app/Contents/Resources/Weather/"
 fi
 cp Resources/LumiBar.icns "$app/Contents/Resources/LumiBar.icns"
+cp Resources/WeatherMoonTexture.png Resources/WeatherMoonTexture-NOTICE.txt "$app/Contents/Resources/"
 if [[ -f "$assets/Fonts/Geist-VariableFont_wght.ttf" ]]; then
   cp "$assets/Fonts/Geist-VariableFont_wght.ttf" "$assets/Fonts/Geist-OFL.txt" "$app/Contents/Resources/"
 fi

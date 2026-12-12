@@ -1,6 +1,131 @@
 import AppKit
 import SwiftUI
 
+enum SpectrumLevels {
+    static let capsuleCount = 6
+    static let expandedColumnCount = 40
+
+    static func groupedPeaks(_ levels: [Double], count: Int) -> [Double] {
+        guard !levels.isEmpty else { return [] }
+        return (0..<count).map { index in
+            let start = index * levels.count / count
+            let end = max(start + 1, (index + 1) * levels.count / count)
+            return levels[start..<end].max() ?? 0
+        }
+    }
+
+    static func interpolated(_ levels: [Double], count: Int) -> [Double] {
+        guard !levels.isEmpty else { return [] }
+        if levels.count == count { return levels }
+        return (0..<count).map { index in
+            let position = Double(index * (levels.count - 1)) / Double(max(1, count - 1))
+            let lower = Int(position)
+            let upper = min(lower + 1, levels.count - 1)
+            let fraction = position - Double(lower)
+            return levels[lower] + (levels[upper] - levels[lower]) * fraction
+        }
+    }
+}
+
+struct SpectrumMotion {
+    private struct Bar {
+        var height: Double
+        var velocity = 0.0
+        var releaseHold = 0.0
+        var bounced = false
+
+        mutating func move(toward target: Double, elapsed: Double, hold: Double) {
+            if target > height + 0.001 {
+                // Follow new peaks promptly and arm the next fall.
+                height += (target - height) * (1 - exp(-elapsed / 0.020))
+                velocity = 0
+                releaseHold = hold
+                if target > 0.20 { bounced = false }
+                return
+            }
+            if releaseHold > 0 {
+                releaseHold -= elapsed
+                return
+            }
+            if velocity == 0, height - target <= 0.001 {
+                height = target
+                return
+            }
+            velocity = max(-5.4, velocity - 22 * elapsed)
+            let nextHeight = height + velocity * elapsed
+            if nextHeight <= target {
+                height = target
+                if !bounced, target < 0.025, velocity < -1.25 {
+                    velocity = min(1.65, -velocity * 0.35)
+                    bounced = true
+                } else {
+                    velocity = 0
+                }
+            } else {
+                height = nextHeight
+            }
+        }
+    }
+
+    private var bars: [Bar] = []
+    private var lastTime: TimeInterval?
+
+    mutating func levels(_ input: [Double], at time: TimeInterval, staggerFall: Bool) -> [Double] {
+        let targets = input.map { value in
+            pow(max(0, (min(1, value.isFinite ? value : 0) - 0.07) / 0.93), 1.28)
+        }
+        defer { lastTime = time }
+        guard bars.count == targets.count, let lastTime, time - lastTime <= 0.20 else {
+            bars = targets.map { Bar(height: $0) }
+            return targets
+        }
+        let elapsed = max(0, time - lastTime)
+        guard elapsed > 0 else { return bars.map(\.height) }
+        let steps = max(1, Int(ceil(elapsed * 120)))
+        let step = elapsed / Double(steps)
+        for index in bars.indices {
+            let hold = staggerFall ? Double(index % 4) * 0.012 : 0
+            for _ in 0..<steps {
+                bars[index].move(toward: targets[index], elapsed: step, hold: hold)
+            }
+        }
+        return bars.map(\.height)
+    }
+}
+
+struct ExpandedSpectrumColumns: View {
+    let color: Color
+    let opacity: Double
+    let showsAudio: Bool
+    let usesInertia: Bool
+    let expandedResponse: Double?
+    let trackKey: String?
+    let audioLevels: () -> [Double]
+
+    private final class State {
+        var motion = SpectrumMotion()
+    }
+
+    @ViewState private var state = State()
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: usesInertia ? 1 / 60 : 1 / 25, paused: !showsAudio)) { timeline in
+            let target = SpectrumLevels.interpolated(audioLevels(), count: SpectrumLevels.expandedColumnCount)
+            let levels = showsAudio && usesInertia
+                ? state.motion.levels(target, at: timeline.date.timeIntervalSinceReferenceDate, staggerFall: true)
+                : target
+            // Expand the visible range after motion so the beat and stagger keep their timing.
+            let displayed = expandedResponse.map { response in
+                levels.map { level in pow(level + 0.65 * level * (1 - level), 1 / response) }
+            } ?? levels
+            SpectrumColumns(levels: displayed, color: color, opacity: opacity, floorOpacityRatio: 0.40)
+        }
+        .onChange(of: trackKey) { state.motion = SpectrumMotion() }
+        .onChange(of: showsAudio) { state.motion = SpectrumMotion() }
+        .onChange(of: usesInertia) { state.motion = SpectrumMotion() }
+    }
+}
+
 struct SpectrumInk {
     let color: Color
     let opacity: Double
@@ -87,8 +212,9 @@ struct SpectrumColumns: View {
     let levels: [Double]
     let color: Color
     let opacity: Double
-    var columnCount = 40
+    var columnCount = SpectrumLevels.expandedColumnCount
     var solid = false
+    var floorOpacityRatio = 0.0
 
     var body: some View {
         Canvas { context, size in
@@ -96,13 +222,8 @@ struct SpectrumColumns: View {
             let count = columnCount
             let step = size.width / Double(count)
             let barWidth = max(0.8, step * 0.46)
-            let gradient = Gradient(colors: [color.opacity(opacity), .clear])
-            for index in 0..<count {
-                let position = Double(index) * Double(levels.count - 1) / Double(max(1, count - 1))
-                let lower = Int(position)
-                let upper = min(lower + 1, levels.count - 1)
-                let fraction = position - Double(lower)
-                let level = levels[lower] * (1 - fraction) + levels[upper] * fraction
+            let gradient = Gradient(colors: [color.opacity(opacity), color.opacity(opacity * floorOpacityRatio)])
+            for (index, level) in SpectrumLevels.interpolated(levels, count: count).enumerated() {
                 let height = min(size.height, max(1, level * size.height))
                 let rect = CGRect(x: step * Double(index) + (step - barWidth) / 2,
                                   y: size.height - height, width: barWidth, height: height)

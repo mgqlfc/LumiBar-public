@@ -73,20 +73,27 @@ struct LyricExportDialog: View {
                 }
                 .buttonStyle(.glass).controlSize(.small)
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    ForEach(adjusted) { song in
-                        Toggle(isOn: Binding(get: { checked.contains(song.id) }, set: {
-                            if $0 { checked.insert(song.id) } else { checked.remove(song.id) }
-                        })) { songLabel(song) }
-                            .toggleStyle(.checkbox).padding(.vertical, 4)
-                    }
+            if adjusted.count <= 4 {
+                VStack(alignment: .leading, spacing: 5) { adjustedSongRows }
+                    .padding(.horizontal, 2).padding(.trailing, 10)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 5) { adjustedSongRows }
+                        .padding(.horizontal, 2).padding(.trailing, 10)
+                        .nativeOverlayScrollIndicator()
                 }
-                .padding(.horizontal, 2).padding(.trailing, 10)
-                .nativeOverlayScrollIndicator()
+                .frame(height: 220)
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .frame(height: min(205, CGFloat(adjusted.count) * 43))
-            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private var adjustedSongRows: some View {
+        ForEach(adjusted) { song in
+            Toggle(isOn: Binding(get: { checked.contains(song.id) }, set: {
+                if $0 { checked.insert(song.id) } else { checked.remove(song.id) }
+            })) { songLabel(song) }
+                .toggleStyle(.checkbox).padding(.vertical, 4)
         }
     }
 

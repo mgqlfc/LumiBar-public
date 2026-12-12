@@ -10,11 +10,43 @@ struct Player: Hashable, Sendable {
     static let netease = Self(rawValue: "com.netease.163music", name: "网易云音乐")
     static let music = Self(rawValue: "com.apple.Music", name: "Apple Music")
     static let spotify = Self(rawValue: "com.spotify.client", name: "Spotify")
-    static let allCases = [netease, music, spotify]
+    static let legacyReaders = [netease, music, spotify]
+
+    // Identity only. These players continue to use their own system session and
+    // don't inherit AppleScript readers or the NetEase accessibility controls.
+    private static let desktopMusicNames: [String: String] = [
+        "com.netease.163music": "网易云音乐", "com.netease.cloudmusic": "网易云音乐",
+        "com.tencent.qqmusicmac": "QQ 音乐", "com.tencent.qqmusic": "QQ 音乐",
+        "com.kugou.mac.music": "酷狗音乐", "com.kugou.kugou1002": "酷狗音乐",
+        "com.wenyu.kwplayermac": "酷我音乐", "com.soda.music": "汽水音乐",
+        "com.migu.migumobilemusic": "咪咕音乐", "cn.toside.music.desktop": "洛雪音乐",
+        "com.apple.music": "Apple Music", "com.spotify.client": "Spotify",
+        "com.kkbox.electron-app": "KKBOX", "com.amazon.music": "Amazon Music",
+        "com.deezer.deezer-desktop": "Deezer", "com.tidal.desktop": "TIDAL",
+        "com.qobuz.desktop": "Qobuz", "com.qobuz.qobuzdesktop": "Qobuz",
+        "com.sertacozercan.kaset": "Kaset", "com.github.th-ch.youtube-music": "Pear Desktop",
+        "cn.toside.anylisten.desktop": "any-listen", "dev.egoist.music": "MyGo Music",
+        "com.coppertino.vox": "VOX", "org.cogx.cog": "Cog", "ru.alexfreud.reamp": "reAMP",
+        "com.digipine.pineplayer": "Pine Player", "com.digipine.pineplayer.pro": "Pine Player",
+        "com.digipine.pineplayer.origin": "Pine Player", "com.foobar2000.mac": "foobar2000",
+        "com.swinsian.swinsian": "Swinsian", "tv.plex.plexamp": "Plexamp",
+        "com.audirvana.audirvana-studio": "Audirvana", "com.audirvana.audirvana-origin": "Audirvana"
+    ]
+
+    static func systemPlayer(identifier: String, localizedName: String?) -> Self {
+        Self(rawValue: identifier, name: desktopMusicNames[identifier.lowercased()] ?? localizedName ?? identifier)
+    }
+
+    var isKnownDesktopMusic: Bool { Self.desktopMusicNames[rawValue.lowercased()] != nil }
+
     private static let browsers: Set<String> = [
-        "com.apple.safari", "com.apple.webkit.gpu", "org.mozilla.firefox", "org.mozilla.nightly", "com.google.chrome", "org.chromium.chromium",
-        "com.microsoft.edgemac", "com.brave.browser", "com.operasoftware.opera", "com.vivaldi.vivaldi",
-        "company.thebrowser.browser", "app.zen-browser.zen", "com.kagi.kagimacos"
+        "com.apple.safari", "com.apple.safaritechnologypreview", "com.apple.webkit.gpu",
+        "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly", "app.zen-browser.zen",
+        "com.google.chrome", "org.chromium.chromium", "com.microsoft.edgemac", "com.brave.browser",
+        "com.operasoftware.opera", "com.operasoftware.operagx", "com.operasoftware.operaair",
+        "com.operasoftware.operanext", "com.operasoftware.operadeveloper", "com.vivaldi.vivaldi",
+        "company.thebrowser.browser", "company.thebrowser.dia", "com.kagi.kagimacos", "com.duckduckgo.macos.browser",
+        "com.tencent.qqbrowserappmac", "com.quark.desktop", "com.naver.whale"
     ]
 
     var isBrowser: Bool {
@@ -45,7 +77,7 @@ struct Track: Equatable, Sendable {
     let album: String
     var duration: Double
     var position: Double
-    let playing: Bool
+    var playing: Bool
     let artworkURL: URL?
     let pid: pid_t
     var observedAt: Date
@@ -63,8 +95,29 @@ struct Track: Equatable, Sendable {
 
     func lyricKind(onlyVerifiedWebMusic: Bool) -> LyricMediaKind {
         guard let browserLyricOrigin, lyricMediaKind != .playbackOnly else { return lyricMediaKind }
+        if browserLyricOrigin == .videoSite { return .playbackOnly }
         if browserLyricOrigin == .musicSite { return .music }
         return onlyVerifiedWebMusic ? .playbackOnly : lyricMediaKind
+    }
+
+    var isUnverifiedBrowserPlayback: Bool {
+        guard let browserLyricOrigin else { return false }
+        return browserLyricOrigin != .musicSite || lyricMediaKind == .playbackOnly
+    }
+
+    var isVerifiedMusic: Bool {
+        lyricKind(onlyVerifiedWebMusic: true) == .music
+    }
+
+    func sharesPlayer(with other: Track) -> Bool {
+        player == other.player && pid == other.pid
+    }
+
+    func keepsSelection(over other: Track?) -> Bool {
+        guard systemSession, pid > 0, isVerifiedMusic else { return false }
+        guard let other else { return true }
+        guard !sharesPlayer(with: other) else { return false }
+        return other.isUnverifiedBrowserPlayback
     }
 
     func position(at now: Date) -> Double {
@@ -188,7 +241,7 @@ enum PlayerBridge {
     }
 }
 
-struct Lyric: Identifiable, Sendable, Codable {
+struct Lyric: Identifiable, Sendable, Codable, Equatable {
     struct Word: Sendable, Codable, Equatable {
         let time: Double
         let duration: Double
