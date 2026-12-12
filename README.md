@@ -20,7 +20,7 @@ LumiBar 把天气、音乐和同步歌词带到 Windows 任务栏和 Mac 菜单�
 
 ### macOS
 
-天气和音乐胶囊并排待在菜单栏。音乐胶囊悬停显示歌名、歌手和专辑，点封面打开三键播控。在带刘海的 MacBook 上，**Lumi 歌词**可以在摄像头下方紧凑显示，展开后看更多歌词和播放进度。天气与歌词窗口采用 macOS 的液态玻璃风格。
+天气和音乐胶囊并排待在菜单栏。音乐胶囊悬停显示歌名、歌手和专辑，点封面打开三键播控。**Lumi 歌词**在屏幕顶部显示两行歌词，自动避开刘海。点左侧小箭头可展开查看更多歌词和播放进度。天气与歌词窗口采用 macOS 的液态玻璃风格。
 
 歌词的逐字高亮和译文取决于这首歌能匹配到的数据。天气预警和临近降水详情随地点与数据源而异。
 
@@ -29,6 +29,6 @@ LumiBar 把天气、音乐和同步歌词带到 Windows 任务栏和 Mac 菜单�
 | 系统 | 怎样开始 |
 | --- | --- |
 | **Windows 11 x64** | 从 [GitHub 发布页](https://github.com/mgqlfc/LumiBar-public/releases) 下载 EXE 安装包。已有 LumiBar 时，沿用原安装位置即可更新。 |
-| **macOS 27 或更新版本** | GitHub 目前提供 Mac 源码。从 [Mac 构建说明](https://github.com/mgqlfc/LumiBar-public/blob/codex/macos-port/work/LumiBarMac/README.md#构建) 开始。 |
+| **macOS 27 或更新版本** | Apple 芯片 Mac 可试用 [build 238 预发布 DMG](https://github.com/mgqlfc/LumiBar-public/releases/tag/macos-v0.2.1-preview.238)（临时签名，未经公证）。也可从 [Mac 构建说明](https://github.com/mgqlfc/LumiBar-public/blob/codex/macos-port/work/LumiBarMac/README.md#构建) 开始。 |
 
 制作者 Ma Guanqun · Codex · Antigravity
